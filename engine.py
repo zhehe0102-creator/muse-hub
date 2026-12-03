@@ -950,11 +950,11 @@ class MuseEngine:
     _QUOTA_SETTINGS_JS = r"""(() => {
         const visible = e => e.getClientRects().length > 0
             && getComputedStyle(e).visibility !== 'hidden';
-        const labels = ['Settings', '設定', '设置'];
+        const labels = ['Settings', '設定', '设置', '설정'];
         const b = [...document.querySelectorAll('[data-testid="hatch-dock-more"]')].find(visible)
             || [...document.querySelectorAll('button,[role=button]')].find(e =>
                 visible(e) && labels.includes((e.getAttribute('aria-label') || '').trim()))
-            || [...document.querySelectorAll('[data-testid*="settings" i],button[aria-label*="Settings" i],button[aria-label*="设置"],button[aria-label*="設定"]')].find(visible);
+            || [...document.querySelectorAll('[data-testid*="settings" i],button[aria-label*="Settings" i],button[aria-label*="设置"],button[aria-label*="設定"],button[aria-label*="설정"]')].find(visible);
         if (!b) return null;
         const r = b.getBoundingClientRect();
         return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});
@@ -963,7 +963,7 @@ class MuseEngine:
     _QUOTA_MENU_JS = r"""(() => {
         const visible = e => e.getClientRects().length > 0
             && getComputedStyle(e).visibility !== 'hidden';
-        const labels = ['Settings', '設定', '设置'];
+        const labels = ['Settings', '設定', '设置', '설정'];
         const exact = e => labels.includes((e.textContent || '').trim());
         // Menu items include a shortcut suffix (for example 設定Ctrl+,).
         const b = [...document.querySelectorAll('[role=menuitem]')].find(e =>
@@ -1030,22 +1030,53 @@ class MuseEngine:
         finally:
             self._close_page()
 
+    def quota_on_current_page(self) -> dict | None:
+        """在当前已打开的页面顺手读取一次额度并按 ESC 关回（0 额外启动、0 额外登录，极低风控）。"""
+        if not self.page:
+            return None
+        try:
+            self._quota_click(self._QUOTA_SETTINGS_JS, '找不到设置入口', timeout=4.0)
+            time.sleep(0.35)
+            if not (self.page.js(self._QUOTA_DIALOG_JS) or '').strip():
+                self._quota_click(self._QUOTA_MENU_JS, '找不到设置菜单项', timeout=4.0)
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                dlg = self.page.js(self._QUOTA_DIALOG_JS) or ''
+                parsed = self._parse_quota(dlg)
+                if parsed.get('found'):
+                    return parsed
+                time.sleep(0.25)
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            try:
+                self._dismiss_quota_ui()
+            except Exception:
+                pass
+        return None
+
     @staticmethod
     def _parse_quota(txt: str) -> dict:
-        """Parse English, traditional Chinese and simplified Chinese usage text."""
+        """Parse English, Simplified/Traditional Chinese, Japanese, and Korean usage text."""
         normalized = unicodedata.normalize('NFKC', txt or '')
         lines = [ln.strip() for ln in normalized.splitlines() if ln.strip()]
         # Avoid unrelated account/profile text before the Usage section.
         start = next((i + 1 for i, ln in enumerate(lines)
-                      if ln.lower() in ('usage', '用量', '使用量', '使用情况', '使用情況')), 0)
+                      if ln.lower() in (
+                          'usage', '用量', '使用量', '使用情况', '使用情況',
+                          '利用状況', '使用状況', '使用量とプラン', '사용량', '이용 현황',
+                      )), 0)
         lines = lines[start:]
         end = next((i for i, ln in enumerate(lines)
-                    if ln.lower() in ('language', '语言', '語言', '升级', '升級', 'upgrade')), len(lines))
+                    if ln.lower() in (
+                        'language', '语言', '語言', '升级', '升級', 'upgrade',
+                        '言語', 'アップグレード', '外観', '언어', '업그레이드',
+                    )), len(lines))
         lines = lines[:end]
         out: dict = {'raw': '\n'.join(lines[:40])}
         for ln in lines:
             if re.fullmatch(
-                r'.{1,60}?(?:\s+plan|計劃|计划|方案|免费版|免費版|专业版|專業版|团队版|團隊版|企业版|企業版|基础版|基礎版|进阶版|進階版|旗舰版|旗艦版|高级版|高級版)',
+                r'.{1,60}?(?:\s+plan|計劃|计划|方案|プラン|플랜|免费版|免費版|专业版|專業版|团队版|團隊版|企业版|企業版|基础版|基礎版|进阶版|進階版|旗舰版|旗艦版|高级版|高級版)',
                 ln, re.I
             ) or re.fullmatch(r'(?:Free|Plus|Pro|Max|Team|Enterprise|Starter)', ln, re.I):
                 out['plan'] = ln
@@ -1060,17 +1091,27 @@ class MuseEngine:
             reset = re.search(
                 r'(?:每(?:週|周)|週|周)(?:限額|限额|額度|额度|上限)(?:重設|重置)(?:時間|时间)?[:：\s]*([^\n]+)',
                 text)
+        if not reset:
+            # 日语：1週間の上限は12月10日にリセットされます / 毎週の上限は...リセット
+            reset = re.search(
+                r'(?:1週間|毎週|週間)の上限(?:は|が)\s*([^\n]+?)に?リセット',
+                text)
+        if not reset:
+            # 韩语：주간 한도는 12월 10일에 초기화됩니다
+            reset = re.search(
+                r'주간\s*한도(?:는|가)?\s*([^\n]+?)(?:에\s*)?초기화',
+                text)
         if reset:
             out['weekly_reset'] = reset.group(1).strip()
 
         extra_at = next((i for i, ln in enumerate(lines) if re.match(
-            r'^(?:(?:Additional|Extra)\s+(?:tokens|usage|quota)|(?:額外|额外)(?:的)?(?:使用)?(?:額度|额度|符元|符記|代幣|代币|令牌|憑證|凭证|詞元|词元|tokens))',
+            r'^(?:(?:Additional|Extra)\s+(?:tokens|usage|quota)|(?:額外|额外)(?:的)?(?:使用)?(?:額度|额度|符元|符記|代幣|代币|令牌|憑證|凭证|詞元|词元|tokens)|追加(?:の)?(?:トークン|クレジット|利用枠|上限)|추가\s*(?:토큰|사용량|크레딧))',
             ln, re.I)), len(lines))
 
         def percentage(line):
-            m = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:used\b|已(?:使)?用)', line, re.I)
+            m = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:used\b|已(?:使)?用|使用済み|利用済み|使用済|사용됨|사용)', line, re.I)
             if not m:
-                m = re.search(r'已(?:使)?用\s*(\d+(?:\.\d+)?)\s*%', line)
+                m = re.search(r'(?:已(?:使)?用|使用済み|利用済み|사용)\s*(\d+(?:\.\d+)?)\s*%', line)
             if not m:
                 return None
             value = float(m.group(1))
@@ -1091,14 +1132,14 @@ class MuseEngine:
                 if left:
                     out['extra_left'] = left.group(1).strip()
                 break
-        if re.search(r'Never expires|永不過期|永不过期|從不過期|从不过期', text, re.I):
+        if re.search(r'Never expires|永不過期|永不过期|從不過期|从不过期|有効期限なし|期限なし|無期限|만료\s*없음', text, re.I):
             out['extra_expires'] = 'never'
 
         # 剩余比例与额外代币数量（保持内联以兼容 AST 单测提取 _parse_quota）
         weekly_text = '\n'.join(lines[:extra_at])
-        m_left = re.search(r'(?:剩餘|剩余|剩下)\s*(\d+(?:\.\d+)?)\s*%', weekly_text, re.I)
+        m_left = re.search(r'(?:剩餘|剩余|剩下|残り|남음)\s*(\d+(?:\.\d+)?)\s*%', weekly_text, re.I)
         if not m_left:
-            m_left = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:left|remaining)', weekly_text, re.I)
+            m_left = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:left|remaining|残り|남음)', weekly_text, re.I)
         if m_left:
             val = float(m_left.group(1))
             if 0 <= val <= 100:
@@ -1110,13 +1151,14 @@ class MuseEngine:
 
         extra_txt = out.get('extra_left') or ''
         if extra_txt:
-            m_num = re.search(r'(\d+(?:\.\d+)?)\s*([BMKbmk]|億|亿|萬|万|個|个)?', extra_txt)
+            m_num = re.search(r'(\d+(?:\.\d+)?)\s*([BMKbmk]|億|亿|萬|万|억|만|個|个)?', extra_txt)
             if m_num:
                 try:
                     raw = float(m_num.group(1))
                     suffix = (m_num.group(2) or '').upper()
                     mult = {'B': 1e9, 'M': 1e6, 'K': 1e3,
-                            '億': 1e8, '亿': 1e8, '萬': 1e4, '万': 1e4}.get(suffix, 1)
+                            '億': 1e8, '亿': 1e8, '억': 1e8,
+                            '萬': 1e4, '万': 1e4, '만': 1e4}.get(suffix, 1)
                     out['extra_left_num'] = raw * mult
                     out['extra_left_unit'] = suffix or 'tokens'
                     out['extra_left_text'] = extra_txt

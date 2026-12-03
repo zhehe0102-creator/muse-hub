@@ -93,6 +93,46 @@ class QuotaLocalizationTests(unittest.TestCase):
         self.fields("101% used", found=False)
         self.fields("100% used", found=True, weekly_used_pct=100)
 
+    def test_japanese_real_example(self):
+        text = (
+            "設定\n一般\nMetaアカウント\nパスワード、セキュリティ、個人情報\n"
+            "利用状況\n無料プラン\n1週間の上限は12月10日にリセットされます\n"
+            "0%使用済み\n追加のトークン\n有効期限なし\n"
+            "0%使用済み(残り10億トークン)\nアップグレード\n言語\n外観"
+        )
+        result = self.fields(
+            text,
+            found=True,
+            plan="無料プラン",
+            weekly_reset="12月10日",
+            weekly_used_pct=0,
+            weekly_remaining_pct=100,
+            extra_used_pct=0,
+            extra_expires="never",
+            extra_left="残り10億トークン",
+        )
+        self.assertEqual(result.get("extra_left_num"), 1e9)
+        self.assertNotIn("Metaアカウント", result["raw"])
+        self.assertNotIn("言語", result["raw"])
+
+    def test_korean_example(self):
+        text = (
+            "설정\n일반\n사용량\n무료 플랜\n"
+            "주간 한도는 12월 10일에 초기화됩니다\n15% 사용\n"
+            "추가 토큰\n만료 없음\n0% 사용 (10억 토큰 남음)\n업그레이드\n언어"
+        )
+        self.fields(
+            text,
+            found=True,
+            plan="무료 플랜",
+            weekly_reset="12월 10일",
+            weekly_used_pct=15,
+            weekly_remaining_pct=85,
+            extra_used_pct=0,
+            extra_expires="never",
+            extra_left="10억 토큰 남음",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -396,7 +396,7 @@ class BrowserProfileManager:
             "--remote-allow-origins=*",
             "--no-first-run",
             "--no-default-browser-check",
-            *chrome_isolation_flags(fp),
+            *chrome_isolation_flags(fp, headless=False),
         ]
         if sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0:
             args.append("--no-sandbox")
@@ -442,7 +442,7 @@ class BrowserProfileManager:
             "--remote-allow-origins=*",
             "--no-first-run",
             "--no-default-browser-check",
-            *chrome_isolation_flags(fp),
+            *chrome_isolation_flags(fp, headless=True),
         ]
         if relay:
             args.append(f"--proxy-server={relay.url}")

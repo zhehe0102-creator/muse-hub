@@ -11,10 +11,10 @@ const Dashboard = {
   refImages: { image: null, video: null }, // { name, dataUrl }
   pgPollTimer: null,
 
-  async load(silent = false) {
+  async load(silent = false, forceSync = false) {
     try {
       const [statusRes, overviewRes] = await Promise.allSettled([
-        api('/admin/status'),
+        api(forceSync ? '/admin/status?sync=1' : '/admin/status'),
         api('/admin/api-overview'),
       ]);
       if (statusRes.status === 'rejected') throw statusRes.reason;
@@ -661,9 +661,9 @@ const Dashboard = {
   },
 
   async refreshAll() {
-    toast('正在刷新网关状态…');
-    const ok = await this.load(false);
-    if (ok) toast('✓ 网关状态已刷新', 'ok');
+    toast('正在刷新网关状态并同步云端…');
+    const ok = await this.load(false, true);
+    if (ok) toast('✓ 网关状态已刷新并同步', 'ok');
   },
 
   async refreshQuota() {

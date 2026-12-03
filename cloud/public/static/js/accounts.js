@@ -292,9 +292,9 @@ const Accounts = {
     this.render();
   },
 
-  async load(silent = false) {
+  async load(silent = false, forceSync = false) {
     try {
-      const d = await api('/admin/status');
+      const d = await api(forceSync ? '/admin/status?sync=1' : '/admin/status');
       State.accounts = d.accounts || [];
       State.stats = d.stats || {};
       State.activeId = d.active_account_id || (State.accounts.find(a => a.active) || {}).id || null;
@@ -315,8 +315,8 @@ const Accounts = {
   },
 
   async refresh() {
-    const ok = await this.load(false);
-    if (ok) toast('✓ 账号库已刷新', 'ok');
+    const ok = await this.load(false, true);
+    if (ok) toast('✓ 账号库已刷新并同步云端', 'ok');
   },
 
   stopTotpTicker() {

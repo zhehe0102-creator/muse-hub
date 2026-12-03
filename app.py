@@ -905,6 +905,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if cur_id:
                         store.mark(cur_id, True, "")
                         _sync_cookies(cur_id)
+                        _maybe_piggyback_quota(cur_id)
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
@@ -3220,7 +3221,15 @@ def export_accounts(_=Depends(auth)):
 
 # ------------------------- 管理：总览 -------------------------
 @app.get("/admin/status")
-def admin_status(_=Depends(auth)):
+async def admin_status(sync: bool = False, _=Depends(auth)):
+    if sync:
+        cfg = store.get_setting("remote_sync", {}) or {}
+        last_at = int(cfg.get("last_sync_at") or 0)
+        if cfg.get("auto_sync") and (cfg.get("remote_url") or "").strip() and (time.time() - last_at >= 8):
+            try:
+                await asyncio.to_thread(_run_auto_sync_once)
+            except Exception:
+                pass
     base = _public_base()
     return {
         "accounts": store.list_accounts(),
@@ -4470,21 +4479,41 @@ def open_best_account_browser(_=Depends(auth)):
 
 
 # ------------------------- 云端/后台无头全自动登录 & 批量操作 & 告警巡检 -------------------------
+def _maybe_piggyback_quota(aid: str, min_interval_sec: int = 300):
+    """低风控「搭便车」近实时额度刷新：API 生成刚完成、无头页面仍在当前账号时，
+    若距上次查额度超过 min_interval_sec（默认 5 分钟），顺手点一下 Settings 读取最新额度（0 额外启动/登录）。"""
+    try:
+        acc = store.get_account(aid)
+        if not acc:
+            return
+        q_old = acc.get("quota") or {}
+        last_chk = int(q_old.get("checked_at") or 0)
+        if last_chk and (time.time() - last_chk) < min_interval_sec:
+            return
+        q_new = engine.quota_on_current_page()
+        if isinstance(q_new, dict) and q_new.get("found"):
+            q_new["checked_at"] = int(time.time())
+            store.update_account(aid, quota=q_new)
+            _schedule_auto_sync()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _refresh_quota_after_login(aid: str):
     """自动登录成功后顺手低频查一次初始额度，方便智能路由立即可用。"""
     try:
-        with _account_operation(aid) as acc:
+        with GEN_LOCK, _account_operation(aid) as acc:
             cookies = acc.get("cookies") or {}
             if not cookies:
                 return
             engine.start()
-            q = engine.check_quota(cookies, acc.get("cookies_exp"), account_id=aid)
+            q = engine.quota(cookies, acc.get("cookies_exp"), account_id=aid)
             if isinstance(q, dict) and q.get("found"):
                 q["checked_at"] = int(time.time())
                 store.update_account(aid, quota=q)
                 _schedule_auto_sync()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("自动登录后读取初始额度失败 (%s): %s", aid, exc)
 
 
 @app.post("/admin/accounts/{aid}/auto-login")
@@ -4563,13 +4592,17 @@ def _run_batch_quota_worker(account_ids: list[str], interval_sec: float = 8.0, n
                 lbl = acc.get("email") or acc.get("label") or aid
                 with _BATCH_QUOTA_LOCK:
                     _BATCH_QUOTA_STATE["message"] = f"[{idx + 1}/{len(account_ids)}] 正在检测 {lbl}…"
+                if aid in profiles.list_open_browsers():
+                    with _BATCH_QUOTA_LOCK:
+                        _BATCH_QUOTA_STATE.update(done=idx + 1, message=f"[{idx + 1}/{len(account_ids)}] 跳过正在使用独立窗口的 {lbl}")
+                    continue
                 try:
-                    with _account_operation(aid) as locked_acc:
+                    with GEN_LOCK, _account_operation(aid) as locked_acc:
                         refreshed = _renew_and_persist(aid, wake_vm=False, force=True)
                         ck = (refreshed or locked_acc).get("cookies") or {}
                         ce = (refreshed or locked_acc).get("cookies_exp") or {}
                         engine.start()
-                        q = engine.check_quota(ck, ce, account_id=aid)
+                        q = engine.quota(ck, ce, account_id=aid)
                         if isinstance(q, dict) and q.get("found"):
                             q["checked_at"] = int(time.time())
                             store.update_account(aid, quota=q, ok=True)
@@ -4584,7 +4617,7 @@ def _run_batch_quota_worker(account_ids: list[str], interval_sec: float = 8.0, n
                 with _BATCH_QUOTA_LOCK:
                     _BATCH_QUOTA_STATE.update(done=idx + 1, ok=ok_cnt, failed=fail_cnt)
                 if idx + 1 < len(account_ids):
-                    time.sleep(max(3.0, float(interval_sec)))
+                    time.sleep(max(4.0, float(interval_sec)) + random.uniform(0.5, 2.5))
             _schedule_auto_sync()
             summary = f"巡检完成：共 {len(account_ids)} 号，正常 {ok_cnt} 号，异常/失效 {fail_cnt} 号"
             if expired_labels:
@@ -4915,11 +4948,12 @@ async def refresh_all_invite(_=Depends(auth)):
 
 @app.post("/admin/quota/refresh-all")
 async def refresh_all_quota(_=Depends(auth)):
-    targets = [a for a in store.accounts if a.get("enabled", True) and a.get("cookies")]
+    open_ids = set(profiles.list_open_browsers().keys())
+    targets = [a for a in store.accounts if a.get("enabled", True) and a.get("cookies") and a["id"] not in open_ids]
     if not targets:
-        return {"results": [], "ok_count": 0, "fail_count": 0, "message": "没有可刷新的账号"}
+        return {"results": [], "ok_count": 0, "fail_count": 0, "message": "没有可刷新的账号（已自动跳过正在开独立窗口的账号）"}
     results = []
-    for acc in targets:
+    for idx, acc in enumerate(targets):
         aid = acc["id"]
 
         def _probe(account_id=aid):
@@ -4943,12 +4977,14 @@ async def refresh_all_quota(_=Depends(auth)):
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)[:200]
             results.append({"id": aid, "label": acc.get("label"), "ok": False, "error": msg})
-        await asyncio.sleep(0)
+        if idx + 1 < len(targets):
+            # 低风控随机错峰间隔（3.5~6.5 秒），避免多号瞬间高频并发触发异常
+            await asyncio.sleep(random.uniform(3.5, 6.5))
     ok_count = sum(1 for r in results if r["ok"])
     if ok_count:
         _schedule_auto_sync()
     return {"results": results, "ok_count": ok_count, "fail_count": len(results) - ok_count,
-            "message": f"刷新完成：成功 {ok_count} 个，失败 {len(results) - ok_count} 个"}
+            "message": f"低风控错峰刷新完成：成功 {ok_count} 个，失败 {len(results) - ok_count} 个"}
 
 
 @app.post("/admin/accounts/{aid}/quota")
@@ -5475,28 +5511,54 @@ _AUTO_SYNC_LOCK = threading.Lock()
 _AUTO_SYNC_RUNNING = False
 
 
-def _schedule_auto_sync():
-    """若已开启自动双向同步，则在后台线程静默同步到远程节点（绝不阻塞前端请求）。"""
+def _run_auto_sync_once() -> dict | None:
+    """带互斥锁执行一次远端双向同步（供写后推送、定时拉取与前端点刷新时复用）。"""
     global _AUTO_SYNC_RUNNING
     cfg = store.get_setting("remote_sync", {}) or {}
     if not cfg.get("auto_sync") or not (cfg.get("remote_url") or "").strip():
-        return
+        return None
     with _AUTO_SYNC_LOCK:
         if _AUTO_SYNC_RUNNING:
-            return
+            return None
         _AUTO_SYNC_RUNNING = True
+    try:
+        return sync_with_remote({})
+    finally:
+        with _AUTO_SYNC_LOCK:
+            _AUTO_SYNC_RUNNING = False
+
+
+def _schedule_auto_sync():
+    """若已开启自动双向同步，则在后台线程静默同步到远程节点（绝不阻塞前端请求）。"""
+    cfg = store.get_setting("remote_sync", {}) or {}
+    if not cfg.get("auto_sync") or not (cfg.get("remote_url") or "").strip():
+        return
 
     def _run():
-        global _AUTO_SYNC_RUNNING
         try:
-            sync_with_remote({})
+            _run_auto_sync_once()
         except Exception as exc:  # noqa: BLE001
             log.warning("自动远程同步失败: %s", exc)
-        finally:
-            with _AUTO_SYNC_LOCK:
-                _AUTO_SYNC_RUNNING = False
 
     threading.Thread(target=_run, daemon=True, name="muse-auto-sync").start()
+
+
+async def _periodic_sync_loop():
+    """后台定时双向拉取与推送循环（每 45 秒静默同步一次，确保 Mac / VPS / Cloudflare 三端全自动一致）。"""
+    await asyncio.sleep(4)
+    while True:
+        try:
+            cfg = store.get_setting("remote_sync", {}) or {}
+            if cfg.get("auto_sync") and (cfg.get("remote_url") or "").strip():
+                res = await asyncio.to_thread(_run_auto_sync_once)
+                if isinstance(res, dict):
+                    loc = res.get("local") or {}
+                    rem = res.get("remote") or {}
+                    if (loc.get("added") or loc.get("updated") or rem.get("added") or rem.get("updated")):
+                        log.info("【多端自动同步】%s", res.get("message") or "已同步")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【多端定时同步】异常: %s", exc)
+        await asyncio.sleep(45)
 
 
 @app.get("/admin/sync/export")
@@ -6155,6 +6217,7 @@ async def _startup():
         log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
     asyncio.create_task(_keepalive_loop())
     asyncio.create_task(_daily_patrol_loop())
+    asyncio.create_task(_periodic_sync_loop())
 
 
 @app.on_event("shutdown")

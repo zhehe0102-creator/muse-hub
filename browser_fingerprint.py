@@ -158,12 +158,14 @@ def ensure_fingerprint(account: dict | None) -> dict[str, Any]:
     )
 
 
-def chrome_isolation_flags(fp: dict[str, Any]) -> list[str]:
-    """返回 Chrome 原生防关联、防 WebRTC 泄露与禁系统串号启动参数。"""
+def chrome_isolation_flags(fp: dict[str, Any], headless: bool = False) -> list[str]:
+    """返回 Chrome 原生防关联、防 WebRTC 泄露与禁系统串号启动参数。
+    可见桌面窗口省略 --disable-blink-features=AutomationControlled，避免 Chrome 顶部弹出
+    「不受支持的命令行标记」黄条警告（webdriver 隐藏仍由 CDP 脚本在页面层完整生效）。"""
     ww = int(fp.get("window_width") or 1360)
     wh = int(fp.get("window_height") or 880)
     locale = str(fp.get("locale") or "en-US")
-    return [
+    flags = [
         f"--window-size={ww},{wh}",
         f"--lang={locale}",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -173,9 +175,11 @@ def chrome_isolation_flags(fp: dict[str, Any]) -> list[str]:
         "--disable-background-networking",
         "--disable-component-update",
         "--no-pings",
-        "--disable-blink-features=AutomationControlled",
         "--disable-features=MediaRouter,Translate",
     ]
+    if headless:
+        flags.append("--disable-blink-features=AutomationControlled")
+    return flags
 
 
 def build_stealth_script(fp: dict[str, Any], badge_info: dict[str, Any] | None = None) -> str:
