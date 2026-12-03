@@ -124,18 +124,27 @@ if [ ! -d .venv ]; then
 fi
 
 mkdir -p data
-# 若从带临时 MITM 证书的代理壳启动，剥离临时证书与临时代理变量，防止后台守护进程脱离原壳后 TLS 失败
-case "${REQUESTS_CA_BUNDLE:-}${SSL_CERT_FILE:-}" in
-  *proxy_cert_*)
-    unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
-    ;;
-esac
+# 清理可能从临时终端/代理壳继承的临时证书与代理变量，防止后台守护进程脱离原壳后出现 ProxyError / TLS 失败
 unset REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE
-nohup .venv/bin/python -m uvicorn app:app --host "$HOST" --port "$PORT" \
-  > "$(dirname "$0")/server.log" 2>&1 &
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
+
+# 使用 start_new_session=True 彻底脱离当前终端/父进程组，防止父壳退出或任务重启时误杀后台服务
+.venv/bin/python -c '
+import os, subprocess, sys
+log_path = os.path.join(os.getcwd(), "server.log")
+log_fp = open(log_path, "ab", buffering=0)
+subprocess.Popen(
+    [sys.executable, "-m", "uvicorn", "app:app", "--host", sys.argv[1], "--port", sys.argv[2]],
+    stdin=subprocess.DEVNULL,
+    stdout=log_fp,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+    close_fds=True,
+)
+' "$HOST" "$PORT"
 
 for _ in $(seq 1 30); do
-  if curl -s --max-time 1 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+  if curl --noproxy '*' -s --max-time 1 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
     show_info
     exit 0
   fi

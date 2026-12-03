@@ -38,6 +38,31 @@ for _ca_var in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"):
         os.environ.pop(_ca_var, None)
 
 
+def _prune_dead_loopback_proxies():
+    """清理不可达的本机临时代理环境变量（防止从已退出的代理壳继承死端口导致 ProxyError）。"""
+    import socket
+    from urllib.parse import urlsplit
+
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        raw = (os.environ.get(var) or "").strip()
+        if not raw:
+            continue
+        try:
+            u = urlsplit(raw if "://" in raw else f"http://{raw}")
+            host = (u.hostname or "").lower()
+            port = u.port
+            if host in ("127.0.0.1", "localhost", "::1") and port:
+                with socket.socket(socket.AF_INET if host != "::1" else socket.AF_INET6, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.25)
+                    if s.connect_ex((host, port)) != 0:
+                        os.environ.pop(var, None)
+        except Exception:
+            pass
+
+
+_prune_dead_loopback_proxies()
+
+
 def _env(key: str, default: str) -> str:
     return os.environ.get(key, default)
 

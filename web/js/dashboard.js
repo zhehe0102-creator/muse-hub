@@ -11,7 +11,7 @@ const Dashboard = {
   refImages: { image: null, video: null }, // { name, dataUrl }
   pgPollTimer: null,
 
-  async load() {
+  async load(silent = false) {
     try {
       const [statusRes, overviewRes] = await Promise.allSettled([
         api('/admin/status'),
@@ -36,9 +36,11 @@ const Dashboard = {
       this.renderActiveSelect();
       this.renderQuotaCards();
       this.updateNavBadge();
+      return true;
     } catch (e) {
       if (State.authOK === false) renderAuthGate();
-      else toast('加载失败：' + e.message, 'bad');
+      else if (!silent) toast('加载失败：' + e.message, 'bad');
+      return false;
     }
   },
 
@@ -660,8 +662,8 @@ const Dashboard = {
 
   async refreshAll() {
     toast('正在刷新网关状态…');
-    await this.load();
-    toast('✓ 已刷新', 'ok');
+    const ok = await this.load(false);
+    if (ok) toast('✓ 网关状态已刷新', 'ok');
   },
 
   async refreshQuota() {

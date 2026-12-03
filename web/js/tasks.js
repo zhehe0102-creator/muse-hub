@@ -28,6 +28,7 @@ const Tasks = {
     }
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
+      if (document.hidden) return;
       if (State.page !== 'tasks') {
         this.stopPolling();
         return;
@@ -63,6 +64,7 @@ const Tasks = {
       this.render();
       this.ensurePolling();
     } catch (e) {
+      if (State.authOK === false) return renderAuthGate();
       if (!silent) {
         $('taskBody').innerHTML = `<tr><td colspan="8" class="empty">加载失败：${esc(e.message)}</td></tr>`;
       }

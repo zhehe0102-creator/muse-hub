@@ -51,7 +51,7 @@ class ReleaseIntegrationTests(unittest.TestCase):
         docker=(ROOT/'Dockerfile').read_text()
         for name in ['generation_timing.py','thumbnails.py']:
             self.assertIn(name,docker);self.assertIn(name,app.TRACKED_REPO_PATHS)
-        for name in ['GENERATION_QUEUE.md','VERSION_REPORTING.md']:
+        for name in ['README.md','deploy-all.sh']:
             self.assertIn(name,app.TRACKED_REPO_PATHS)
 
     def test_queue_put_preflight_is_allowed(self):

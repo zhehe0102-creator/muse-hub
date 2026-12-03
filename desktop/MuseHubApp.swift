@@ -105,6 +105,13 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var pendingDownloadURL: URL?
     private var cachedOpenBrowsers: [(id: String, title: String)] = []
     private var isFetchingBrowsers = false
+    private var lastAutoRecoverAt: Date = .distantPast
+    private lazy var directSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 4.0
+        return URLSession(configuration: cfg)
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let appIcon = Bundle.main.image(forResource: NSImage.Name("AppIcon")) {
@@ -529,7 +536,8 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private func checkHealth(url: URL, completion: @escaping (Bool) -> Void) {
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.5
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
+        let sess = (url.host == "127.0.0.1" || url.host == "localhost") ? directSession : URLSession.shared
+        sess.dataTask(with: req) { _, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             completion(code == 200)
         }.resume()
@@ -662,6 +670,19 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func reloadWebView() {
+        if AppConfig.connectionMode != "remote" {
+            ensureLocalServiceRunning { [weak self] ok in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if ok {
+                        self.loadTargetURL()
+                    } else {
+                        self.showStartupFailureAlert()
+                    }
+                }
+            }
+            return
+        }
         loadTargetURL()
     }
 
@@ -865,6 +886,27 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        // 本地模式若后台服务意外退出导致无法连接，自动拉起本地服务并重载一次
+        if AppConfig.connectionMode != "remote",
+           nsErr.domain == NSURLErrorDomain,
+           [NSURLErrorCannotConnectToHost, NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost].contains(nsErr.code),
+           Date().timeIntervalSince(lastAutoRecoverAt) > 10 {
+            lastAutoRecoverAt = Date()
+            showSplash("检测到本地服务未启动，正在自动拉起并重连…")
+            ensureLocalServiceRunning { [weak self] ok in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if ok {
+                        self.loadTargetURL()
+                    } else {
+                        self.hideSplash()
+                        self.showStartupFailureAlert()
+                    }
+                }
+            }
+            return
+        }
         hideSplash()
     }
 

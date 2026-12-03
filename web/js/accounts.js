@@ -292,7 +292,7 @@ const Accounts = {
     this.render();
   },
 
-  async load() {
+  async load(silent = false) {
     try {
       const d = await api('/admin/status');
       State.accounts = d.accounts || [];
@@ -306,10 +306,17 @@ const Accounts = {
       this.render();
       this.renderWarn();
       Dashboard.updateNavBadge();
+      return true;
     } catch (e) {
       if (State.authOK === false) renderAuthGate();
-      else toast('加载失败：' + e.message, 'bad');
+      else if (!silent) toast('加载失败：' + e.message, 'bad');
+      return false;
     }
+  },
+
+  async refresh() {
+    const ok = await this.load(false);
+    if (ok) toast('✓ 账号库已刷新', 'ok');
   },
 
   stopTotpTicker() {

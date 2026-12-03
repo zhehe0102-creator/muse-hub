@@ -56,7 +56,22 @@ async function api(path, opts = {}) {
   }
   if (State.key) headers['Authorization'] = 'Bearer ' + State.key;
 
-  const r = await fetch(path, { ...opts, headers });
+  const method = String(opts.method || 'GET').toUpperCase();
+  const canRetry = method === 'GET' && opts._retried !== true;
+  let r;
+  try {
+    r = await fetch(path, { ...opts, headers });
+  } catch (netErr) {
+    if (canRetry) {
+      await new Promise(res => setTimeout(res, 450));
+      return api(path, { ...opts, _retried: true });
+    }
+    const rawMsg = String((netErr && netErr.message) || netErr || '');
+    if (/load failed|failed to fetch|networkerror|fetch/i.test(rawMsg)) {
+      throw new Error('无法连接 Muse Hub 后台服务（请确认服务运行中，桌面端可按 ⌘R 自动拉起）');
+    }
+    throw new Error(rawMsg || '网络连接失败，请稍后重试');
+  }
   const txt = await r.text();
   let data = null;
   try { data = JSON.parse(txt); } catch (e) { /* 非 JSON */ }

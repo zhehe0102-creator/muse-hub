@@ -6,12 +6,12 @@ function boot() {
   goPage(valid.includes(hash) ? hash : 'accounts');
   setInterval(() => {
     if (document.hidden) return;
-    if (State.page === 'dashboard' && State.authOK !== false) Dashboard.load();
+    if (State.page === 'dashboard' && State.authOK !== false) Dashboard.load(true);
   }, 60000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && State.authOK !== false) {
-      if (State.page === 'dashboard' && typeof Dashboard !== 'undefined') Dashboard.load();
-      else if (State.page === 'accounts' && typeof Accounts !== 'undefined') Accounts.load();
+      if (State.page === 'dashboard' && typeof Dashboard !== 'undefined') Dashboard.load(true);
+      else if (State.page === 'accounts' && typeof Accounts !== 'undefined') Accounts.load(true);
     }
   });
 }

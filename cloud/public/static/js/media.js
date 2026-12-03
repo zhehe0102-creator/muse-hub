@@ -29,6 +29,7 @@ const Media = {
       this.updateFilterCounts();
       this.render();
     } catch (e) {
+      if (State.authOK === false) return renderAuthGate();
       $('mediaGrid').innerHTML = `<div class="empty-state" style="grid-column:1/-1"><p>加载失败：${esc(e.message)}</p></div>`;
     }
   },

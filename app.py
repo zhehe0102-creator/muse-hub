@@ -2516,7 +2516,7 @@ _SSE_HEADERS = {
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(req: ChatRequest, request: Request = None, response: Response = None, _=Depends(api_auth)):
+async def chat_completions(req: ChatRequest, response: Response = None, request: Request = None, _=Depends(api_auth)):
     """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
 
     说明：muse.ai 网页是**自动路由**的 agent，界面上没有模型选择器，所有请求
@@ -3232,8 +3232,10 @@ def admin_status(_=Depends(auth)):
         "legacy_sources": _discover_legacy_sources(),
         "generation_queue": QUEUE_POLICY.settings(),
         "tasks": store.list_tasks(20),
-        "media_count": len(os.listdir(CFG.media_dir))
-        if os.path.isdir(CFG.media_dir) else 0,
+        "media_count": sum(
+            1 for n in os.listdir(CFG.media_dir)
+            if not n.startswith(".") and os.path.isfile(os.path.join(CFG.media_dir, n))
+        ) if os.path.isdir(CFG.media_dir) else 0,
         "browser_running": bool(engine.proc and engine.proc.poll() is None),
         "essential_cookies": list(ESSENTIAL_COOKIES),
         "base_url": f"{base}/v1" if base else "",
@@ -5218,6 +5220,8 @@ def admin_media(_=Depends(auth)):
     video_count = 0
     if os.path.isdir(d):
         for name in os.listdir(d):
+            if name.startswith("."):
+                continue
             p = os.path.join(d, name)
             if not os.path.isfile(p):
                 continue

@@ -28,6 +28,7 @@ const Settings = {
       await this.loadAlertsConfig();
     } catch (e) {
       if (State.authOK === false) renderAuthGate();
+      else toast('读取设置失败：' + e.message, 'bad');
     }
   },
 

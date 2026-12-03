@@ -413,13 +413,9 @@ export async function onRequest(context) {
         }
         sharedProxyCfg = { ...srcAcc.proxy };
       } else if (typeof body.proxy === "string" && body.proxy.trim()) {
-        sharedProxyCfg = { server: body.proxy.trim(), username: "", password: "" };
+        sharedProxyCfg = parseProxyInput({ server: body.proxy.trim() });
       } else if (body.proxy && typeof body.proxy === "object" && String(body.proxy.server || "").trim()) {
-        sharedProxyCfg = {
-          server: String(body.proxy.server).trim(),
-          username: String(body.proxy.username || "").trim(),
-          password: String(body.proxy.password || ""),
-        };
+        sharedProxyCfg = parseProxyInput(body.proxy);
       } else {
         return errResp("请输入一条代理地址或选择已有代理", 400);
       }
@@ -448,7 +444,7 @@ export async function onRequest(context) {
           acc.note = `已绑定共用独立代理 (${sharedProxyCfg.server})`;
         } else if (action === "assign_proxies") {
           if (idx >= proxyList.length) break;
-          acc.proxy = { server: proxyList[idx], username: "", password: "" };
+          acc.proxy = parseProxyInput({ server: proxyList[idx] });
           acc.proxy_status = {};
           acc.note = "已批量绑定独立代理";
         } else if (action === "clear_proxy") {
@@ -830,9 +826,9 @@ export async function onRequest(context) {
     }
   }
 
-  // ---------- 仅本机/Ubuntu 可用的桌面浏览器与网关操作提示 ----------
+  // ---------- 仅本机 / Linux 服务器可用的浏览器与网关操作提示 ----------
   return errResp(
-    "该操作依赖本机 Chrome 浏览器或 API 网关，请在本地 Mac 或华为云 Ubuntu 的 Muse Hub 中执行（云端 Cloudflare 版本负责 7×24 全球账号管理、2FA 算码、一键收码与实时双向同步）",
+    "该操作依赖本机或 Linux 服务器的 Chrome 浏览器与代理探测能力，请在本地桌面端或 Linux 云端节点的 Muse Hub 中执行（Cloudflare 云端版负责 7×24 全球账号管理、2FA 算码、一键收码、代理配置与多端双向同步）",
     400,
   );
 }
