@@ -19,8 +19,8 @@
 
 <div class="app-container">
 
-  <!-- ===== 左侧悬浮胶囊导航 ===== -->
-  <nav class="side-nav" id="sideNav">
+  <!-- ===== 底部悬浮 Dock 导航栏 ===== -->
+  <nav class="side-nav" id="sideNav" aria-label="主导航">
     <div class="side-nav-brand">
       <div class="logo-dot">M</div>
       <span class="brand-text">Muse Hub</span>
@@ -304,6 +304,7 @@
           <button class="btn-primary btn-sm" id="btnAutoLoginPending" onclick="Accounts.batchAutoLoginPending()" title="在后台隔离无头浏览器中自动登录全部待登录账号（支持密码+2FA与接码链接）">🤖 自动登录待登号</button>
           <button class="btn-ghost btn-sm" id="btnAntiBanAudit" onclick="Accounts.openAntiBanAudit()" title="全库扫描同IP关联、跨区代理、主力号分层与冷却状态">🛡 防封体检</button>
           <button class="btn-ghost btn-sm" id="btnPrivacyMask" onclick="Accounts.togglePrivacyMask()" title="一键模糊邮箱与备注防窥屏（快捷键 L）">👁 隐私遮罩</button>
+          <button class="btn-ghost btn-sm" onclick="Accounts.openSharedProxyModal()" title="选择多个账号绑定并共用同一个独立代理节点">🌐 共用代理</button>
           <button class="btn-ghost btn-sm" onclick="Import.openCardImport()">+ 粘贴卡密</button>
           <button class="btn-ghost btn-sm" id="btnQuickLoginTop" onclick="QuickLogin.open()">Chrome 快登</button>
           <button class="btn-ghost btn-sm" id="btnBatchMode" onclick="Accounts.toggleBatchMode()">批量管理</button>
@@ -378,7 +379,8 @@
         <div class="flex items-center gap-2" style="flex-wrap:wrap">
           <button class="btn-primary btn-xs" onclick="Accounts.batchAutoLoginSelected()">🤖 批量自动登录</button>
           <button class="btn-ghost btn-xs" onclick="Accounts.batchCheckQuota()">📊 批量查额度</button>
-          <button class="btn-ghost btn-xs" onclick="Accounts.batchAssignProxies()">🌐 1对1 绑代理</button>
+          <button class="btn-primary btn-xs" onclick="Accounts.openSharedProxyModal(Array.from(Accounts.selectedIds))">🌐 共用同一代理</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchAssignProxies()">🔀 1对1 绑代理</button>
           <button class="btn-ghost btn-xs" onclick="Accounts.batchAllowApi(false)">🛡 仅手工自用</button>
           <button class="btn-ghost btn-xs" onclick="Accounts.batchAllowApi(true)">⚡ 允许 API</button>
           <button class="btn-ghost btn-xs" onclick="Accounts.batchAddGroupTag()">🏷 批量加标签</button>

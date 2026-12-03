@@ -3640,10 +3640,11 @@ def batch_accounts_action(payload: dict = Body(...), _=Depends(auth)):
                 changes["color"] = str(payload.get("color"))
             if changes and store.update_account(aid, **changes):
                 affected += 1
-        elif action == "assign_proxies":
+        elif action in ("assign_proxies", "assign_shared_proxy", "clear_proxy"):
             pass
         else:
             raise HTTPException(400, f"不支持的批量操作: {action}")
+    skipped_busy: list[str] = []
     if action == "assign_proxies":
         raw_list = payload.get("proxies")
         if isinstance(raw_list, str):
@@ -3657,16 +3658,92 @@ def batch_accounts_action(payload: dict = Body(...), _=Depends(auth)):
         for idx, aid in enumerate(ids):
             if idx >= len(proxy_lines):
                 break
+            if aid in ACCOUNT_POOL.busy_accounts:
+                skipped_busy.append(aid)
+                continue
             try:
-                cfg = ProxyConfig(server=proxy_lines[idx]).configuration()
+                cfg = AccountProxy.model_validate({"server": proxy_lines[idx]}).configuration()
             except Exception as exc:  # noqa: BLE001
                 raise HTTPException(400, f"第 {idx + 1} 条代理格式有误: {exc}") from None
             if store.update_account(aid, proxy=cfg, proxy_status={}, note="已批量绑定独立代理"):
+                store.append_event(aid, "proxy", f"已 1对1 绑定独立代理 {cfg['server']}")
                 engine._last_http_renew.pop(aid, None)
                 affected += 1
+    elif action == "assign_shared_proxy":
+        source_aid = str(payload.get("source_account_id") or "").strip()
+        raw_proxy = payload.get("proxy")
+        cfg: dict | None = None
+        inherited_status: dict = {}
+        if source_aid:
+            src_acc = store.get_account(source_aid)
+            src_proxy = (src_acc or {}).get("proxy") or {}
+            if not src_proxy.get("server"):
+                raise HTTPException(400, "所选来源账号尚未配置独立代理")
+            cfg = copy.deepcopy(src_proxy)
+            src_ps = (src_acc or {}).get("proxy_status") or {}
+            if src_ps.get("proxy_reachable"):
+                inherited_status = {
+                    "ok": bool(src_ps.get("ok")),
+                    "proxy_configured": True,
+                    "proxy_reachable": True,
+                    "exit_ip": src_ps.get("exit_ip"),
+                    "exit_country": src_ps.get("exit_country"),
+                    "checked_at": src_ps.get("checked_at") or int(time.time()),
+                    "message": src_ps.get("message") or "继承同代理出口检测结果",
+                }
+        elif isinstance(raw_proxy, str) and raw_proxy.strip():
+            try:
+                cfg = AccountProxy.model_validate({"server": raw_proxy.strip()}).configuration()
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(400, f"代理格式有误: {exc}") from None
+        elif isinstance(raw_proxy, dict) and str(raw_proxy.get("server") or "").strip():
+            try:
+                cfg = AccountProxy.model_validate(raw_proxy).configuration()
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(400, f"代理格式有误: {exc}") from None
+        else:
+            raise HTTPException(400, "请输入一条代理地址或选择要复用的已有代理")
+
+        # 若前端刚刚测过连通性且传回有效 proxy_status，可直接沿用出口 IP/地区
+        ps_in = payload.get("proxy_status")
+        if isinstance(ps_in, dict) and ps_in.get("proxy_reachable") and ps_in.get("exit_ip"):
+            inherited_status = {
+                "ok": True,
+                "proxy_configured": True,
+                "proxy_reachable": True,
+                "exit_ip": str(ps_in.get("exit_ip")),
+                "exit_country": (str(ps_in.get("exit_country") or "").strip().upper() or None),
+                "checked_at": int(ps_in.get("checked_at") or time.time()),
+                "message": str(ps_in.get("message") or "共用代理连通性检测通过")[:200],
+            }
+
+        with ACCOUNT_POOL.cond:
+            for aid in ids:
+                if aid in ACCOUNT_POOL.busy_accounts:
+                    skipped_busy.append(aid)
+                    continue
+                if store.update_account(
+                    aid,
+                    proxy=copy.deepcopy(cfg),
+                    proxy_status=dict(inherited_status),
+                    note=f"已绑定共用独立代理 ({cfg['server']})",
+                ):
+                    store.append_event(aid, "proxy", f"已批量绑定共用独立代理 {cfg['server']}（共 {len(ids)} 号）")
+                    engine._last_http_renew.pop(aid, None)
+                    affected += 1
+    elif action == "clear_proxy":
+        with ACCOUNT_POOL.cond:
+            for aid in ids:
+                if aid in ACCOUNT_POOL.busy_accounts:
+                    skipped_busy.append(aid)
+                    continue
+                if store.update_account(aid, proxy={}, proxy_status={}, note="已移除独立代理，恢复默认网络"):
+                    store.append_event(aid, "proxy", "已批量移除独立代理")
+                    engine._last_http_renew.pop(aid, None)
+                    affected += 1
     if affected:
         _schedule_auto_sync()
-    return {"ok": True, "action": action, "affected": affected}
+    return {"ok": True, "action": action, "affected": affected, "skipped_busy": skipped_busy}
 
 
 @app.post("/admin/accounts/export-cards")
@@ -3839,6 +3916,77 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
                     store.update_account(aid, proxy_status=dict(recorded))
         result["tested_saved_proxy"] = tested_saved
         return result
+
+
+@app.post("/admin/proxy/test")
+def test_standalone_proxy(payload: dict = Body(...), _=Depends(auth)):
+    """独立代理连通性与出口地区预检（供多账号共用代理弹窗先测速再一键下发）。"""
+    import ipaddress
+    import requests
+
+    source_aid = str(payload.get("source_account_id") or "").strip()
+    raw_proxy = payload.get("proxy")
+    if source_aid:
+        src = store.get_account(source_aid)
+        proxy = (src or {}).get("proxy") or {}
+        if not proxy.get("server"):
+            raise HTTPException(400, "所选来源账号尚未配置独立代理")
+    elif isinstance(raw_proxy, str) and raw_proxy.strip():
+        try:
+            proxy = AccountProxy.model_validate({"server": raw_proxy.strip()}).configuration()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"代理格式有误: {exc}") from None
+    elif isinstance(raw_proxy, dict) and str(raw_proxy.get("server") or "").strip():
+        try:
+            proxy = AccountProxy.model_validate(raw_proxy).configuration()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"代理格式有误: {exc}") from None
+    else:
+        raise HTTPException(400, "请输入代理地址后再测试")
+
+    result = {
+        "ok": False,
+        "proxy_configured": True,
+        "proxy_reachable": False,
+        "exit_ip": None,
+        "exit_country": None,
+        "checked_at": int(time.time()),
+        "message": "",
+    }
+    try:
+        with request_proxy_context(proxy) as proxy_options, requests.Session() as session:
+            session.trust_env = False
+            ip_val = None
+            country_val = None
+            try:
+                geo = session.get("https://ipwho.is/", timeout=(5, 8), allow_redirects=False, **proxy_options)
+                if geo.status_code == 200:
+                    gj = geo.json()
+                    if gj.get("ip"):
+                        ip_val = str(ipaddress.ip_address(gj["ip"]))
+                        cc = (gj.get("country_code") or "").strip().upper()
+                        if cc:
+                            country_val = cc
+            except Exception:  # noqa: BLE001
+                pass
+            if not ip_val:
+                resp = session.get("https://api.ipify.org?format=json", timeout=(5, 10), allow_redirects=False, **proxy_options)
+                if resp.status_code != 200:
+                    raise MuseProxyError("代理出口检测未成功，请检查代理连接或认证")
+                ip_val = str(ipaddress.ip_address(resp.json()["ip"]))
+        result.update(
+            ok=True,
+            proxy_reachable=True,
+            exit_ip=ip_val,
+            exit_country=country_val,
+            checked_at=int(time.time()),
+            message=f"代理连通正常（出口 IP: {ip_val}{f' / {country_val}' if country_val else ''}）",
+        )
+    except MuseProxyError as exc:
+        result["message"] = str(exc)
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        result["message"] = "代理连接失败，请检查协议（http/socks5）、端口、账密或网络"
+    return result
 
 
 @app.delete("/admin/accounts/{aid}")

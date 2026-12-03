@@ -434,6 +434,8 @@ function goPage(name) {
     b.classList.toggle('active', b.dataset.page === name);
   });
   $$('.page').forEach(p => { p.hidden = p.id !== 'page-' + name; });
+  const mc = $('mainContent');
+  if (mc) mc.scrollTop = 0;
 
   if (name === 'dashboard') Dashboard.load();
   if (name === 'accounts') Accounts.load();

@@ -403,9 +403,37 @@ export async function onRequest(context) {
     const action = String(body.action || "").trim();
     if (!ids.length) return errResp("请先勾选至少一个账号", 400);
 
+    let sharedProxyCfg = null;
+    if (action === "assign_shared_proxy") {
+      const srcId = String(body.source_account_id || "").trim();
+      if (srcId) {
+        const srcAcc = await getAccountById(db, srcId);
+        if (!srcAcc || !srcAcc.proxy || !srcAcc.proxy.server) {
+          return errResp("所选来源账号尚未配置独立代理", 400);
+        }
+        sharedProxyCfg = { ...srcAcc.proxy };
+      } else if (typeof body.proxy === "string" && body.proxy.trim()) {
+        sharedProxyCfg = { server: body.proxy.trim(), username: "", password: "" };
+      } else if (body.proxy && typeof body.proxy === "object" && String(body.proxy.server || "").trim()) {
+        sharedProxyCfg = {
+          server: String(body.proxy.server).trim(),
+          username: String(body.proxy.username || "").trim(),
+          password: String(body.proxy.password || ""),
+        };
+      } else {
+        return errResp("请输入一条代理地址或选择已有代理", 400);
+      }
+    }
+    const proxyList = action === "assign_proxies"
+      ? (Array.isArray(body.proxies)
+        ? body.proxies.map(x => String(x || "").trim()).filter(Boolean)
+        : String(body.proxies || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean))
+      : [];
+
     let affected = 0;
     const now = Math.floor(Date.now() / 1000);
-    for (const id of ids) {
+    for (let idx = 0; idx < ids.length; idx++) {
+      const id = ids[idx];
       if (action === "delete") {
         if (await deleteAccount(db, id)) affected += 1;
       } else {
@@ -413,7 +441,21 @@ export async function onRequest(context) {
         if (!acc) continue;
         if (action === "enable") acc.enabled = true;
         else if (action === "disable") acc.enabled = false;
-        else if (action === "tag") {
+        else if (action === "set_allow_api") acc.allow_api = Boolean(body.allow_api ?? true);
+        else if (action === "assign_shared_proxy") {
+          acc.proxy = { ...sharedProxyCfg };
+          acc.proxy_status = body.proxy_status && body.proxy_status.proxy_reachable ? { ...body.proxy_status } : {};
+          acc.note = `已绑定共用独立代理 (${sharedProxyCfg.server})`;
+        } else if (action === "assign_proxies") {
+          if (idx >= proxyList.length) break;
+          acc.proxy = { server: proxyList[idx], username: "", password: "" };
+          acc.proxy_status = {};
+          acc.note = "已批量绑定独立代理";
+        } else if (action === "clear_proxy") {
+          acc.proxy = {};
+          acc.proxy_status = {};
+          acc.note = "已移除独立代理，恢复默认网络";
+        } else if (action === "tag") {
           if (body.remark !== undefined && String(body.remark).trim() !== "") acc.remark = String(body.remark).trim();
           if (body.region_hint !== undefined && String(body.region_hint).trim() !== "") acc.region_hint = String(body.region_hint).trim().toUpperCase();
           if (body.color !== undefined && String(body.color) !== "__keep__") acc.color = String(body.color);

@@ -1616,6 +1616,281 @@ const Accounts = {
     });
   },
 
+  _collectExistingProxies(excludeAccountId = null) {
+    const map = new Map();
+    for (const a of (State.accounts || [])) {
+      const p = a.proxy || {};
+      const srv = (p.server || '').trim();
+      if (!srv) continue;
+      const key = `${srv.toLowerCase()}|${p.username || ''}`;
+      if (!map.has(key)) {
+        const ps = a.proxy_status || {};
+        map.set(key, {
+          server: srv,
+          username: p.username || '',
+          has_password: Boolean(p.has_password),
+          source_account_id: a.id,
+          count: 1,
+          exit_country: ps.exit_country || '',
+          exit_ip: ps.exit_ip || '',
+          sample_label: a.email || a.label || a.id,
+        });
+      } else {
+        const item = map.get(key);
+        item.count += 1;
+        if (excludeAccountId && item.source_account_id === excludeAccountId && a.id !== excludeAccountId) {
+          item.source_account_id = a.id;
+        }
+      }
+    }
+    return Array.from(map.values()).sort((x, y) => y.count - x.count);
+  },
+
+  openSharedProxyModal(initialIds = null, initialSourceAccountId = null, initialProxyObj = null) {
+    const allAccounts = State.accounts || [];
+    if (!allAccounts.length) return toast('账号库为空，请先添加账号', 'warn');
+
+    const chosen = new Set(
+      Array.isArray(initialIds) && initialIds.length
+        ? initialIds
+        : Array.from(this.selectedIds || [])
+    );
+    const presets = this._collectExistingProxies();
+    let activeSourceId = initialSourceAccountId || '';
+    let lastTestedStatus = null;
+
+    const initServer = (initialProxyObj && initialProxyObj.server)
+      || (activeSourceId ? ((allAccounts.find(a => a.id === activeSourceId)?.proxy) || {}).server || '' : '');
+    const initUser = (initialProxyObj && initialProxyObj.username)
+      || (activeSourceId ? ((allAccounts.find(a => a.id === activeSourceId)?.proxy) || {}).username || '' : '');
+    const initHasPass = Boolean(
+      activeSourceId && ((allAccounts.find(a => a.id === activeSourceId)?.proxy) || {}).has_password
+    );
+
+    const presetHtml = presets.length
+      ? `<div class="preview-item mb-3">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px">♻️ 一键复用已有账号的独立代理（自动继承已保存密码）</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap" id="spPresetList">
+            ${presets.map(pr => `
+              <button type="button" class="${activeSourceId === pr.source_account_id ? 'btn-primary' : 'btn-ghost'} btn-xs sp-preset-btn"
+                data-src="${esc(pr.source_account_id)}" data-srv="${esc(pr.server)}" data-usr="${esc(pr.username)}" data-haspw="${pr.has_password ? '1' : '0'}">
+                🌐 ${esc(pr.server)}${pr.exit_country ? ` [${esc(pr.exit_country)}]` : ''} · ${pr.count}号在用
+              </button>`).join('')}
+          </div>
+        </div>`
+      : '';
+
+    openModal({
+      title: '多账号共用同一个独立代理',
+      wide: true,
+      body: `
+        <div class="hint mb-3">
+          可勾选任意多个账号统一绑定到<b>同一条独立代理节点</b>（支持 <code>socks5://user:pass@host:port</code>、<code>http://user:pass@host:port</code> 或复用已有节点）。这些账号的自动登录、独立浏览器窗口、查额度与 API 请求都会统一走此代理。
+        </div>
+        ${presetHtml}
+        <div class="form-group mb-2">
+          <label>独立代理地址（支持直接粘贴含账密的完整 URL）</label>
+          <input type="text" id="spServer" value="${esc(initServer)}" placeholder="socks5://user:pass@host:1080 或 http://127.0.0.1:7897">
+        </div>
+        <div class="form-row mb-2">
+          <div class="form-group">
+            <label>用户名（可选，粘贴完整 URL 时可留空）</label>
+            <input type="text" id="spUser" value="${esc(initUser)}" autocomplete="off">
+          </div>
+          <div class="form-group">
+            <label>密码（可选）</label>
+            <input type="password" id="spPass" placeholder="${initHasPass ? '••••••（已从复用节点继承密码）' : ''}" autocomplete="new-password">
+          </div>
+        </div>
+        <div id="spTestRes" class="hint mb-3">填写或选择代理后，可先点下方「测试连通性」核验出口 IP 与国家，再一键下发。</div>
+
+        <div class="preview-item">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div style="font-size:13px;font-weight:700">选择要使用此独立代理的账号（已选 <span id="spSelCnt">${chosen.size}</span> / ${allAccounts.length}）</div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <button type="button" class="btn-ghost btn-xs" id="spPickAll">全选当前</button>
+              <button type="button" class="btn-ghost btn-xs" id="spPickPending">仅待登录</button>
+              <button type="button" class="btn-ghost btn-xs" id="spPickNoProxy">仅未绑代理</button>
+              <button type="button" class="btn-ghost btn-xs" id="spPickNone">清空</button>
+            </div>
+          </div>
+          <input type="text" id="spSearch" placeholder="按邮箱、备注、地区（如 JP）或当前代理筛选账号…" style="margin-bottom:8px">
+          <div id="spAccList" style="max-height:240px;overflow:auto;display:flex;flex-direction:column;gap:4px"></div>
+        </div>`,
+      footer: `
+        <button class="btn-danger" data-clear-all title="清除已勾选账号的独立代理配置">批量移除代理</button>
+        <button class="btn-ghost" data-test>测试连通性</button>
+        <button class="btn-ghost" data-cancel>取消</button>
+        <button class="btn-primary" data-apply>应用到已选 (<span id="spBtnCnt">${chosen.size}</span>) 个账号</button>`,
+      onMount(ov, closeFn) {
+        const srvEl = ov.querySelector('#spServer');
+        const usrEl = ov.querySelector('#spUser');
+        const pwdEl = ov.querySelector('#spPass');
+        const resBox = ov.querySelector('#spTestRes');
+        const searchEl = ov.querySelector('#spSearch');
+        const listEl = ov.querySelector('#spAccList');
+        const selCntEl = ov.querySelector('#spSelCnt');
+        const btnCntEl = ov.querySelector('#spBtnCnt');
+
+        const markCustom = () => {
+          activeSourceId = '';
+          lastTestedStatus = null;
+          ov.querySelectorAll('.sp-preset-btn').forEach(b => {
+            b.classList.remove('btn-primary');
+            b.classList.add('btn-ghost');
+          });
+          if (pwdEl && pwdEl.placeholder.includes('继承')) pwdEl.placeholder = '';
+        };
+        srvEl.addEventListener('input', markCustom);
+        usrEl.addEventListener('input', markCustom);
+        pwdEl.addEventListener('input', markCustom);
+
+        ov.querySelectorAll('.sp-preset-btn').forEach(btn => {
+          btn.onclick = () => {
+            activeSourceId = btn.dataset.src || '';
+            srvEl.value = btn.dataset.srv || '';
+            usrEl.value = btn.dataset.usr || '';
+            pwdEl.value = '';
+            pwdEl.placeholder = btn.dataset.haspw === '1' ? '••••••（将自动继承已保存密码）' : '';
+            lastTestedStatus = null;
+            ov.querySelectorAll('.sp-preset-btn').forEach(b => {
+              const on = b === btn;
+              b.classList.toggle('btn-primary', on);
+              b.classList.toggle('btn-ghost', !on);
+            });
+            resBox.textContent = `已选择复用代理 ${srvEl.value}（密码将由后端安全继承）。`;
+          };
+        });
+
+        const getVisible = () => {
+          const q = (searchEl.value || '').trim().toLowerCase();
+          return allAccounts.filter(a => {
+            if (!q) return true;
+            const hay = [a.email, a.label, a.remark, a.region_hint, (a.proxy || {}).server, ...(a.tags || [])].join(' ').toLowerCase();
+            return hay.includes(q);
+          });
+        };
+
+        const syncCounts = () => {
+          if (selCntEl) selCntEl.textContent = chosen.size;
+          if (btnCntEl) btnCntEl.textContent = chosen.size;
+        };
+
+        const renderList = () => {
+          const vis = getVisible();
+          if (!vis.length) {
+            listEl.innerHTML = '<div class="text-muted" style="padding:12px;text-align:center;font-size:12px">没有匹配的账号</div>';
+            syncCounts();
+            return;
+          }
+          listEl.innerHTML = vis.map(a => {
+            const checked = chosen.has(a.id);
+            const curSrv = (a.proxy || {}).server || '';
+            return `<label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:8px;cursor:pointer;border:1px solid var(--border);background:${checked ? 'rgba(99,102,241,.08)' : 'transparent'}">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <input type="checkbox" data-aid="${esc(a.id)}" ${checked ? 'checked' : ''} style="width:15px;height:15px;flex-shrink:0">
+                <span class="mono" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.email || a.label || a.id)}</span>
+                ${a.region_hint ? `<span class="badge warn" style="font-size:10px">${esc(a.region_hint)}</span>` : ''}
+                ${a.pending ? '<span class="badge mute" style="font-size:10px">待登录</span>' : '<span class="badge ok" style="font-size:10px">已登录</span>'}
+              </div>
+              <span class="text-muted mono" style="font-size:11px;flex-shrink:0">${curSrv ? esc(curSrv) : '直连'}</span>
+            </label>`;
+          }).join('');
+          listEl.querySelectorAll('input[type="checkbox"][data-aid]').forEach(cb => {
+            cb.onchange = () => {
+              const aid = cb.dataset.aid;
+              if (cb.checked) chosen.add(aid);
+              else chosen.delete(aid);
+              cb.closest('label').style.background = cb.checked ? 'rgba(99,102,241,.08)' : 'transparent';
+              syncCounts();
+            };
+          });
+          syncCounts();
+        };
+
+        searchEl.oninput = renderList;
+        ov.querySelector('#spPickAll').onclick = () => { getVisible().forEach(a => chosen.add(a.id)); renderList(); };
+        ov.querySelector('#spPickPending').onclick = () => { chosen.clear(); getVisible().filter(a => a.pending).forEach(a => chosen.add(a.id)); renderList(); };
+        ov.querySelector('#spPickNoProxy').onclick = () => { chosen.clear(); getVisible().filter(a => !(a.proxy && a.proxy.server)).forEach(a => chosen.add(a.id)); renderList(); };
+        ov.querySelector('#spPickNone').onclick = () => { chosen.clear(); renderList(); };
+        renderList();
+
+        const buildPayload = () => {
+          if (activeSourceId) {
+            return { source_account_id: activeSourceId };
+          }
+          const server = srvEl.value.trim();
+          const username = usrEl.value.trim();
+          const password = pwdEl.value;
+          if (!server) return null;
+          const proxy = { server };
+          if (username) proxy.username = username;
+          if (password !== '') proxy.password = password;
+          return { proxy };
+        };
+
+        ov.querySelector('[data-cancel]').onclick = closeFn;
+
+        ov.querySelector('[data-test]').onclick = async () => {
+          const pl = buildPayload();
+          if (!pl) return toast('请先输入代理地址或点击上方已有代理', 'warn');
+          resBox.textContent = '正在测试代理出口连通性与归属地区…';
+          try {
+            const r = await api('/admin/proxy/test', {
+              method: 'POST',
+              body: JSON.stringify(pl),
+            });
+            lastTestedStatus = r.proxy_reachable ? r : null;
+            resBox.innerHTML = `${r.proxy_reachable ? '✓ 代理可达' : '✗ 代理不可达'}${r.exit_ip ? ` · 出口 IP: <b>${esc(r.exit_ip)}</b>` : ''}${r.exit_country ? ` <span class="badge ok">${esc(r.exit_country)}</span>` : ''}<br>${esc(r.message || '')}`;
+            toast(r.ok ? '✓ 代理检测通过' : '代理检测未通过', r.ok ? 'ok' : 'warn');
+          } catch (e) {
+            lastTestedStatus = null;
+            resBox.textContent = '测试出错：' + e.message;
+            toast('测试失败：' + e.message, 'bad');
+          }
+        };
+
+        ov.querySelector('[data-apply]').onclick = async () => {
+          const ids = Array.from(chosen);
+          if (!ids.length) return toast('请至少勾选 1 个账号', 'warn');
+          const pl = buildPayload();
+          if (!pl) return toast('请先输入一条独立代理地址或点选已有代理', 'warn');
+          try {
+            const body = { ids, action: 'assign_shared_proxy', ...pl };
+            if (lastTestedStatus) body.proxy_status = lastTestedStatus;
+            const r = await api('/admin/accounts/batch', {
+              method: 'POST',
+              body: JSON.stringify(body),
+            });
+            const skipTip = (r.skipped_busy && r.skipped_busy.length) ? `（另有 ${r.skipped_busy.length} 个忙碌中已跳过）` : '';
+            toast(`✓ 已为 ${r.affected} 个账号绑定同一个独立代理${skipTip}`, 'ok');
+            closeFn();
+            reloadActiveViews();
+          } catch (e) {
+            toast('绑定失败：' + e.message, 'bad');
+          }
+        };
+
+        ov.querySelector('[data-clear-all]').onclick = async () => {
+          const ids = Array.from(chosen);
+          if (!ids.length) return toast('请先勾选要移除代理的账号', 'warn');
+          if (!await confirmDialog(`确定移除已选 ${ids.length} 个账号的独立代理配置并恢复默认网络？`, { danger: true, title: '批量移除独立代理' })) return;
+          try {
+            const r = await api('/admin/accounts/batch', {
+              method: 'POST',
+              body: JSON.stringify({ ids, action: 'clear_proxy' }),
+            });
+            toast(`✓ 已移除 ${r.affected} 个账号的独立代理`, 'ok');
+            closeFn();
+            reloadActiveViews();
+          } catch (e) {
+            toast('操作失败：' + e.message, 'bad');
+          }
+        };
+      },
+    });
+  },
+
   batchAssignProxies() {
     const ids = Array.from(this.selectedIds);
     if (!ids.length) return toast('请先勾选账号', 'warn');
@@ -1732,13 +2007,28 @@ const Accounts = {
     const acc = State.accounts.find(a => a.id === id) || {};
     const cur = acc.proxy || {};
     const ps = acc.proxy_status || {};
+    const presets = this._collectExistingProxies(id).filter(pr => pr.source_account_id !== id);
+    let reuseSourceId = '';
+    const presetHtml = presets.length
+      ? `<div class="preview-item mb-3">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px">♻️ 快速复用其他账号的独立代理（自动继承密码）</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${presets.map(pr => `
+              <button type="button" class="btn-ghost btn-xs px-reuse-btn"
+                data-src="${esc(pr.source_account_id)}" data-srv="${esc(pr.server)}" data-usr="${esc(pr.username)}" data-haspw="${pr.has_password ? '1' : '0'}">
+                🌐 ${esc(pr.server)}${pr.exit_country ? ` [${esc(pr.exit_country)}]` : ''} · ${pr.count}号在用
+              </button>`).join('')}
+          </div>
+        </div>`
+      : '';
     openModal({
       title: `独立代理设置：${acc.label || id}`,
       wide: true,
       body: `
         <div class="hint mb-3">
-          支持 HTTP 与 SOCKS5 / SOCKS5h（支持直接粘贴含账密的完整代理链接）。该账号的独立 Chrome 窗口、会话检测与 API 请求均强制走此节点，失败绝不回退直连。
+          支持 HTTP 与 SOCKS5 / SOCKS5h（支持直接粘贴含账密的完整代理链接）。该账号的独立 Chrome 窗口、自动登录、会话检测与 API 请求均强制走此节点，失败绝不回退直连。
         </div>
+        ${presetHtml}
         <div class="form-group mb-3">
           <label>代理地址（可直接粘贴完整 URL）</label>
           <input type="text" id="pxServer" value="${esc(cur.server || '')}" placeholder="socks5://user:pass@127.0.0.1:7890 或 http://host:8080">
@@ -1756,14 +2046,44 @@ const Accounts = {
         <div id="pxResult" class="mt-3 hint">${ps.checked_at ? `上次检测：${ps.proxy_reachable ? '✓ 已连通' : '✗ 未通过'}${ps.exit_ip ? ' · 出口 IP ' + esc(ps.exit_ip) : ''} · ${esc(ps.message || '')}` : '当前尚未测试连通性'}</div>`,
       footer: `
         <button class="btn-danger" data-clear ${cur.server ? '' : 'hidden'}>移除代理</button>
+        <button class="btn-ghost" data-share-multi title="将此独立代理同时应用到多个账号">🌐 多号共用…</button>
         <button class="btn-ghost" data-test>测试连通性</button>
         <button class="btn-ghost" data-cancel>取消</button>
         <button class="btn-primary" data-save>保存代理</button>`,
       onMount(ov, closeFn) {
+        const srvEl = ov.querySelector('#pxServer');
+        const usrEl = ov.querySelector('#pxUser');
+        const pwdEl = ov.querySelector('#pxPass');
+        const clearReuse = () => {
+          reuseSourceId = '';
+          ov.querySelectorAll('.px-reuse-btn').forEach(b => {
+            b.classList.remove('btn-primary');
+            b.classList.add('btn-ghost');
+          });
+        };
+        srvEl.addEventListener('input', clearReuse);
+        usrEl.addEventListener('input', clearReuse);
+        pwdEl.addEventListener('input', clearReuse);
+
+        ov.querySelectorAll('.px-reuse-btn').forEach(btn => {
+          btn.onclick = () => {
+            reuseSourceId = btn.dataset.src || '';
+            srvEl.value = btn.dataset.srv || '';
+            usrEl.value = btn.dataset.usr || '';
+            pwdEl.value = '';
+            pwdEl.placeholder = btn.dataset.haspw === '1' ? '••••••（将自动继承已保存密码）' : '';
+            ov.querySelectorAll('.px-reuse-btn').forEach(b => {
+              const on = b === btn;
+              b.classList.toggle('btn-primary', on);
+              b.classList.toggle('btn-ghost', !on);
+            });
+          };
+        });
+
         const buildProxyObj = () => {
-          const server = ov.querySelector('#pxServer').value.trim();
-          const username = ov.querySelector('#pxUser').value.trim();
-          const password = ov.querySelector('#pxPass').value;
+          const server = srvEl.value.trim();
+          const username = usrEl.value.trim();
+          const password = pwdEl.value;
           if (!server) return null;
           const obj = { server };
           if (username) obj.username = username;
@@ -1772,7 +2092,28 @@ const Accounts = {
         };
         const resBox = ov.querySelector('#pxResult');
         ov.querySelector('[data-cancel]').onclick = closeFn;
+        ov.querySelector('[data-share-multi]').onclick = () => {
+          const p = buildProxyObj();
+          const srcId = reuseSourceId || (cur.server && p && p.server === cur.server && (p.username || '') === (cur.username || '') && !p.password ? id : null);
+          closeFn();
+          Accounts.openSharedProxyModal([id], srcId, srcId ? null : p);
+        };
         ov.querySelector('[data-test]').onclick = async () => {
+          if (reuseSourceId) {
+            resBox.textContent = '正在测试所选复用代理的出口 IP 与连通性…';
+            try {
+              const r = await api('/admin/proxy/test', {
+                method: 'POST',
+                body: JSON.stringify({ source_account_id: reuseSourceId }),
+              });
+              resBox.innerHTML = `${r.proxy_reachable ? '✓ 代理可达' : '✗ 代理不可达'}${r.exit_ip ? ` · 出口 IP: <b>${esc(r.exit_ip)}</b>` : ''}${r.exit_country ? ` <span class="badge ok">${esc(r.exit_country)}</span>` : ''}<br>${esc(r.message || '')}`;
+              toast(r.ok ? '✓ 代理检测通过' : '代理检测未通过', r.ok ? 'ok' : 'warn');
+            } catch (e) {
+              resBox.textContent = '测试出错：' + e.message;
+              toast('测试失败：' + e.message, 'bad');
+            }
+            return;
+          }
           const p = buildProxyObj();
           if (!p && !cur.server) return toast('请先填写代理地址', 'warn');
           resBox.textContent = '正在测试代理出口 IP 与 Muse 会话…';
@@ -1790,6 +2131,20 @@ const Accounts = {
           }
         };
         ov.querySelector('[data-save]').onclick = async () => {
+          if (reuseSourceId) {
+            try {
+              await api('/admin/accounts/batch', {
+                method: 'POST',
+                body: JSON.stringify({ ids: [id], action: 'assign_shared_proxy', source_account_id: reuseSourceId }),
+              });
+              toast('✓ 已复用并绑定该独立代理', 'ok');
+              closeFn();
+              reloadActiveViews();
+            } catch (e) {
+              toast('保存失败：' + e.message, 'bad');
+            }
+            return;
+          }
           const p = buildProxyObj();
           if (!p) return toast('请输入代理地址（若要清除请点移除代理）', 'warn');
           try {

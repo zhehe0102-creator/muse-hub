@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -24,7 +25,7 @@ from browser_fingerprint import (
 from card_parser import extract_otp_codes, generate_totp
 from cdp import CDP
 from engine import MuseAuthError, MuseEngine, MuseGenerationError, MuseSessionUnavailable
-from proxy import HTTPProxyRelay
+from proxy import HTTPProxyRelay, request_proxy_context
 
 log = logging.getLogger("muse2api.profiles")
 
@@ -1371,18 +1372,20 @@ class BrowserProfileManager:
         if not verify_url or not verify_url.lower().startswith(("http://", "https://")):
             return []
         try:
-            sess = requests.Session()
-            sess.trust_env = False
-            if proxy and proxy.get("server"):
-                srv = proxy["server"]
-                sess.proxies = {"http": srv, "https": srv}
-            r = sess.get(verify_url, headers={"User-Agent": "Mozilla/5.0 MuseHub/2.0"}, timeout=12)
-            raw = (r.text or "")[:120000]
-            try:
-                raw = json.dumps(json.loads(raw), ensure_ascii=False)
-            except Exception:
-                pass
-            return extract_otp_codes(raw)
+            with request_proxy_context(proxy) as proxy_options, requests.Session() as sess:
+                sess.trust_env = False
+                r = sess.get(
+                    verify_url,
+                    headers={"User-Agent": "Mozilla/5.0 MuseHub/2.0"},
+                    timeout=12,
+                    **proxy_options,
+                )
+                raw = (r.text or "")[:120000]
+                try:
+                    raw = json.dumps(json.loads(raw), ensure_ascii=False)
+                except Exception:
+                    pass
+                return extract_otp_codes(raw)
         except Exception:  # noqa: BLE001
             return []
 
@@ -1467,9 +1470,8 @@ class BrowserProfileManager:
             except Exception:
                 pass
 
-            _stage("正在打开 Muse 登录页面…", 26)
-            cdp.send("Page.navigate", {"url": self.cfg.site_url})
-            time.sleep(3.5)
+            _stage("正在打开 Muse 登录页面并等待渲染就绪…", 26)
+            cdp.send("Page.navigate", {"url": self.cfg.site_url}, timeout=35.0)
 
             def _eval(js: str):
                 try:
@@ -1477,6 +1479,28 @@ class BrowserProfileManager:
                     return json.loads(raw) if isinstance(raw, str) else raw
                 except Exception:
                     return None
+
+            # 等待 Next.js / React 水合完成（SSR 阶段直接填表会被水合清空且提交按钮一直 disabled）
+            hyd_deadline = time.monotonic() + 26.0
+            while time.monotonic() < hyd_deadline:
+                cookies_pre, exps_pre = _read_muse_cookies(cdp, self.cfg.site_url)
+                if cookies_pre.get("hatch_sess"):
+                    break
+                hinfo = _eval("""(() => {
+                    const inp = document.querySelector('form input, input[type="email"], input[type="text"]');
+                    const rkeys = inp ? Object.keys(inp).filter(k => k.startsWith('__react')) : [];
+                    const btn = document.querySelector('button');
+                    const bkeys = btn ? Object.keys(btn).filter(k => k.startsWith('__react')) : [];
+                    return JSON.stringify({
+                        rs: document.readyState,
+                        hydrated: rkeys.length > 0 || bkeys.length > 0,
+                        hasInp: !!inp,
+                    });
+                })()""")
+                if isinstance(hinfo, dict) and hinfo.get("rs") == "complete" and hinfo.get("hydrated"):
+                    time.sleep(0.6)
+                    break
+                time.sleep(0.8)
 
             def _cdp_click_xy(x: float, y: float):
                 try:
@@ -1493,20 +1517,111 @@ class BrowserProfileManager:
                 except Exception:
                     pass
 
-            def _cdp_type_into(x: float, y: float, text: str):
-                _cdp_click_xy(x, y)
+            def _clear_and_type_input(kind: str, x: float, y: float, text: str, is_tiny: bool = False):
+                # 1) 聚焦目标输入框（对 1x1 隐藏式 input-otp 必须用 JS focus 而不能只靠盲点坐标）
+                focus_js = f"""(() => {{
+                    const kind = {json.dumps(kind)};
+                    let el = null;
+                    if (kind === 'otp') {{
+                        el = document.querySelector('input[autocomplete="one-time-code"]:not([disabled])')
+                          || document.querySelector('form input[maxlength="6"]:not([disabled]):not([type="password"])')
+                          || document.querySelector('input[maxlength="6"]:not([disabled]):not([type="password"])');
+                    }} else if (kind === 'password') {{
+                        el = document.querySelector('form input[type="password"]:not([disabled])')
+                          || document.querySelector('input[type="password"]:not([disabled])');
+                    }} else if (kind === 'email') {{
+                        el = document.querySelector('form input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="password"]):not([disabled])')
+                          || document.querySelector('input[autocomplete*="username"]:not([disabled])')
+                          || document.querySelector('input[type="email"]:not([disabled])');
+                    }}
+                    if (el) {{
+                        try {{ el.scrollIntoView({{ block: 'center' }}); }} catch (e) {{}}
+                        el.focus();
+                        try {{ if (el.select) el.select(); }} catch (e) {{}}
+                        const r = el.getBoundingClientRect();
+                        return JSON.stringify({{ ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }});
+                    }}
+                    return JSON.stringify({{ ok: false }});
+                }})()"""
+                fres = _eval(focus_js)
+                if not is_tiny and isinstance(fres, dict) and fres.get("ok") and (fres.get("w") or 0) > 6 and (fres.get("h") or 0) > 6:
+                    _cdp_click_xy(float(fres["x"]), float(fres["y"]))
+                elif not is_tiny and x > 0 and y > 0:
+                    _cdp_click_xy(x, y)
                 time.sleep(0.15)
-                # 全选清空后用原生 Input.insertText 写入，100% 触发 React / Meta 受控组件状态更新
+
+                # 2) 用 JS 选中已有文本并用 Backspace 清空（避免 macOS Ctrl+A 失效）
+                _eval("""(() => {
+                    const el = document.activeElement;
+                    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+                        try { el.setSelectionRange(0, (el.value || '').length); } catch (e) {}
+                    }
+                    return JSON.stringify({ ok: true });
+                })()""")
                 try:
-                    cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65}, timeout=3)
-                    cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65}, timeout=3)
                     cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}, timeout=3)
                     cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}, timeout=3)
                     cdp.send("Input.insertText", {"text": text}, timeout=5)
                 except Exception:
                     pass
+                time.sleep(0.25)
 
-            # 多语言统一页面探测器：精准识别当前页面所处阶段 + 所有可操作元素中心坐标
+                # 3) 校验 React 受控值是否真的写入；若未写入则用原生 setter + InputEvent 兜底
+                chk = _eval(f"""(() => {{
+                    const kind = {json.dumps(kind)};
+                    const targetLen = {len(text)};
+                    let el = document.activeElement;
+                    if (!el || el.tagName !== 'INPUT') {{
+                        if (kind === 'otp') el = document.querySelector('input[autocomplete="one-time-code"], form input[maxlength="6"]');
+                        else if (kind === 'password') el = document.querySelector('input[type="password"]');
+                        else el = document.querySelector('form input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="password"])');
+                    }}
+                    if (!el) return JSON.stringify({{ len: 0 }});
+                    if ((el.value || '').length < targetLen) {{
+                        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                        el.focus();
+                        if (setter) setter.call(el, {json.dumps(text)});
+                        else el.value = {json.dumps(text)};
+                        el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: {json.dumps(text)}, inputType: 'insertText' }}));
+                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    }}
+                    return JSON.stringify({{ len: (el.value || '').length }});
+                }})()""")
+                return isinstance(chk, dict) and (chk.get("len") or 0) >= len(text)
+
+            def _wait_form_submit_and_click(timeout: float = 10.0) -> str:
+                """等待表单内主提交按钮从 disabled 变为可点击（Muse 会在输入后 1~3 秒异步解锁按钮），再点击。"""
+                t_end = time.monotonic() + timeout
+                while time.monotonic() < t_end:
+                    cookies_now, _ = _read_muse_cookies(cdp, self.cfg.site_url)
+                    if cookies_now.get("hatch_sess"):
+                        return "已自动完成"
+                    sbtn = _eval("""(() => {
+                        const sub = document.querySelector('form button[type="submit"], form input[type="submit"]');
+                        if (!sub) return JSON.stringify({ found: false });
+                        try { sub.scrollIntoView({ block: 'center' }); } catch (e) {}
+                        const r = sub.getBoundingClientRect();
+                        const dis = !!sub.disabled || sub.getAttribute('aria-disabled') === 'true';
+                        const txt = (sub.innerText || sub.value || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+                        return JSON.stringify({ found: r.width > 4 && r.height > 4, disabled: dis, text: txt, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+                    })()""")
+                    if isinstance(sbtn, dict) and sbtn.get("found") and not sbtn.get("disabled"):
+                        _cdp_click_xy(float(sbtn["x"]), float(sbtn["y"]))
+                        return sbtn.get("text") or "提交"
+                    if isinstance(sbtn, dict) and not sbtn.get("found"):
+                        break
+                    time.sleep(0.4)
+                # 兜底：若没有标准 form submit 按钮，尝试非导航栏主提交按钮或回车
+                st_fb = _eval(inspect_page_js)
+                if isinstance(st_fb, dict):
+                    sub = st_fb.get("submit")
+                    if isinstance(sub, dict) and not sub.get("disabled") and sub.get("x") and sub.get("y"):
+                        _cdp_click_xy(float(sub["x"]), float(sub["y"]))
+                        return sub.get("text") or "submit"
+                _cdp_press_enter()
+                return "Enter"
+
+            # 多语言统一页面探测器：精准识别当前页面阶段、1x1 隐藏式 OTP 输入框、2FA 单选组与表单提交按钮
             inspect_page_js = """(() => {
                 const vis = el => {
                     if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
@@ -1515,9 +1630,16 @@ class BrowserProfileManager:
                     const r = el.getBoundingClientRect();
                     return r.width > 6 && r.height > 6;
                 };
+                const otpVis = el => {
+                    if (!el || el.disabled || el.readOnly) return false;
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 1 && r.height >= 1;
+                };
                 const center = el => {
                     const r = el.getBoundingClientRect();
-                    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+                    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) };
                 };
                 const labelOf = el => {
                     const t = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
@@ -1530,51 +1652,91 @@ class BrowserProfileManager:
                     return ((el.type || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + aria + ' ' + lbl + ' ' + parentText).toLowerCase();
                 };
 
+                const nonTextTypes = ['checkbox', 'radio', 'hidden', 'submit', 'button', 'file', 'image', 'reset'];
                 const bodyText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
-                const inputs = Array.from(document.querySelectorAll('input')).filter(el => !el.readOnly && vis(el));
+                const allInputs = Array.from(document.querySelectorAll('input'));
+                const inputs = allInputs.filter(el => !el.readOnly && !nonTextTypes.includes((el.type || '').toLowerCase()) && vis(el));
                 const clickables = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], a')).filter(vis);
 
                 const pwdInput = inputs.find(el => (el.type || '').toLowerCase() === 'password')
                     || inputs.find(el => /password|passwd|pwd|密码|パスワード|비밀번호/i.test(inputHint(el)));
 
-                const splitOtp = inputs.filter(el => el.maxLength === 1 || el.getAttribute('maxlength') === '1');
-                const singleOtp = inputs.find(el => el !== pwdInput && (
-                    (el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code'
-                    || /otp|code|totp|2fa|token|verify|验证|动态码|確認コード|認証コード|セキュリティコード|コード|인증/i.test(inputHint(el))
-                    || ((el.inputMode || '').toLowerCase() === 'numeric' && !/phone|tel|携帯|電話|手机/i.test(inputHint(el)))
-                ));
+                const splitOtp = inputs.filter(el => el !== pwdInput && (el.maxLength === 1 || el.getAttribute('maxlength') === '1'));
+                // 兼容 Muse/Radix input-otp 的 1x1 SR-only 实际 <input autocomplete="one-time-code" maxlength="6">
+                const singleOtp = allInputs.find(el => el !== pwdInput && !splitOtp.includes(el)
+                    && !nonTextTypes.includes((el.type || '').toLowerCase())
+                    && otpVis(el)
+                    && (
+                        (el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code'
+                        || (el.maxLength >= 4 && el.maxLength <= 8 && !/email|mail|phone|user/i.test(inputHint(el)))
+                        || /otp|code|totp|2fa|token|verify|验证|动态码|確認コード|認証コード|セキュリティコード|コード|인증/i.test(inputHint(el))
+                        || ((el.inputMode || '').toLowerCase() === 'numeric' && !/phone|tel|携帯|電話|手机/i.test(inputHint(el)))
+                    ));
 
                 const emailInput = inputs.find(el => el !== pwdInput && el !== singleOtp && !splitOtp.includes(el) && (
                     (el.type || '').toLowerCase() === 'email'
+                    || (el.getAttribute('autocomplete') || '').toLowerCase().includes('username')
                     || /email|mail|phone|mobile|user|account|邮箱|邮件|手机|账号|メール|携帯|アカウント|이메일/i.test(inputHint(el))
-                )) || inputs.find(el => el !== pwdInput && el !== singleOtp && !splitOtp.includes(el)
-                    && !['checkbox','radio','hidden','submit','button','file'].includes((el.type || '').toLowerCase()));
+                )) || inputs.find(el => el !== pwdInput && el !== singleOtp && !splitOtp.includes(el));
 
-                const findBtn = (re, maxLen = 40) => {
+                // 2FA 验证方式单选组（如 MuseAuth 認証アプリ / リカバリーコード）
+                const twoFactorRadios = allInputs
+                    .filter(el => (el.type || '').toLowerCase() === 'radio' && !el.disabled)
+                    .map((el, idx) => {
+                        const row = el.closest('label, li, [role="radio"], div') || el.parentElement;
+                        const txt = ((row?.innerText || el.value || el.name || '')).replace(/\\s+/g, ' ').trim().slice(0, 80);
+                        return { idx, name: el.name || '', checked: !!el.checked, label: txt, ...center(el) };
+                    })
+                    .filter(r => r.w > 0 && r.h > 0);
+
+                const findBtn = (re, maxLen = 44) => {
                     const hit = clickables.find(el => {
                         const t = labelOf(el);
                         return t && t.length <= maxLen && re.test(t);
                     });
-                    return hit ? { text: labelOf(hit), ...center(hit) } : null;
+                    return hit ? { text: labelOf(hit), ...center(hit), inForm: !!hit.closest('form') } : null;
                 };
 
-                // 主提交按钮优先：type=submit 或匹配多语言「次へ/続行/继续/下一步/Continue/Next/Log in/ログイン/确认/送信/验证」
-                const submitRe = /^(次へ|続行|ログイン|サインイン|送信|確認|検証|完了|继续|下一步|登录|登陆|登入|提交|确认|验证|continue|next|log\\s*in|sign\\s*in|verify|submit|confirm|send\\s*code)$/i;
-                const submitLooseRe = /(次へ|続行|ログイン|送信|確認|继续|下一步|登录|验证|确认|continue|next|log\\s*in|sign\\s*in|verify|submit)/i;
-                const submitEl = clickables.find(el => submitRe.test(labelOf(el)))
-                    || clickables.find(el => (el.type || '').toLowerCase() === 'submit' && labelOf(el).length <= 32)
-                    || clickables.find(el => el.tagName !== 'A' && submitLooseRe.test(labelOf(el)) && labelOf(el).length <= 24 && !/(google|apple|facebook|github|作成|create|register|注册|忘|forgot|privacy|プライバシー|terms|規約)/i.test(labelOf(el)));
+                // 提交按钮严格优先：1) 表单内 type=submit（即使暂 disabled 也返回状态，防止误点右上角导航栏「ログイン/登录」）
+                const formSubmitEl = document.querySelector('form button[type="submit"], form input[type="submit"]');
+                let submitInfo = null;
+                if (formSubmitEl) {
+                    const r = formSubmitEl.getBoundingClientRect();
+                    if (r.width > 4 && r.height > 4) {
+                        submitInfo = {
+                            text: labelOf(formSubmitEl),
+                            ...center(formSubmitEl),
+                            disabled: !!formSubmitEl.disabled || formSubmitEl.getAttribute('aria-disabled') === 'true',
+                            inForm: true,
+                        };
+                    }
+                }
+                if (!submitInfo) {
+                    const submitRe = /^(次へ|続行|送信|確認|検証|完了|继续|下一步|提交|确认|验证|continue|next|verify|submit|confirm|send\\s*code|ログイン|サインイン|登录|登陆|log\\s*in|sign\\s*in)$/i;
+                    const badRe = /(google|apple|facebook|github|作成|create|register|注册|忘|forgot|表示|show|hide|再送信|resend|重新发送|戻る|back|返回|privacy|プライバシー|terms|規約)/i;
+                    const formCand = clickables.find(el => el.closest('form') && el.tagName !== 'A' && submitRe.test(labelOf(el)) && !badRe.test(labelOf(el)));
+                    const pageCand = (!emailInput && !pwdInput && !singleOtp && !splitOtp.length)
+                        ? clickables.find(el => el.tagName !== 'A' && submitRe.test(labelOf(el)) && !badRe.test(labelOf(el)) && el.getBoundingClientRect().top > 72)
+                        : null;
+                    const picked = formCand || pageCand;
+                    if (picked) {
+                        submitInfo = { text: labelOf(picked), ...center(picked), disabled: false, inForm: !!picked.closest('form') };
+                    }
+                }
 
-                const loginEntryBtn = (!inputs.length) ? findBtn(/(ログイン|サインイン|登录|登陆|log\\s*in|sign\\s*in|開始|开始使用)/i, 24) : null;
-                const usePwdBtn = findBtn(/(パスワードで|パスワードを使|改用密码|使用密码|密码登录|use\\s*password|log\\s*in\\s*with\\s*password|enter\\s*password)/i, 40);
-                const useOtpBtn = findBtn(/(メールでコード|ワンタイム|コードを送信|確認コードを|認証コードを|验证码登录|邮箱验证码|发送验证码|获取验证码|send\\s*code|email.*code|one-time\\s*code|get\\s*a?\\s*code|login\\s*code)/i, 42);
-                const tryAnotherBtn = findBtn(/(別の方法|他の方法|尝试其他方式|其他验证方式|其他方式|try\\s*another\\s*way|other\\s*ways|choose\\s*another)/i, 36);
-                const authAppBtn = findBtn(/(認証アプリ|authenticator|身份验证器|验证器应用|code\\s*generator)/i, 44);
-                const trustBtn = (!inputs.length) ? findBtn(/(このデバイスを信頼|信頼する|保存する|保存しない|後で|スキップ|信任此设备|信任|以后再说|暂不|跳过|trust\\s*this\\s*device|trust|not\\s*now|skip|save\\s*info|continue)/i, 32) : null;
+                const hasAnyInput = Boolean(emailInput || pwdInput || singleOtp || splitOtp.length || twoFactorRadios.length);
+                const loginEntryBtn = (!hasAnyInput) ? findBtn(/(ログイン|サインイン|登录|登陆|log\\s*in|sign\\s*in|開始|开始使用)/i, 24) : null;
+                const usePwdBtn = findBtn(/(パスワードを使用|パスワードで|パスワードを使|改用密码|使用密码|密码登录|use\\s*password|log\\s*in\\s*with\\s*password|enter\\s*password|비밀번호.*사용)/i, 44);
+                const useOtpBtn = findBtn(/(メールでコード|ワンタイム|コードを送信|確認コードを|認証コードを|验证码登录|邮箱验证码|发送验证码|获取验证码|send\\s*code|email.*code|one-time\\s*code|get\\s*a?\\s*code|login\\s*code)/i, 44);
+                const tryAnotherBtn = findBtn(/(別の方法|他の方法|尝试其他方式|其他验证方式|其他方式|try\\s*another\\s*way|other\\s*ways|choose\\s*another)/i, 40);
+                const authAppBtn = findBtn(/(認証アプリ|museauth|authenticator|身份验证器|验证器应用|code\\s*generator)/i, 44);
+                const trustBtn = (!hasAnyInput) ? findBtn(/(このデバイスを信頼|信頼する|保存する|保存しない|後で|スキップ|信任此设备|信任|以后再说|暂不|跳过|trust\\s*this\\s*device|trust|not\\s*now|skip|save\\s*info|continue)/i, 32) : null;
 
-                const isTotpContext = /(認証アプリ|authenticator|2段階|二段階|two-factor|2fa|totp|身份验证器|双重验证|6桁|6-digit)/i.test(bodyText);
-                const isEmailCodeContext = /(メール.*コード|受信トレイ|inbox|sent.*email|check\\s*your\\s*email|发送到.*邮箱|查看.*邮箱|邮箱验证码|確認コード.*送信)/i.test(bodyText);
-                const hasError = /(incorrect|wrong|invalid|failed|error|正しくありません|間違|無効|失敗|错误|不正确|无效|失效|验证码.*误)/i.test(bodyText);
+                const isTotpContext = /(認証アプリ|museauth|authenticator|2段階|二段階|two-factor|2fa|totp|身份验证器|双重验证|ワンタイムパスワード|アプリ.*コード|app.*code|인증\\s*앱)/i.test(bodyText);
+                const isEmailCodeContext = /(メール.*コード|に送信されたコード|コードを再送信|受信トレイ|inbox|resend.*code|重新发送|sent\\s*to|sent.*email|check\\s*your\\s*email|发送到.*邮箱|查看.*邮箱|邮箱验证码|確認コード.*送信|이메일.*코드)/i.test(bodyText);
+                const alertEl = document.querySelector('[role="alert"], [aria-live="assertive"], .text-destructive, .text-red-500');
+                const alertText = (alertEl?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+                const hasError = Boolean(alertText) || /(incorrect|wrong\\s*password|invalid\\s*code|too\\s*many|正しくありません|間違って|無効なコード|失敗しました|密码.*错|密码不正确|验证码.*错|验证码无效|次数过多)/i.test(bodyText);
 
                 return JSON.stringify({
                     url: location.href,
@@ -1582,8 +1744,9 @@ class BrowserProfileManager:
                     email: emailInput ? { ...center(emailInput), val: emailInput.value || '' } : null,
                     pwd: pwdInput ? { ...center(pwdInput), valLen: (pwdInput.value || '').length } : null,
                     splitOtp: splitOtp.length >= 4 ? splitOtp.map(el => center(el)) : [],
-                    singleOtp: singleOtp ? { ...center(singleOtp), val: singleOtp.value || '' } : null,
-                    submit: submitEl ? { text: labelOf(submitEl), ...center(submitEl) } : null,
+                    singleOtp: singleOtp ? { ...center(singleOtp), val: singleOtp.value || '', isTiny: (singleOtp.getBoundingClientRect().width <= 6 || singleOtp.getBoundingClientRect().height <= 6) } : null,
+                    twoFactorRadios,
+                    submit: submitInfo,
                     loginEntry: loginEntryBtn,
                     usePwd: usePwdBtn,
                     useOtp: useOtpBtn,
@@ -1593,26 +1756,21 @@ class BrowserProfileManager:
                     isTotpContext,
                     isEmailCodeContext,
                     hasError,
+                    alertText,
                 });
             })()"""
 
-            def _click_submit_or_enter(st: dict):
-                sub = st.get("submit")
-                if isinstance(sub, dict) and sub.get("x") and sub.get("y"):
-                    _cdp_click_xy(sub["x"], sub["y"])
-                    return sub.get("text") or "submit"
-                _cdp_press_enter()
-                return "Enter"
-
-            deadline = time.monotonic() + 140.0
+            deadline = time.monotonic() + 150.0
             email_attempts = 0
             pwd_attempts = 0
             code_attempts = 0
+            radio_attempts = 0
             switch_clicks = 0
             used_codes: set[str] = set()
             captured_cookies: dict[str, str] = {}
             captured_exps: dict[str, int] = {}
             last_body_hint = ""
+            last_alert_text = ""
 
             while time.monotonic() < deadline:
                 cookies, exps = _read_muse_cookies(cdp, self.cfg.site_url)
@@ -1628,9 +1786,11 @@ class BrowserProfileManager:
                 body_hint = st.get("body") or ""
                 if body_hint:
                     last_body_hint = body_hint
+                if st.get("alertText"):
+                    last_alert_text = st["alertText"]
 
                 # 0) 首页未进入登录表单时，点击「登录 / ログイン / Log in」
-                if st.get("loginEntry") and not st.get("email") and not st.get("pwd") and not st.get("singleOtp") and not st.get("splitOtp"):
+                if st.get("loginEntry") and not st.get("email") and not st.get("pwd") and not st.get("singleOtp") and not st.get("splitOtp") and not st.get("twoFactorRadios"):
                     btn = st["loginEntry"]
                     _stage(f"点击登录入口（{btn.get('text')}）…", 30, body_hint)
                     _cdp_click_xy(btn["x"], btn["y"])
@@ -1645,69 +1805,102 @@ class BrowserProfileManager:
                     time.sleep(2.5)
                     continue
 
-                # 2) 邮箱输入页（最多重试 3 次，防止单次点击未提交成功）
+                # 2) 邮箱输入页（最多重试 3 次，输入后等待表单提交按钮异步启用再点）
                 if st.get("email") and not st.get("pwd") and not st.get("singleOtp") and not st.get("splitOtp"):
                     if email_attempts < 3:
                         el = st["email"]
-                        _stage(f"正在输入邮箱并提交（第 {email_attempts + 1} 次）…", 38, body_hint)
-                        _cdp_type_into(el["x"], el["y"], email)
-                        time.sleep(0.4)
-                        # 重新探测 submit 坐标（填完邮箱后按钮可能刚变为可用）
-                        st2 = _eval(inspect_page_js) or st
-                        clicked = _click_submit_or_enter(st2)
+                        _stage(f"正在输入邮箱并等待提交按钮就绪（第 {email_attempts + 1} 次）…", 36, body_hint)
+                        _clear_and_type_input("email", float(el["x"]), float(el["y"]), email, is_tiny=False)
+                        clicked = _wait_form_submit_and_click(timeout=10.0)
                         email_attempts += 1
                         _stage(f"已填写邮箱并点击「{clicked}」，等待进入验证页…", 44, body_hint)
-                        time.sleep(3.2)
+                        # 等待离开邮箱页（Muse 会先显示「コードを送信中...」再切换至下页）
+                        for _ in range(10):
+                            time.sleep(0.8)
+                            st_chk = _eval(inspect_page_js)
+                            if isinstance(st_chk, dict) and (
+                                st_chk.get("pwd") or st_chk.get("singleOtp") or st_chk.get("splitOtp")
+                                or st_chk.get("usePwd") or st_chk.get("twoFactorRadios") or not st_chk.get("email")
+                            ):
+                                break
                         continue
 
-                # 3) 模式分流：如果账号是【密码模式】但当前页面没有密码框，主动切换「改用密码登录 / パスワードでログイン」
+                # 3) 模式分流：密码模式但在默认邮箱验证码页 -> 点击「パスワードを使用 / 使用密码 / Use password」
                 if eff_mode == "password" and password and pwd_attempts == 0 and not st.get("pwd"):
                     if st.get("usePwd") and switch_clicks < 4:
                         btn = st["usePwd"]
                         _stage(f"切换到密码登录方式（{btn.get('text')}）…", 50, body_hint)
                         _cdp_click_xy(btn["x"], btn["y"])
                         switch_clicks += 1
-                        time.sleep(2.5)
+                        time.sleep(2.2)
                         continue
                     if (st.get("singleOtp") or st.get("splitOtp")) and st.get("tryAnother") and switch_clicks < 4 and not st.get("isTotpContext"):
                         btn = st["tryAnother"]
                         _stage(f"页面默认进入验证码，正在切换密码方式（{btn.get('text')}）…", 50, body_hint)
                         _cdp_click_xy(btn["x"], btn["y"])
                         switch_clicks += 1
-                        time.sleep(2.5)
+                        time.sleep(2.2)
                         continue
 
-                # 4) 模式分流：如果账号是【邮箱验证码模式】但页面进了密码页或方式选择页，主动点「发送邮箱验证码 / メールでコード」
+                # 4) 模式分流：邮箱验证码模式但页面在密码页 -> 切回邮箱验证码
                 if eff_mode == "otp" and not st.get("singleOtp") and not st.get("splitOtp"):
                     if st.get("useOtp") and switch_clicks < 4:
                         btn = st["useOtp"]
                         _stage(f"切换到邮箱验证码登录（{btn.get('text')}）…", 52, body_hint)
                         _cdp_click_xy(btn["x"], btn["y"])
                         switch_clicks += 1
-                        time.sleep(3.0)
+                        time.sleep(2.8)
                         continue
                     if st.get("pwd") and st.get("tryAnother") and switch_clicks < 4:
                         btn = st["tryAnother"]
                         _stage(f"尝试切换到邮箱验证码方式（{btn.get('text')}）…", 52, body_hint)
                         _cdp_click_xy(btn["x"], btn["y"])
                         switch_clicks += 1
-                        time.sleep(2.5)
+                        time.sleep(2.2)
                         continue
 
                 # 5) 密码输入页
-                if st.get("pwd") and password and pwd_attempts < 2:
-                    el = st["pwd"]
-                    _stage("检测到密码输入框，正在自动填入密码并提交…", 58, body_hint)
-                    _cdp_type_into(el["x"], el["y"], password)
-                    time.sleep(0.4)
-                    st2 = _eval(inspect_page_js) or st
-                    clicked = _click_submit_or_enter(st2)
-                    pwd_attempts += 1
-                    _stage(f"已提交密码（{clicked}），等待 2FA 或登录完成…", 65, body_hint)
-                    time.sleep(3.5)
+                if st.get("pwd") and password:
+                    if pwd_attempts >= 2 and st.get("hasError"):
+                        raise RuntimeError(f"密码校验未通过：{last_alert_text or body_hint[:140]}")
+                    if pwd_attempts < 2:
+                        el = st["pwd"]
+                        _stage("检测到密码输入框，正在自动填入密码并提交…", 58, body_hint)
+                        _clear_and_type_input("password", float(el["x"]), float(el["y"]), password, is_tiny=False)
+                        clicked = _wait_form_submit_and_click(timeout=10.0)
+                        pwd_attempts += 1
+                        _stage(f"已提交密码（{clicked}），等待 2FA 或登录完成…", 65, body_hint)
+                        for _ in range(10):
+                            time.sleep(0.9)
+                            c_now, _ = _read_muse_cookies(cdp, self.cfg.site_url)
+                            if c_now.get("hatch_sess"):
+                                break
+                            st_chk = _eval(inspect_page_js)
+                            if isinstance(st_chk, dict) and (
+                                not st_chk.get("pwd") or st_chk.get("twoFactorRadios")
+                                or st_chk.get("singleOtp") or st_chk.get("splitOtp") or st_chk.get("hasError")
+                            ):
+                                break
+                        continue
+
+                # 6) 2FA 验证方式选择页（单选框组如 MuseAuth (認証アプリ) / 按钮选择）
+                radios = st.get("twoFactorRadios") or []
+                if radios and not st.get("pwd") and not st.get("singleOtp") and not st.get("splitOtp") and radio_attempts < 3:
+                    # 优先选择身份验证器（MuseAuth / 認証アプリ / Authenticator）
+                    target_radio = next(
+                        (r for r in radios if re.search(r"museauth|認証アプリ|authenticator|身份验证器|验证器|totp|app", r.get("label") or "", re.I)),
+                        radios[0],
+                    )
+                    if not target_radio.get("checked"):
+                        _stage(f"选择 2FA 验证方式（{target_radio.get('label') or '身份验证器'}）…", 68, body_hint)
+                        _cdp_click_xy(float(target_radio["x"]), float(target_radio["y"]))
+                        time.sleep(0.5)
+                    clicked = _wait_form_submit_and_click(timeout=8.0)
+                    radio_attempts += 1
+                    _stage(f"已确认 2FA 验证方式并点击「{clicked}」，等待验证码输入框…", 71, body_hint)
+                    time.sleep(2.5)
                     continue
 
-                # 6) 2FA 验证方式选择页（如要求先点「身份验证器 / 認証アプリ」）
                 if pwd_attempts > 0 and totp_secret and not st.get("singleOtp") and not st.get("splitOtp") and st.get("authApp") and switch_clicks < 5:
                     btn = st["authApp"]
                     _stage(f"选择 2FA 身份验证器（{btn.get('text')}）…", 68, body_hint)
@@ -1716,91 +1909,105 @@ class BrowserProfileManager:
                     time.sleep(2.5)
                     continue
 
-                # 7) 验证码 / 2FA 输入页
-                if (st.get("splitOtp") or st.get("singleOtp")) and code_attempts < 4:
-                    # 决定验证码来源：优先结合页面语境 + 账号登录策略
-                    use_totp = False
-                    if totp_secret:
-                        if st.get("isTotpContext") or (eff_mode == "password" and pwd_attempts > 0 and not st.get("isEmailCodeContext")):
-                            use_totp = True
-                        elif not verify_url and not st.get("isEmailCodeContext"):
-                            use_totp = True
+                # 7) 验证码 / 2FA 输入页（支持 1x1 隐藏式 input-otp、单框与分格框）
+                if (st.get("splitOtp") or st.get("singleOtp")):
+                    if code_attempts >= 3 and st.get("hasError"):
+                        raise RuntimeError(f"验证码 / 2FA 校验未通过：{last_alert_text or body_hint[:140]}")
+                    if code_attempts < 4:
+                        use_totp = False
+                        if totp_secret:
+                            if st.get("isTotpContext") or (eff_mode == "password" and pwd_attempts > 0 and not st.get("isEmailCodeContext")):
+                                use_totp = True
+                            elif not verify_url and not st.get("isEmailCodeContext"):
+                                use_totp = True
 
-                    code_val = ""
-                    source_name = ""
-                    if use_totp:
-                        _stage("检测到 2FA 验证步骤，正在自动计算 6 位动态码…", 72, body_hint)
-                        t_info = generate_totp(totp_secret)
-                        if t_info and t_info.get("code"):
-                            # 若当前动态码已用过或只剩 <=3 秒，稍等下一周期避免临界失效
-                            if t_info["code"] in used_codes or (t_info.get("remaining") or 30) <= 3:
-                                wait_s = min(32, max(2, int(t_info.get("remaining") or 4) + 1))
-                                _stage(f"等待下一个 2FA 动态码周期（约 {wait_s} 秒）…", 73, body_hint)
-                                time.sleep(wait_s)
-                                t_info = generate_totp(totp_secret) or t_info
-                            code_val = t_info.get("code") or ""
-                            source_name = "2FA 动态码"
-                    elif verify_url:
-                        _stage("检测到邮箱验证码步骤，正在轮询接码链接等待新验证码…", 72, body_hint)
-                        fallback_code = ""
-                        for poll_i in range(8):
-                            codes = self._fetch_verify_codes(verify_url, proxy=proxy)
-                            # 优先取不在历史基线且未使用过的新验证码
-                            fresh = next((c for c in codes if c not in baseline_codes and c not in used_codes), "")
-                            if fresh:
-                                code_val = fresh
-                                source_name = "接码新验证码"
-                                break
-                            if not fallback_code:
-                                cand = next((c for c in codes if c not in used_codes), "")
-                                if cand:
-                                    fallback_code = cand
-                            _stage(f"正在等待邮箱新验证码到达（第 {poll_i + 1}/8 次轮询）…", 72 + min(6, poll_i), body_hint)
-                            time.sleep(4.0)
-                        if not code_val and fallback_code:
-                            code_val = fallback_code
-                            source_name = "接码最新验证码"
+                        code_val = ""
+                        source_name = ""
+                        if use_totp:
+                            _stage("检测到 2FA 验证步骤，正在自动计算 6 位动态码…", 74, body_hint)
+                            t_info = generate_totp(totp_secret)
+                            if t_info and t_info.get("code"):
+                                if t_info["code"] in used_codes or (t_info.get("remaining") or 30) <= 4:
+                                    wait_s = min(32, max(2, int(t_info.get("remaining") or 4) + 1))
+                                    _stage(f"等待下一个 2FA 动态码周期（约 {wait_s} 秒）…", 75, body_hint)
+                                    time.sleep(wait_s)
+                                    t_info = generate_totp(totp_secret) or t_info
+                                code_val = t_info.get("code") or ""
+                                source_name = "2FA 动态码"
+                        elif verify_url:
+                            _stage("检测到邮箱验证码步骤，正在轮询接码链接等待新验证码…", 74, body_hint)
+                            fallback_code = ""
+                            for poll_i in range(10):
+                                codes = self._fetch_verify_codes(verify_url, proxy=proxy)
+                                fresh = next((c for c in codes if c not in baseline_codes and c not in used_codes), "")
+                                if fresh:
+                                    code_val = fresh
+                                    source_name = "接码新验证码"
+                                    break
+                                if not fallback_code:
+                                    cand = next((c for c in codes if c not in used_codes), "")
+                                    if cand:
+                                        fallback_code = cand
+                                _stage(f"正在等待邮箱新验证码到达（第 {poll_i + 1}/10 次轮询）…", 74 + min(6, poll_i), body_hint)
+                                time.sleep(4.0)
+                            if not code_val and fallback_code:
+                                code_val = fallback_code
+                                source_name = "接码最新验证码"
 
-                    # 若无接码链接或接码超时未取到，转入人机协同等待弹窗手动补码
-                    if not code_val and job_id:
-                        code_val = self._wait_manual_code(
-                            job_id,
-                            "已触发验证码步骤，请在下方输入邮箱收到的 6 位验证码并点「提交验证码」：",
-                            timeout=120.0,
-                        )
-                        source_name = "手动提交验证码"
+                        if not code_val and job_id:
+                            code_val = self._wait_manual_code(
+                                job_id,
+                                "已进入邮箱验证码步骤，请在下方输入邮箱收到的 6 位验证码并点「提交验证码」：",
+                                timeout=120.0,
+                            )
+                            source_name = "手动提交验证码"
 
-                    if code_val and code_val not in used_codes:
-                        used_codes.add(code_val)
-                        code_attempts += 1
-                        _stage(f"正在填入{source_name}（{code_val[:2]}****）并提交…", 80, body_hint)
-                        if st.get("splitOtp"):
-                            boxes = st["splitOtp"]
-                            chars = list(code_val.replace(" ", ""))
-                            for idx, box in enumerate(boxes):
-                                if idx < len(chars):
-                                    _cdp_type_into(box["x"], box["y"], chars[idx])
-                                    time.sleep(0.08)
-                        elif st.get("singleOtp"):
-                            box = st["singleOtp"]
-                            _cdp_type_into(box["x"], box["y"], code_val)
-                        time.sleep(0.4)
-                        st2 = _eval(inspect_page_js) or st
-                        clicked = _click_submit_or_enter(st2)
-                        _stage(f"已提交{source_name}（{clicked}），等待下发会话凭证…", 85, body_hint)
-                        time.sleep(3.8)
-                        continue
+                        if code_val and code_val not in used_codes:
+                            used_codes.add(code_val)
+                            code_attempts += 1
+                            _stage(f"正在填入{source_name}（{code_val[:2]}****）并提交…", 82, body_hint)
+                            if st.get("splitOtp"):
+                                boxes = st["splitOtp"]
+                                chars = list(code_val.replace(" ", ""))
+                                for idx, box in enumerate(boxes):
+                                    if idx < len(chars):
+                                        _cdp_click_xy(float(box["x"]), float(box["y"]))
+                                        time.sleep(0.08)
+                                        cdp.send("Input.insertText", {"text": chars[idx]}, timeout=4)
+                                        time.sleep(0.08)
+                            elif st.get("singleOtp"):
+                                box = st["singleOtp"]
+                                _clear_and_type_input(
+                                    "otp",
+                                    float(box["x"]),
+                                    float(box["y"]),
+                                    code_val.replace(" ", ""),
+                                    is_tiny=bool(box.get("isTiny")),
+                                )
+                            clicked = _wait_form_submit_and_click(timeout=7.0)
+                            _stage(f"已提交{source_name}（{clicked}），等待下发会话凭证…", 87, body_hint)
+                            for _ in range(10):
+                                time.sleep(0.9)
+                                c_now, _ = _read_muse_cookies(cdp, self.cfg.site_url)
+                                if c_now.get("hatch_sess"):
+                                    break
+                            continue
 
-                # 若页内没有任何输入框但有明确提交/继续按钮（例如过渡确认页）
-                if not st.get("email") and not st.get("pwd") and not st.get("singleOtp") and not st.get("splitOtp") and st.get("submit") and switch_clicks < 5:
-                    btn = st["submit"]
-                    _stage(f"点击确认/继续（{btn.get('text')}）…", 66, body_hint)
-                    _cdp_click_xy(btn["x"], btn["y"])
+                # 8) 过渡确认页（无任何输入框，但有可点击的表单主提交按钮）
+                sub_only = st.get("submit")
+                if (
+                    not st.get("email") and not st.get("pwd") and not st.get("singleOtp")
+                    and not st.get("splitOtp") and not radios
+                    and isinstance(sub_only, dict) and not sub_only.get("disabled")
+                    and switch_clicks < 6
+                ):
+                    _stage(f"点击确认/继续（{sub_only.get('text')}）…", 76, body_hint)
+                    _cdp_click_xy(float(sub_only["x"]), float(sub_only["y"]))
                     switch_clicks += 1
                     time.sleep(2.5)
                     continue
 
-                time.sleep(1.6)
+                time.sleep(1.5)
 
             if not captured_cookies.get("hatch_sess"):
                 page_hint = _eval("JSON.stringify({ text: (document.body?.innerText || '').replace(/\\s+/g,' ').trim().slice(0, 220) })")
