@@ -1,0 +1,855 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#1d4ed8">
+<title>Muse Hub · 多账号管理与 API 网关</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/css/base.css">
+<link rel="stylesheet" href="/static/css/layout.css">
+<link rel="stylesheet" href="/static/css/components.css">
+<link rel="stylesheet" href="/static/css/pages.css">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+</head>
+<body>
+
+<div class="app-container">
+
+  <!-- ===== 左侧悬浮胶囊导航 ===== -->
+  <nav class="side-nav" id="sideNav">
+    <div class="side-nav-brand">
+      <div class="logo-dot">M</div>
+      <span class="brand-text">Muse Hub</span>
+    </div>
+
+    <button class="side-nav-item active" data-page="accounts" title="账号库">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span class="nav-label">账号库</span>
+      <span class="nav-badge" id="navAccBadge" hidden>0</span>
+    </button>
+
+    <button class="side-nav-item" data-page="import" title="登记与导入">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      <span class="nav-label">导入</span>
+    </button>
+
+    <button class="side-nav-item" data-page="dashboard" title="API 网关">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+      <span class="nav-label">网关</span>
+    </button>
+
+    <button class="side-nav-item" data-page="tasks" title="任务记录">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      <span class="nav-label">任务</span>
+    </button>
+
+    <button class="side-nav-item" data-page="media" title="媒体库">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+      <span class="nav-label">媒体</span>
+    </button>
+
+    <button class="side-nav-item" data-page="settings" title="多端互通与设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span class="nav-label">互通/设置</span>
+    </button>
+
+    <div class="side-nav-spacer"></div>
+
+    <button class="side-nav-item" id="btnTheme" title="切换明暗主题">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      <span class="nav-label">主题</span>
+    </button>
+  </nav>
+
+  <!-- ===== 主内容 ===== -->
+  <main class="main-content" id="mainContent">
+
+    <!-- ========== 仪表盘（API 网关） ========== -->
+    <section class="page" id="page-dashboard" hidden>
+      <div class="page-heading">
+        <div>
+          <h1>API 网关与在线调试台</h1>
+          <div class="subtitle">OpenAI 兼容多模态网关 · 流式对话 / 生图 / 视频调试 · 调度与调用监控</div>
+        </div>
+        <div class="page-badges">
+          <span class="pill" id="pillConservative"><span class="led"></span>低风控保守模式</span>
+          <span class="pill" id="pillBrowser"><span class="led off"></span>API 浏览器空闲</span>
+          <button class="btn-primary btn-sm" onclick="QuickLogin.open()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            快速登录新增
+          </button>
+          <button class="btn-ghost btn-sm" onclick="Dashboard.refreshAll()">刷新</button>
+        </div>
+      </div>
+
+      <div class="stats-grid" id="dashStats"></div>
+
+      <!-- 一键接入与代码模板 -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            OpenAI 兼容快捷接入
+          </div>
+          <div class="seg" id="apiSnippetSeg">
+            <button type="button" class="on" data-lang="curl">curl</button>
+            <button type="button" data-lang="python">Python SDK</button>
+            <button type="button" data-lang="node">Node.js</button>
+            <button type="button" data-lang="client">Codex / Cherry</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group" style="flex:2">
+            <label>API Base URL</label>
+            <div class="copyline">
+              <input type="text" id="gwBaseUrl" readonly class="mono">
+              <button type="button" class="btn-ghost btn-sm" onclick="Dashboard.copyField('gwBaseUrl', 'Base URL 已复制')">复制</button>
+            </div>
+          </div>
+          <div class="form-group" style="flex:2">
+            <label>API Key（管理密钥）</label>
+            <div class="copyline">
+              <input type="password" id="gwApiKey" readonly class="mono">
+              <button type="button" class="btn-ghost btn-sm" id="gwToggleKeyBtn" onclick="Dashboard.toggleGwKey()">显示</button>
+              <button type="button" class="btn-ghost btn-sm" onclick="Dashboard.copyField('gwApiKey', 'API Key 已复制')">复制</button>
+            </div>
+          </div>
+        </div>
+        <div class="gw-models-row mt-2" id="gwModelChips"></div>
+        <div class="gw-code-wrap mt-2">
+          <pre id="gwCodePre" class="gw-code-pre"></pre>
+          <button type="button" class="btn-primary btn-xs gw-code-copy" onclick="Dashboard.copySnippet()">一键复制代码</button>
+        </div>
+      </div>
+
+      <!-- 多模态 API 在线调试台 -->
+      <div class="card" id="apiPlaygroundCard">
+        <div class="card-head">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            API 在线调试台（Playground）
+          </div>
+          <div class="seg" id="pgModeSeg">
+            <button type="button" class="on" data-mode="chat">💬 流式对话</button>
+            <button type="button" data-mode="image">🎨 生图 / 图生图</button>
+            <button type="button" data-mode="video">🎬 生成视频</button>
+          </div>
+        </div>
+
+        <!-- 对话调试 -->
+        <div id="pgChatPane">
+          <div class="pg-chat-log" id="pgChatLog">
+            <div class="pg-empty">输入任意问题点击发送，即可通过 <code>/v1/chat/completions</code> 实时流式测试网关连通性与回复速度。</div>
+          </div>
+          <div class="pg-input-row mt-2">
+            <textarea id="pgChatInput" rows="2" placeholder="输入测试消息（Cmd/Ctrl + Enter 发送）…"></textarea>
+            <div class="pg-input-btns">
+              <button type="button" class="btn-primary btn-sm" id="pgChatSendBtn" onclick="Dashboard.sendChat()">发送对话</button>
+              <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.clearChat()">清空会话</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 生图/编辑调试 -->
+        <div id="pgImagePane" hidden>
+          <div class="form-row">
+            <div class="form-group" style="flex:3">
+              <label>生图 / 编辑提示词</label>
+              <textarea id="pgImgPrompt" rows="2" placeholder="例如：一只在东京霓虹雨夜屋顶上看月亮的柴犬，赛博朋克电影光影，8K 写实"></textarea>
+            </div>
+            <div class="form-group" style="flex:1;min-width:150px">
+              <label>画幅比例</label>
+              <select id="pgImgRatio">
+                <option value="">自动（默认）</option>
+                <option value="1:1">1:1 方形</option>
+                <option value="16:9">16:9 横屏</option>
+                <option value="9:16">9:16 竖屏</option>
+                <option value="4:3">4:3 经典</option>
+                <option value="3:4">3:4 海报</option>
+              </select>
+            </div>
+          </div>
+          <div class="pg-ref-bar mt-2">
+            <label class="btn-ghost btn-xs" style="cursor:pointer;margin:0">
+              📎 上传参考图（可选，图生图）
+              <input type="file" id="pgImgFile" accept="image/*" hidden onchange="Dashboard.onRefFileChange('image', this)">
+            </label>
+            <span id="pgImgRefPreview" class="pg-ref-chip" hidden></span>
+            <div style="flex:1"></div>
+            <button type="button" class="btn-primary btn-sm" id="pgImgRunBtn" onclick="Dashboard.runImage()">提交生图任务</button>
+          </div>
+          <div id="pgImgResult" class="pg-result mt-3" hidden></div>
+        </div>
+
+        <!-- 生视频调试 -->
+        <div id="pgVideoPane" hidden>
+          <div class="form-group">
+            <label>视频生成提示词</label>
+            <textarea id="pgVidPrompt" rows="2" placeholder="例如：航拍镜头缓缓掠过清晨薄雾中的富士山与樱花大道，温暖日出光影，电影质感"></textarea>
+          </div>
+          <div class="pg-ref-bar mt-2">
+            <label class="btn-ghost btn-xs" style="cursor:pointer;margin:0">
+              📎 上传首帧参考图（可选，图生视频）
+              <input type="file" id="pgVidFile" accept="image/*" hidden onchange="Dashboard.onRefFileChange('video', this)">
+            </label>
+            <span id="pgVidRefPreview" class="pg-ref-chip" hidden></span>
+            <div style="flex:1"></div>
+            <button type="button" class="btn-primary btn-sm" id="pgVidRunBtn" onclick="Dashboard.runVideo()">提交视频任务</button>
+          </div>
+          <div id="pgVidResult" class="pg-result mt-3" hidden></div>
+        </div>
+      </div>
+
+      <!-- API 调度策略 + 最近调用流水 -->
+      <div class="gw-two-col">
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div class="card-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+              API 账号调度策略
+            </div>
+            <span class="pill" id="pillMode"><span class="led"></span>自动轮转</span>
+          </div>
+          <div class="form-group">
+            <label>OpenAI API（/v1/*）使用的账号</label>
+            <select id="activeSel" onchange="Dashboard.switchAccount(this.value)"></select>
+          </div>
+          <div class="hint mt-2" id="activeHint">自动轮转：请求按 LRU 在全部启用账号间公平分配。</div>
+        </div>
+
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div class="card-title">最近 API 调用流水</div>
+            <span class="badge info" id="gwTelemetryBadge">0 次调用</span>
+          </div>
+          <div id="gwRecentCalls" class="gw-recent-list">
+            <div class="text-muted" style="font-size:12px">尚无调用记录，可用上方调试台或外部客户端发起一次请求</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 全链路防封护盾策略 -->
+      <div class="card mt-3" id="antibanPolicyCard">
+        <div class="card-head">
+          <div class="card-title">🛡 全链路防封护盾策略（API + 独立浏览器）</div>
+          <div class="flex gap-2">
+            <button type="button" class="btn-ghost btn-sm" onclick="Accounts.openAntiBanAudit()">全库防封体检</button>
+            <button type="button" class="btn-primary btn-sm" onclick="Dashboard.saveAntibanConfig()">保存防封策略</button>
+          </div>
+        </div>
+        <div class="ab-toggle-row">
+          <label class="ab-check"><input type="checkbox" id="abBrowserMutex" checked><span><b>窗口互斥保护</b>（独立 Chrome 打开时 API 自动跳过该号）</span></label>
+          <label class="ab-check"><input type="checkbox" id="abSkipWarmup" checked><span><b>养号期保护</b>（新登 24h 内账号优先避开自动 API 轮转）</span></label>
+          <label class="ab-check"><input type="checkbox" id="abPreflightIp" checked><span><b>开窗同 IP 预检</b>（多开同出口/直连窗口前弹出防关联警告）</span></label>
+          <label class="ab-check"><input type="checkbox" id="abMacosNotify" checked><span><b>macOS 原生桌面通知</b>（出片完成或触发熔断冷却时弹窗提醒）</span></label>
+          <label class="ab-check"><input type="checkbox" id="abSmartQuota" checked><span><b>智能额度感知路由</b>（优先消耗快重置的免费周额度，保护不过期额外额度）</span></label>
+        </div>
+        <div class="form-row mt-2">
+          <div class="form-group">
+            <label>同号最小随机冷却（秒）</label>
+            <input type="number" id="abDelayMin" min="0" max="60" step="0.5" value="3">
+          </div>
+          <div class="form-group">
+            <label>同号最大随机冷却（秒）</label>
+            <input type="number" id="abDelayMax" min="0" max="120" step="0.5" value="6">
+          </div>
+          <div class="form-group">
+            <label>单号每小时调用上限（0=不限）</label>
+            <input type="number" id="abMaxHour" min="0" max="500" value="30">
+          </div>
+          <div class="form-group">
+            <label>连续报错自动熔断次数</label>
+            <input type="number" id="abCdThreshold" min="1" max="10" value="2">
+          </div>
+          <div class="form-group">
+            <label>熔断冷却时长（分钟）</label>
+            <input type="number" id="abCdMins" min="1" max="720" value="30">
+          </div>
+          <div class="form-group">
+            <label>会话亲和加速（秒，0=关）</label>
+            <input type="number" id="abStickyTtl" min="0" max="3600" value="600">
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-3">
+        <div class="card-head">
+          <div class="card-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
+            账号池额度一览
+          </div>
+          <div class="flex gap-2">
+            <button class="btn-ghost btn-sm" onclick="Dashboard.refreshQuota()">按需查全部额度</button>
+            <button class="btn-ghost btn-sm" onclick="Dashboard.refreshInvite()">查全部邀请</button>
+            <button class="btn-primary btn-sm" onclick="Dashboard.keepaliveAll()">轻量测活</button>
+          </div>
+        </div>
+        <div id="dashAccounts"></div>
+      </div>
+    </section>
+
+    <!-- ========== 账号库（默认主视图） ========== -->
+    <section class="page" id="page-accounts">
+      <div class="page-heading">
+        <div>
+          <h1>Muse 账号库</h1>
+          <div class="subtitle">一账号一独立防关联浏览器 · 独立指纹与代理隔离 · 实时取码与额度总览</div>
+        </div>
+        <div class="page-badges">
+          <button class="btn-primary btn-sm" id="btnOpenBest" onclick="Accounts.openBestBrowser()" title="自动挑选余量最高、健康且不冲突当前窗口 IP 的账号直接打开独立浏览器">⚡ 打开最佳号</button>
+          <button class="btn-primary btn-sm" id="btnAutoLoginPending" onclick="Accounts.batchAutoLoginPending()" title="在后台隔离无头浏览器中自动登录全部待登录账号（支持密码+2FA与接码链接）">🤖 自动登录待登号</button>
+          <button class="btn-ghost btn-sm" id="btnAntiBanAudit" onclick="Accounts.openAntiBanAudit()" title="全库扫描同IP关联、跨区代理、主力号分层与冷却状态">🛡 防封体检</button>
+          <button class="btn-ghost btn-sm" id="btnPrivacyMask" onclick="Accounts.togglePrivacyMask()" title="一键模糊邮箱与备注防窥屏（快捷键 L）">👁 隐私遮罩</button>
+          <button class="btn-ghost btn-sm" onclick="Import.openCardImport()">+ 粘贴卡密</button>
+          <button class="btn-ghost btn-sm" id="btnQuickLoginTop" onclick="QuickLogin.open()">Chrome 快登</button>
+          <button class="btn-ghost btn-sm" id="btnBatchMode" onclick="Accounts.toggleBatchMode()">批量管理</button>
+          <button class="btn-ghost btn-sm" onclick="Accounts.exportCards()">导出卡密</button>
+        </div>
+      </div>
+
+      <div class="warnbar" id="expWarn" hidden>
+        <span id="expWarnText"></span>
+        <button class="btn-ghost btn-sm" onclick="Accounts.go('import')">导入 / 重登</button>
+      </div>
+
+      <!-- 运行中的独立隔离浏览器控制台 -->
+      <div class="running-browsers-bar" id="runningBrowsersBar" hidden></div>
+
+      <!-- 极速免登录粘贴入库条（无需开弹窗、无需脚本，随手粘贴/读剪贴板/拖文件直接入库） -->
+      <div class="quick-add-dock" id="quickAddDock">
+        <div class="quick-add-top">
+          <textarea id="quickAddInput" rows="2" placeholder="随手粘贴任意格式卡密（邮箱+接码链接 / 邮箱+密码+2FA+长教程 / 多条挤一行 / 拖入 .txt 文件），自动去噪免登录入库…"></textarea>
+          <div class="quick-add-btns">
+            <button type="button" class="btn-ghost btn-sm" onclick="Accounts.pasteFromClipboard()" title="一键读取剪贴板并识别">📋 读剪贴板</button>
+            <button type="button" class="btn-primary btn-sm" id="quickAddSubmitBtn" onclick="Accounts.quickAddSubmit()" disabled>立即入库</button>
+          </div>
+        </div>
+        <div class="quick-add-preview" id="quickAddPreview" hidden></div>
+      </div>
+
+      <div class="vault-toolbar">
+        <div class="vault-search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="accSearch" placeholder="按邮箱、备注、指纹ID、地区节点 (如 JP) 搜索…（按 / 快速定位）" autocomplete="off">
+          <button type="button" class="vault-search-clear" id="accSearchClear" hidden onclick="Accounts.clearSearch()">×</button>
+        </div>
+        <div class="vault-toolbar-right">
+          <select id="accSort" class="vault-sort-select" title="排序方式">
+            <option value="starred">排序：置顶优先</option>
+            <option value="running">排序：运行中优先</option>
+            <option value="quota_desc">排序：本周余量高→低</option>
+            <option value="expiry_asc">排序：临期优先</option>
+            <option value="newest">排序：最近添加</option>
+          </select>
+          <div class="seg" id="accViewMode">
+            <button class="on" data-v="card" title="卡片视图">卡片</button>
+            <button data-v="list" title="紧凑列表">列表</button>
+          </div>
+          <button class="btn-ghost btn-sm" onclick="Accounts.load()" title="刷新">刷新</button>
+        </div>
+      </div>
+
+      <div class="vault-filter-bar" id="accFilter">
+        <button class="vault-pill on" data-f="all">全部 <span class="vp-cnt" data-cnt="all">0</span></button>
+        <button class="vault-pill" data-f="open">🟢 运行中 <span class="vp-cnt" data-cnt="open">0</span></button>
+        <button class="vault-pill" data-f="starred">★ 常用 <span class="vp-cnt" data-cnt="starred">0</span></button>
+        <button class="vault-pill" data-f="ok">已登录可用 <span class="vp-cnt" data-cnt="ok">0</span></button>
+        <button class="vault-pill" data-f="pending">待登录 <span class="vp-cnt" data-cnt="pending">0</span></button>
+        <button class="vault-pill" data-f="proxied">独立代理 <span class="vp-cnt" data-cnt="proxied">0</span></button>
+        <button class="vault-pill" data-f="manual_only">🛡 仅手工自用 <span class="vp-cnt" data-cnt="manual_only">0</span></button>
+        <button class="vault-pill" data-f="totp">密码+2FA <span class="vp-cnt" data-cnt="totp">0</span></button>
+        <button class="vault-pill" data-f="otp">接码链接 <span class="vp-cnt" data-cnt="otp">0</span></button>
+        <button class="vault-pill" data-f="bad">异常 <span class="vp-cnt" data-cnt="bad">0</span></button>
+        <button class="vault-pill" data-f="off">已禁用 <span class="vp-cnt" data-cnt="off">0</span></button>
+      </div>
+
+      <div class="vault-filter-bar" id="accTagBar" hidden style="margin-top:-6px"></div>
+
+      <div class="vault-batch-bar" id="vaultBatchBar" hidden>
+        <div class="flex items-center gap-2">
+          <span style="font-weight:700;font-size:13px">已选 <b id="batchSelectedCnt">0</b> 个账号</span>
+          <button class="btn-ghost btn-xs" onclick="Accounts.selectAllVisible(true)">全选当前</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.selectAllVisible(false)">取消全选</button>
+        </div>
+        <div class="flex items-center gap-2" style="flex-wrap:wrap">
+          <button class="btn-primary btn-xs" onclick="Accounts.batchAutoLoginSelected()">🤖 批量自动登录</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchCheckQuota()">📊 批量查额度</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchAssignProxies()">🌐 1对1 绑代理</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchAllowApi(false)">🛡 仅手工自用</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchAllowApi(true)">⚡ 允许 API</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchAddGroupTag()">🏷 批量加标签</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchClearCooldown()">🧊 批量解冷却</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchTag()">备注/节点</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.exportCards(true)">导出选中</button>
+          <button class="btn-danger btn-xs" onclick="Accounts.batchDelete()">批量删除</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.toggleBatchMode(false)">退出批量</button>
+        </div>
+      </div>
+
+      <div id="vaultGrid" class="vault-grid"></div>
+
+      <div class="card" id="vaultListCard" hidden>
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr>
+              <th style="width:32px" id="vaultListCheckTh" hidden></th>
+              <th>账号 / 备注</th>
+              <th>类型与节点</th>
+              <th style="min-width:280px">一键复制 / 实时取码</th>
+              <th>状态</th>
+              <th style="min-width:140px">操作</th>
+            </tr></thead>
+            <tbody id="accBody"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <span id="accCount" hidden>0</span>
+    </section>
+
+    <!-- ========== 快速登录与导入 ========== -->
+    <section class="page" id="page-import" hidden>
+      <div class="page-heading">
+        <div>
+          <h1>快速登录与导入</h1>
+          <div class="subtitle">弹窗真实 Chrome 一键登录抓号、历史配置迁移或 8 种格式粘贴导入</div>
+        </div>
+      </div>
+
+      <div class="import-grid" id="importGrid">
+        <!-- 方式 -1: 免登录账号建档 / 智能卡密整理 -->
+        <div class="import-card" data-method="cards">
+          <div class="import-icon" style="background:linear-gradient(135deg,#059669,#10b981)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/><polyline points="14 2 14 8 20 8"/></svg>
+          </div>
+          <h3>免登录建档 / 卡密整理 <span class="tag">新</span></h3>
+          <p>支持邮箱+接码链接、邮箱+密码+2FA+长教程等混合格式，自动去噪入库，暂不触发登录</p>
+          <button class="btn-primary btn-sm" onclick="Import.openCardImport()">批量整理 / 录入</button>
+        </div>
+
+        <!-- 方式 0: 一键弹窗快速登录 -->
+        <div class="import-card" data-method="quicklogin">
+          <div class="import-icon" style="background:linear-gradient(135deg,#6366f1,#8b5cf6)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </div>
+          <h3>Chrome 一键快速登录 <span class="tag">推荐</span></h3>
+          <p>拉起全新隔离的真实 Chrome 窗口登录 muse.ai，登录完自动抓 Cookie 入库并绑定独立分身</p>
+          <button class="btn-primary btn-sm" onclick="QuickLogin.open()">立即弹窗登录</button>
+        </div>
+
+        <!-- 方式 1: 历史数据只读迁移 -->
+        <div class="import-card" data-method="legacy">
+          <div class="import-icon" style="background:linear-gradient(135deg,#ec4899,#f43f5e)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9"/><polyline points="21 3 21 9 15 9"/><path d="M12 7v5l3 3"/></svg>
+          </div>
+          <h3>从已有项目导入</h3>
+          <p id="legacyHint">检测本机 / 外置盘已有 Muse Cockpit 账号配置，只读迁移且自动去重</p>
+          <button class="btn-primary btn-sm" id="btnLegacyImport" onclick="Import.importLegacy()">检测并导入</button>
+        </div>
+
+        <!-- 方式 2: 粘贴 -->
+        <div class="import-card" data-method="paste">
+          <div class="import-icon" style="background:linear-gradient(135deg,#1d4ed8,#3b82f6)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+          </div>
+          <h3>粘贴导入</h3>
+          <p>Cookie 字符串、JSON、EditThisCookie、Netscape、curl 命令…粘贴自动识别</p>
+          <button class="btn-primary btn-sm" onclick="Import.openPaste()">开始粘贴</button>
+        </div>
+
+        <!-- 方式 3: 文件 -->
+        <div class="import-card" data-method="file">
+          <div class="import-icon" style="background:linear-gradient(135deg,#0ea5a5,#14b8a6)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          </div>
+          <h3>文件导入</h3>
+          <p>拖拽或选择 .json / .txt / cookies.txt / .har 文件，支持多选</p>
+          <button class="btn-primary btn-sm" onclick="Import.openFile()">选择文件</button>
+        </div>
+
+        <!-- 方式 4: 浏览器扩展 -->
+        <div class="import-card" data-method="extension">
+          <div class="import-icon" style="background:linear-gradient(135deg,#0284c7,#38bdf8)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          </div>
+          <h3>浏览器扩展</h3>
+          <p>下载 v1.0.3 扩展从日常浏览器抓取 httpOnly cookie 并直接推送到本面板</p>
+          <button class="btn-primary btn-sm" onclick="Import.openExtension()">获取扩展</button>
+        </div>
+
+        <!-- 方式 5: 批量 -->
+        <div class="import-card" data-method="batch">
+          <div class="import-icon" style="background:linear-gradient(135deg,#f59e0b,#f97316)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          </div>
+          <h3>批量导入</h3>
+          <p>每行一个账号，格式 <code>标签 | cookie串</code></p>
+          <button class="btn-primary btn-sm" onclick="Import.openBatch()">批量粘贴</button>
+        </div>
+
+        <!-- 方式 6: 备份恢复 -->
+        <div class="import-card" data-method="restore">
+          <div class="import-icon" style="background:linear-gradient(135deg,#22c55e,#16a34a)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+          </div>
+          <h3>备份恢复</h3>
+          <p>导入之前导出的 JSON 备份文件，完整还原账号与元数据</p>
+          <button class="btn-primary btn-sm" onclick="Import.openRestore()">选择备份</button>
+        </div>
+
+        <!-- 方式 7: 导出 -->
+        <div class="import-card" data-method="export">
+          <div class="import-icon" style="background:linear-gradient(135deg,#64748b,#94a3b8)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          </div>
+          <h3>导出备份</h3>
+          <p>把全部账号导出成 JSON 文件，用于迁移或备份</p>
+          <button class="btn-ghost btn-sm" onclick="Import.doExport()">立即导出</button>
+        </div>
+      </div>
+
+      <div class="card" id="importResultCard" hidden>
+        <div class="card-head">
+          <div class="card-title">导入结果</div>
+          <button class="btn-ghost btn-xs" onclick="Import.clearResult()">清除</button>
+        </div>
+        <div id="importResult"></div>
+      </div>
+    </section>
+
+    <!-- ========== 任务 ========== -->
+    <section class="page" id="page-tasks" hidden>
+      <div class="page-heading">
+        <div>
+          <h1>任务队列与历史</h1>
+          <div class="subtitle">API 图片与视频生成任务实时追踪 · 自动轮询进度 · 一键重试与安全清理</div>
+        </div>
+        <div class="page-badges">
+          <span class="pill" id="taskAutoPollPill" hidden><span class="led"></span>自动刷新中</span>
+          <button class="btn-primary btn-sm" onclick="Tasks.jumpToPlayground('image')">+ 生图任务</button>
+          <button class="btn-ghost btn-sm" onclick="Tasks.jumpToPlayground('video')">+ 视频任务</button>
+          <button class="btn-ghost btn-sm" onclick="Tasks.load()">刷新</button>
+          <button class="btn-ghost btn-sm" onclick="Tasks.clear('failed')">仅清失败</button>
+          <button class="btn-ghost btn-sm" onclick="Tasks.clear('finished')">清理已完成</button>
+        </div>
+      </div>
+
+      <div class="stats-grid" id="taskStats"></div>
+
+      <div class="vault-toolbar">
+        <div class="vault-search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="taskSearch" placeholder="按提示词、账号、任务 ID 或错误信息搜索…" autocomplete="off">
+        </div>
+      </div>
+
+      <div class="vault-filter-bar" id="taskFilterBar">
+        <button class="vault-pill on" data-tf="all">全部 <span class="vp-cnt" data-tcnt="total">0</span></button>
+        <button class="vault-pill" data-tf="active">⏳ 进行中 <span class="vp-cnt" data-tcnt="active">0</span></button>
+        <button class="vault-pill" data-tf="completed">✓ 已完成 <span class="vp-cnt" data-tcnt="completed">0</span></button>
+        <button class="vault-pill" data-tf="failed">✗ 失败 <span class="vp-cnt" data-tcnt="failed">0</span></button>
+        <button class="vault-pill" data-tf="image">🎨 图片 <span class="vp-cnt" data-tcnt="image">0</span></button>
+        <button class="vault-pill" data-tf="video">🎬 视频 <span class="vp-cnt" data-tcnt="video">0</span></button>
+      </div>
+
+      <div class="card">
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr>
+              <th style="width:68px">预览</th>
+              <th>类型</th>
+              <th>提示词与结果</th>
+              <th>状态</th>
+              <th style="min-width:130px">进度与耗时</th>
+              <th>执行账号</th>
+              <th>创建时间</th>
+              <th style="min-width:155px">操作</th>
+            </tr></thead>
+            <tbody id="taskBody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 媒体库 ========== -->
+    <section class="page" id="page-media" hidden>
+      <div class="page-heading">
+        <div>
+          <h1>媒体资产库</h1>
+          <div class="subtitle">API 生成的图片与视频集中预览 · 关联提示词与账号 · 批量打包下载与一键再创作</div>
+        </div>
+        <div class="page-badges">
+          <button class="btn-primary btn-sm" onclick="Tasks.jumpToPlayground('image')">+ 生成新素材</button>
+          <button class="btn-ghost btn-sm" id="btnMediaBatch" onclick="Media.toggleBatch()">批量选择</button>
+          <button class="btn-ghost btn-sm" onclick="Media.load()">刷新</button>
+        </div>
+      </div>
+
+      <div class="stats-grid" id="mediaStats"></div>
+
+      <div class="vault-toolbar">
+        <div class="vault-search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="mediaSearch" placeholder="按提示词、文件名、生成账号搜索素材…" autocomplete="off">
+        </div>
+        <div class="vault-toolbar-right">
+          <select id="mediaSort" class="vault-sort-select" title="排序方式">
+            <option value="newest">排序：最新优先</option>
+            <option value="size_desc">排序：体积大→小</option>
+            <option value="name_asc">排序：文件名</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="vault-filter-bar" id="mediaFilterBar">
+        <button class="vault-pill on" data-mf="all">全部 <span class="vp-cnt" data-mcnt="all">0</span></button>
+        <button class="vault-pill" data-mf="image">🖼 图片 <span class="vp-cnt" data-mcnt="image">0</span></button>
+        <button class="vault-pill" data-mf="video">🎬 视频 <span class="vp-cnt" data-mcnt="video">0</span></button>
+      </div>
+
+      <div class="vault-batch-bar" id="mediaBatchBar" hidden>
+        <div class="flex items-center gap-2">
+          <span style="font-weight:700;font-size:13px">已选 <b id="mediaSelectedCnt">0</b> 个文件</span>
+          <button class="btn-ghost btn-xs" onclick="Media.selectAll(true)">全选当前</button>
+          <button class="btn-ghost btn-xs" onclick="Media.selectAll(false)">取消全选</button>
+        </div>
+        <div class="flex items-center gap-2" style="flex-wrap:wrap">
+          <button class="btn-primary btn-xs" onclick="Media.downloadSelectedZip()">📦 打包 ZIP 下载</button>
+          <button class="btn-danger btn-xs" onclick="Media.deleteSelected()">🗑 批量删除</button>
+          <button class="btn-ghost btn-xs" onclick="Media.toggleBatch(false)">退出批量</button>
+        </div>
+      </div>
+
+      <div class="media-grid-pro" id="mediaGrid"></div>
+    </section>
+
+    <!-- ========== 设置 ========== -->
+    <section class="page" id="page-settings" hidden>
+      <div class="page-heading">
+        <div><h1>API 与设置</h1><div class="subtitle">OpenAI 兼容接口地址、密钥轮换、队列与外观偏好</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">OpenAI 兼容接口接入信息</div>
+          <button class="btn-ghost btn-sm" onclick="Settings.rotateKey()">轮换 API Key</button>
+        </div>
+        <div class="hint mb-3">在支持 OpenAI 格式的客户端（Codex / Cherry Studio / Open WebUI / Cline 等）填入以下两项即可调用：</div>
+        <div class="form-row">
+          <div class="form-group" style="flex:2">
+            <label>BASE URL</label>
+            <div class="copyline">
+              <input type="text" id="inBase" readonly>
+              <button class="btn-ghost btn-sm" onclick="Settings.copy('inBase')">复制</button>
+            </div>
+          </div>
+          <div class="form-group" style="flex:2">
+            <label>API Key</label>
+            <div class="copyline">
+              <input type="password" id="inKey" readonly>
+              <button class="btn-ghost btn-sm" onclick="Settings.toggleKey()">显示</button>
+              <button class="btn-ghost btn-sm" onclick="Settings.copy('inKey')">复制</button>
+            </div>
+          </div>
+        </div>
+        <div class="hint mt-3">
+          常用模型：<code>muse-spark</code>（对话）、<code>muse-image</code>（生图 / 编辑）、<code>muse-video</code>（视频）；兼容 <code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/images/generations</code>、<code>/v1/images/edits</code>、<code>/v1/images/tasks</code>、<code>/v1/videos</code>。
+        </div>
+      </div>
+
+      <!-- 权限隔离：专用 API 调用子 Key -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🔑 专用 API 调用子 Key（权限隔离）</div>
+          <button type="button" class="btn-primary btn-sm" onclick="Settings.createSubkey()">+ 签发专用子 Key</button>
+        </div>
+        <div class="hint mb-3">
+          <b>强烈建议：</b>第三方客户端（Codex / Cherry Studio / 外部脚本）请使用此处签发的<b>专用子 Key</b>——仅允许调用 <code>/v1/*</code> 接口，<b>无法访问管理后台、无法读取账号密码与 2FA</b>，随时可单独吊销。
+        </div>
+        <div id="subkeysBox" class="preview-list">
+          <div class="text-muted" style="font-size:12px">加载中…</div>
+        </div>
+      </div>
+
+      <!-- 加密保险库备份与每日 7 天滚动快照 -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🔐 加密备份（.musevault）与自动快照</div>
+          <div class="flex gap-2" style="flex-wrap:wrap">
+            <button type="button" class="btn-primary btn-sm" onclick="Settings.openEncryptedExport()">导出加密备份</button>
+            <button type="button" class="btn-ghost btn-sm" onclick="Settings.openEncryptedRestore()">解密还原备份</button>
+            <button type="button" class="btn-ghost btn-sm" onclick="Settings.createSnapshot()">立即拍快照</button>
+          </div>
+        </div>
+        <div class="hint mb-3">
+          导出为带口令的认证加密文件（PBKDF2-SHA256 + HMAC 防篡改），适合安全存网盘/U盘；同时系统每天自动保留最近 7 份本地滚动快照，误删可一键回滚合并。
+        </div>
+        <div id="snapshotsBox" class="preview-list">
+          <div class="text-muted" style="font-size:12px">加载中…</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">多平台 / 多地区数据互通</div>
+          <div class="flex gap-2" style="flex-wrap:wrap">
+            <button class="btn-ghost btn-sm" id="btnToggleLan" onclick="Settings.toggleLan()">切换局域网访问</button>
+            <button class="btn-ghost btn-sm" onclick="Settings.restartServer()">重启服务</button>
+            <button class="btn-primary btn-sm" onclick="Settings.syncRemote()">立即双向同步</button>
+          </div>
+        </div>
+        <div class="hint mb-3">
+          <b>方式一（全终端实时直连）：</b>打开多端监听或配合 Tailscale / 云端 Docker / 内网穿透域名，Windows、Mac、手机浏览器或 <code>Muse Hub.app</code> 连同一地址即可实时互通（支持手机浏览器「添加到主屏幕」作为 App 使用）。
+        </div>
+        <div id="netUrlsBox" class="preview-list mb-3"></div>
+        <div class="form-row">
+          <div class="form-group" style="flex:2">
+            <label>公网 / 穿透对外基准地址（可选，如 https://muse.yourdomain.com）</label>
+            <div class="copyline">
+              <input type="text" id="inPublicBase" placeholder="留空则按当前访问域名自动识别">
+              <button class="btn-ghost btn-sm" onclick="Settings.savePublicBase()">保存地址</button>
+            </div>
+          </div>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--border-light);margin:16px 0">
+
+        <div class="hint mb-2">
+          <b>方式二（跨机 / 跨地区节点双向增量同步）：</b>当你在多台电脑或云端分别部署了 Muse Hub 时，填好另一节点的地址与密钥，可随时双向合并账号、凭据与最新 Cookie（按邮箱/ID 与更新时间智能合并）。
+        </div>
+        <div class="form-row">
+          <div class="form-group" style="flex:2">
+            <label>远程 Muse Hub 节点地址</label>
+            <input type="text" id="inSyncUrl" placeholder="https://your-server.example.com 或 http://100.x.x.x:18610">
+          </div>
+          <div class="form-group" style="flex:1.5">
+            <label>远程管理密钥（留空表示保持已存密钥不变）</label>
+            <input type="password" id="inSyncKey" placeholder="m2a_...">
+          </div>
+          <div class="form-group" style="align-self:flex-end">
+            <button class="btn-ghost btn-sm" onclick="Settings.saveSyncConfig()">保存同步配置</button>
+          </div>
+        </div>
+        <div class="form-group mt-2">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0">
+            <input type="checkbox" id="chkAutoSync" style="width:auto" onchange="Settings.saveSyncConfig()">
+            <span>每次新增、编辑或删除账号后，后台自动双向同步到远程节点</span>
+          </label>
+        </div>
+        <div id="syncStatusText" class="hint mt-2">尚未配置远程双向同步</div>
+      </div>
+
+      <!-- 定时错峰巡检与手机告警推送 -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🔔 定时错峰巡检与手机告警推送（Bark / Telegram / Webhook）</div>
+          <div class="flex gap-2" style="flex-wrap:wrap">
+            <button type="button" class="btn-ghost btn-sm" onclick="Settings.testAlertPush()">测试推送</button>
+            <button type="button" class="btn-ghost btn-sm" onclick="Settings.runPatrolNow()">立即错峰巡检</button>
+            <button type="button" class="btn-primary btn-sm" onclick="Settings.saveAlertsConfig()">保存告警设置</button>
+          </div>
+        </div>
+        <div class="hint mb-3">
+          华为云 24 小时在线节点可按设定时间每天低频巡检已登录账号的会话与额度，遇到掉线、风控冷却或可用池低于阈值时自动推送到你的手机。
+        </div>
+        <div class="ab-toggle-row mb-2">
+          <label class="ab-check"><input type="checkbox" id="alEnabled"><span><b>启用手机告警推送</b>（掉线 / 冷却 / 低可用池即时通知）</span></label>
+          <label class="ab-check"><input type="checkbox" id="alPatrolEnabled"><span><b>启用每日定时错峰巡检</b>（自动续签并刷新额度 + 推送日报）</span></label>
+        </div>
+        <div class="form-row">
+          <div class="form-group" style="flex:2">
+            <label>iOS Bark 推送地址（可选，如 https://api.day.app/你的Key）</label>
+            <input type="text" id="alBarkUrl" placeholder="https://api.day.app/xxxxxxxxxxxxxxxx">
+          </div>
+          <div class="form-group" style="flex:2">
+            <label>飞书 / 企微 / 自定义 Webhook（可选）</label>
+            <input type="text" id="alWebhookUrl" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
+          </div>
+        </div>
+        <div class="form-row mt-2">
+          <div class="form-group" style="flex:1.5">
+            <label>Telegram Bot Token（可选）</label>
+            <input type="password" id="alTgToken" placeholder="123456:ABC-DEF...">
+          </div>
+          <div class="form-group" style="flex:1">
+            <label>Telegram Chat ID（可选）</label>
+            <input type="text" id="alTgChatId" placeholder="例如：987654321">
+          </div>
+          <div class="form-group" style="flex:0.8">
+            <label>健康号告警阈值</label>
+            <input type="number" id="alMinHealthy" min="0" max="100" value="2">
+          </div>
+          <div class="form-group" style="flex:0.8">
+            <label>每日巡检小时(0-23)</label>
+            <input type="number" id="alPatrolHour" min="0" max="23" value="4">
+          </div>
+          <div class="form-group" style="flex:0.8">
+            <label>错峰间隔(秒)</label>
+            <input type="number" id="alPatrolInterval" min="5" max="300" value="25">
+          </div>
+        </div>
+        <div id="patrolStatusText" class="hint mt-2">尚未执行过定时巡检</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div class="card-title">排队超时设置</div></div>
+        <div class="form-row">
+          <div class="form-group" style="max-width:260px">
+            <label>排队超时（秒，0 表示不限，最大 86400）</label>
+            <input type="number" id="inQueueTimeout" min="0" max="86400" value="3600">
+          </div>
+          <div class="form-group" style="align-self:flex-end">
+            <button class="btn-primary btn-sm" onclick="Settings.saveQueue()">保存队列设置</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div class="card-title">外观</div></div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>主题模式</label>
+            <select id="selTheme" onchange="Settings.setTheme(this.value)">
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>主题配色</label>
+            <select id="selColor" onchange="Settings.setColor(this.value)">
+              <option value="">默认</option>
+              <option value="nord">Nord</option>
+              <option value="tokyo-night">Tokyo Night</option>
+              <option value="catppuccin">Catppuccin</option>
+              <option value="gruvbox">Gruvbox</option>
+              <option value="everforest">Everforest</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div class="card-title">运行状态</div></div>
+        <div id="settingsStatus" class="hint"></div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<div class="toast-wrap" id="toasts"></div>
+<div id="modalRoot"></div>
+
+<script src="/static/js/core.js"></script>
+<script src="/static/js/dashboard.js"></script>
+<script src="/static/js/accounts.js"></script>
+<script src="/static/js/import.js"></script>
+<script src="/static/js/tasks.js"></script>
+<script src="/static/js/media.js"></script>
+<script src="/static/js/settings.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>

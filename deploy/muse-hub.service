@@ -1,0 +1,24 @@
+[Unit]
+Description=Muse Hub - Multi-Account Anti-Detect Manager & OpenAI API Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/muse-hub
+Environment=MUSE2API_HOME=/opt/muse-hub
+Environment=MUSE2API_HOST=127.0.0.1
+Environment=MUSE2API_PORT=18620
+Environment=MUSE2API_CHROMIUM=/usr/bin/chromium
+Environment=MUSE2API_CONSERVATIVE_MODE=1
+Environment=MUSE2API_CONCURRENCY=1
+EnvironmentFile=-/opt/muse-hub/.env
+ExecStart=/opt/muse-hub/.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18620
+Restart=always
+RestartSec=3
+OOMScoreAdjust=300
+MemoryHigh=512M
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,147 @@
+#!/bin/bash
+# Muse Hub — macOS 本地启动脚本
+# 用法:
+#   ./start.sh          启动服务（默认 127.0.0.1:18620）
+#   ./start.sh status   查看运行状态与密钥
+#   ./start.sh restart  重启服务
+#   ./start.sh stop     停止服务
+set -u
+cd "$(dirname "$0")"
+
+if [ ! -f .env ]; then
+  cp .env.example .env
+  sed -i '' 's/^MUSE2API_HOST=.*/MUSE2API_HOST=127.0.0.1/' .env 2>/dev/null || true
+  sed -i '' 's/^MUSE2API_PORT=.*/MUSE2API_PORT=18620/' .env 2>/dev/null || true
+  sed -i '' 's/^MUSE2API_CDP_PORT=.*/MUSE2API_CDP_PORT=19220/' .env 2>/dev/null || true
+fi
+
+HOST=$(grep -E '^MUSE2API_HOST=' .env 2>/dev/null | cut -d= -f2)
+HOST=${HOST:-127.0.0.1}
+PORT=$(grep -E '^MUSE2API_PORT=' .env 2>/dev/null | cut -d= -f2)
+PORT=${PORT:-18620}
+
+read_key() {
+  grep -E '^MUSE2API_KEY=' .env 2>/dev/null | cut -d= -f2
+}
+
+port_pid() {
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1
+}
+
+stop_server() {
+  local pids
+  pids=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null)
+  if [ -n "$pids" ]; then
+    echo "正在停止旧进程 (PID: $pids)…"
+    kill $pids 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      [ -z "$(port_pid)" ] && break
+      sleep 0.5
+    done
+    pids=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null)
+    if [ -n "$pids" ]; then
+      kill -9 $pids 2>/dev/null
+      sleep 1
+    fi
+    echo "已停止。"
+  fi
+}
+
+show_info() {
+  local key
+  key=$(read_key)
+  echo ""
+  echo "  ┌─────────────────────────────────────────────────┐"
+  echo "  │  Muse Hub 已启动                                │"
+  echo "  └─────────────────────────────────────────────────┘"
+  echo "   管理面板:  http://127.0.0.1:${PORT}/admin"
+  echo "   OpenAI Base: http://127.0.0.1:${PORT}/v1"
+  echo "   管理密钥:  ${key:-（见 .env）}"
+  echo ""
+  echo "   停止服务:  ./start.sh stop"
+  echo "   重启服务:  ./start.sh restart"
+  echo ""
+}
+
+case "${1:-start}" in
+  stop)
+    stop_server
+    exit 0
+    ;;
+  status)
+    PID=$(port_pid)
+    if [ -n "$PID" ]; then
+      echo "运行中 (PID $PID)"
+      echo "面板: http://127.0.0.1:${PORT}/admin"
+      echo "密钥: $(read_key)"
+      curl -s --max-time 3 "http://127.0.0.1:${PORT}/healthz" && echo ""
+    else
+      echo "未运行"
+    fi
+    exit 0
+    ;;
+  restart)
+    stop_server
+    ;;
+  lan)
+    sed -i '' 's/^MUSE2API_HOST=.*/MUSE2API_HOST=0.0.0.0/' .env 2>/dev/null || echo "MUSE2API_HOST=0.0.0.0" >> .env
+    HOST="0.0.0.0"
+    stop_server
+    ;;
+  local)
+    sed -i '' 's/^MUSE2API_HOST=.*/MUSE2API_HOST=127.0.0.1/' .env 2>/dev/null || echo "MUSE2API_HOST=127.0.0.1" >> .env
+    HOST="127.0.0.1"
+    stop_server
+    ;;
+  start)
+    PID=$(port_pid)
+    if [ -n "$PID" ]; then
+      if ps -p "$PID" -o command= 2>/dev/null | grep -q "uvicorn app:app"; then
+        echo "Muse Hub 已在运行 (PID $PID)"
+        show_info
+        exit 0
+      else
+        echo "端口 $PORT 已被其他进程占用 (PID $PID)"
+        exit 1
+      fi
+    fi
+    ;;
+  *)
+    echo "用法: ./start.sh [start|stop|restart|status]"
+    exit 1
+    ;;
+esac
+
+if [ ! -d .venv ]; then
+  echo "首次运行：正在创建 Python 虚拟环境…"
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --python 3.12 .venv
+    uv pip install --python .venv/bin/python -r requirements.txt
+  else
+    python3 -m venv .venv
+    .venv/bin/pip install -r requirements.txt
+  fi
+fi
+
+mkdir -p data
+# 若从带临时 MITM 证书的代理壳启动，剥离临时证书与临时代理变量，防止后台守护进程脱离原壳后 TLS 失败
+case "${REQUESTS_CA_BUNDLE:-}${SSL_CERT_FILE:-}" in
+  *proxy_cert_*)
+    unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
+    ;;
+esac
+unset REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE
+nohup .venv/bin/python -m uvicorn app:app --host "$HOST" --port "$PORT" \
+  > "$(dirname "$0")/server.log" 2>&1 &
+
+for _ in $(seq 1 30); do
+  if curl -s --max-time 1 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+    show_info
+    exit 0
+  fi
+  sleep 0.5
+done
+
+echo "启动超时，请查看 server.log"
+tail -n 30 server.log 2>/dev/null || true
+exit 1

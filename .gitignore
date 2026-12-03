@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+env/
+venv/
+ENV/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Environment, Secrets & Vault Backups
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.musevault
+
+# Cloudflare local config & account cache (keep wrangler.toml.example as template)
+cloud/.wrangler/
+cloud/wrangler.toml
+node_modules/
+
+# Runtime & User Data (keep empty shell placeholders only)
+data/*
+!data/.gitkeep
+!data/accounts.example.json
+!data/media/
+data/media/*
+!data/media/.gitkeep
+!data/downloads/
+data/downloads/*
+!data/downloads/.gitkeep
+chrome-profile/
+muse2api-profiles/
+
+# Logs & Backups
+*.log
+*.bak
+*.bak*
+*.swp
+*~
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Archives
+*.zip
+*.tar.gz
+*.tar

@@ -1,0 +1,18 @@
+{
+  "name": "Muse Hub · 多账号管理与网关",
+  "short_name": "Muse Hub",
+  "description": "Muse 多账号统一管理、2FA 实时算码、接码凭证与 OpenAI 兼容网关",
+  "start_url": "/admin",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#1d4ed8",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

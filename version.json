@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "updated_at": "2026-12-03",
+  "repo": "https://github.com/zhehe0102-creator/muse-hub",
+  "highlights": [
+    "独立防关联浏览器与确定性指纹隔离（WebGL / Canvas / Audio / ClientRects / WebRTC 全链路防泄露 + 独立代理 1对1 批量绑定）。",
+    "多语言智能无头自动登录引擎：支持中/英/日/韩页面识别，精准分流密码+2FA、邮箱接码基线防旧码、纯邮箱弹窗人工补码。",
+    "全链路防封护盾与智能调度：智能额度感知路由、会话亲和加速（Sticky Session）、窗口互斥、24h 养号期保护、自动熔断冷却、单号每小时调用上限。",
+    "三端实时互通与安全备份：支持本机 Mac + Linux 24h 云服务器 + Cloudflare Pages/D1 增量双向同步，提供 .musevault 口令加密备份、每日 7 天滚动快照、专用 API 子 Key 与公网防爆破限流。",
+    "定时错峰巡检 + 手机告警推送（Bark / Telegram / 飞书·企微 Webhook）+ macOS 原生桌面应用（高清图标、矢量菜单栏图标、一键复制密钥与扫码直达）。"
+  ],
+  "highlights_en": [
+    "Per-account isolated anti-detect browser profiles with deterministic hardware/WebGL/Canvas/Audio/WebRTC fingerprint isolation and 1-to-1 proxy binding.",
+    "Multilingual headless auto-login engine supporting password+2FA, email OTP link polling with baseline deduplication, and interactive manual OTP handoff.",
+    "Full anti-ban shield & smart routing: quota-aware routing, sticky session affinity, browser-window mutex, 24h warmup guard, circuit-breaker cooldown, and per-hour caps.",
+    "Three-node sync (macOS Desktop + Linux VPS + Cloudflare Pages/D1), encrypted .musevault backups, 7-day rolling snapshots, scoped API sub-keys, and auth brute-force rate limiting.",
+    "Scheduled staggered quota patrol with Bark / Telegram / Webhook mobile alerts and native macOS desktop app."
+  ]
+}

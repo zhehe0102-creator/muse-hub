@@ -1,0 +1,479 @@
+/* ============================================
+   Core - 工具函数、API、Toast、Modal、快速登录弹窗
+   ============================================ */
+
+const KEY_STORE = 'muse_hub_key';
+const THEME_STORE = 'muse_hub_theme';
+const COLOR_STORE = 'muse_hub_color';
+
+const $ = (id) => document.getElementById(id);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const ACCOUNT_COLORS = [
+  { id: '', label: '默认', hex: '#94a3b8' },
+  { id: '#3b82f6', label: '蓝', hex: '#3b82f6' },
+  { id: '#8b5cf6', label: '紫', hex: '#8b5cf6' },
+  { id: '#10b981', label: '绿', hex: '#10b981' },
+  { id: '#f59e0b', label: '橙', hex: '#f59e0b' },
+  { id: '#ef4444', label: '红', hex: '#ef4444' },
+  { id: '#ec4899', label: '粉', hex: '#ec4899' },
+];
+
+/* ===== 状态 ===== */
+const State = {
+  key: localStorage.getItem(KEY_STORE) || '',
+  authOK: null,
+  accounts: [],
+  stats: {},
+  activeId: null,
+  openBrowsers: {},
+  guiAvailable: true,
+  legacySources: [],
+  conservativeMode: true,
+  page: 'dashboard',
+  filter: 'all',
+};
+
+/* ===== Toast ===== */
+function toast(msg, kind = '') {
+  const d = document.createElement('div');
+  d.className = 'toast ' + kind;
+  d.textContent = msg;
+  $('toasts').appendChild(d);
+  setTimeout(() => {
+    d.style.transition = 'opacity .3s, transform .3s';
+    d.style.opacity = '0';
+    d.style.transform = 'translateX(30px)';
+  }, 3400);
+  setTimeout(() => d.remove(), 3800);
+}
+
+/* ===== API ===== */
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (!(opts.body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (State.key) headers['Authorization'] = 'Bearer ' + State.key;
+
+  const r = await fetch(path, { ...opts, headers });
+  const txt = await r.text();
+  let data = null;
+  try { data = JSON.parse(txt); } catch (e) { /* 非 JSON */ }
+
+  if (r.status === 401) {
+    State.authOK = false;
+    throw new Error('API Key 无效或未输入');
+  }
+  State.authOK = true;
+
+  if (!r.ok) {
+    let msg = '';
+    if (data) {
+      if (typeof data.detail === 'string') msg = data.detail;
+      else if (typeof data.message === 'string') msg = data.message;
+      else if (data.error) {
+        msg = typeof data.error === 'string' ? data.error : (data.error.message || JSON.stringify(data.error));
+      }
+    }
+    const hints = {
+      400: '请求参数有误',
+      403: '服务器拒绝了请求',
+      404: '接口不存在',
+      409: '账号当前正忙，请稍后再试',
+      413: '内容过大',
+      429: '请求过于频繁 (HTTP 429)，请稍后重试',
+      500: '服务端内部错误 (HTTP 500)，请查看服务日志',
+      502: '服务返回网关错误 (HTTP 502)，请稍后重试',
+      503: '服务暂时不可用 (HTTP 503)，请稍后重试',
+      504: '网关超时 (HTTP 504)',
+    };
+    throw new Error(msg || hints[r.status] || ('HTTP ' + r.status));
+  }
+  return data;
+}
+
+/* ===== 格式化 ===== */
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function ago(ts) {
+  if (!ts) return '从未';
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (s < 60) return s + ' 秒前';
+  if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+  return Math.floor(s / 86400) + ' 天前';
+}
+
+function fmtBytes(n) {
+  if (!n && n !== 0) return '—';
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1048576).toFixed(2) + ' MB';
+}
+
+function reloadActiveViews() {
+  if (State.page === 'dashboard' && typeof Dashboard !== 'undefined') Dashboard.load();
+  else if (State.page === 'accounts' && typeof Accounts !== 'undefined') Accounts.load();
+  else if (typeof Dashboard !== 'undefined') Dashboard.load();
+}
+
+/* ===== Modal ===== */
+function openModal({ title, body, footer, wide = false, onMount }) {
+  const root = $('modalRoot');
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `
+    <div class="modal ${wide ? 'wide' : ''}">
+      <div class="modal-head">
+        <div class="modal-title">${esc(title)}</div>
+        <button class="modal-close" data-close>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">${body}</div>
+      ${footer ? `<div class="modal-foot">${footer}</div>` : ''}
+    </div>`;
+  root.appendChild(overlay);
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    overlay.remove();
+    document.removeEventListener('keydown', onEsc);
+  };
+  const onEsc = (e) => { if (e.key === 'Escape') close(); };
+  overlay.querySelector('[data-close]').onclick = close;
+  overlay.onclick = (e) => { if (e.target === overlay) close(); };
+  document.addEventListener('keydown', onEsc);
+
+  if (onMount) onMount(overlay, close);
+  return { overlay, close };
+}
+
+function confirmDialog(msg, { title = '确认', danger = false } = {}) {
+  return new Promise((resolve) => {
+    openModal({
+      title,
+      body: `<div class="hint" style="font-size:13.5px">${esc(msg)}</div>`,
+      footer: `
+        <button class="btn-ghost" data-no>取消</button>
+        <button class="${danger ? 'btn-danger' : 'btn-primary'}" data-yes>确定</button>`,
+      onMount(overlay, closeFn) {
+        overlay.querySelector('[data-no]').onclick = () => { closeFn(); resolve(false); };
+        overlay.querySelector('[data-yes]').onclick = () => { closeFn(); resolve(true); };
+      },
+    });
+  });
+}
+
+/* ===== 快速登录弹窗（新增 & 重登通用） ===== */
+const QuickLogin = {
+  open({ accountId = null, label = '', remark = '', color = '' } = {}) {
+    const isRelogin = Boolean(accountId);
+    let selectedColor = color || '';
+    let activeLoginId = null;
+    let pollTimer = null;
+
+    openModal({
+      title: isRelogin ? `重新登录：${label || accountId}` : 'Chrome 一键快速登录',
+      wide: true,
+      body: `
+        <div class="hint mb-3">
+          会为该账号启动<b>专属物理隔离 Chrome 窗口</b>（独立 Profile 存储 + 固定设备指纹 + 禁 WebRTC 泄露 + 禁钥匙串串号）；登录成功后自动捕获含 <code>HttpOnly</code> 的登录凭证并保存。
+        </div>
+        <div id="qlCredBar" class="preview-item mb-3" hidden></div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>账号名称</label>
+            <input type="text" id="qlLabel" value="${esc(label)}" placeholder="例如：主力小号 / 测试2号">
+          </div>
+          <div class="form-group">
+            <label>备注说明（可选）</label>
+            <input type="text" id="qlRemark" value="${esc(remark)}" placeholder="例如：JP 节点注册">
+          </div>
+        </div>
+        <div class="form-group mt-2">
+          <label>卡片色标</label>
+          <div class="color-swatches" id="qlSwatches">
+            ${ACCOUNT_COLORS.map(c => `<button type="button" class="color-swatch ${c.id === selectedColor ? 'on' : ''}" data-c="${esc(c.id)}" title="${esc(c.label)}" style="background:${c.hex}"></button>`).join('')}
+          </div>
+        </div>
+        ${!isRelogin ? `
+          <div class="form-group mt-2">
+            <label>账号独立代理（可选，强烈建议一账号一代理以防关联）</label>
+            <input type="text" id="qlProxy" placeholder="socks5://user:pass@host:1080 或 http://host:8080">
+          </div>` : ''}
+        <div class="form-group mt-2">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+            <input type="checkbox" id="qlKeepOpen" checked style="width:auto">
+            <span>登录成功后保留该独立浏览器窗口继续使用（取消勾选则抓号后自动关闭）</span>
+          </label>
+        </div>
+        <div class="ql-stage" id="qlStage" hidden>
+          <span class="spinner" id="qlSpin"></span>
+          <span id="qlMsg">准备启动…</span>
+        </div>`,
+      footer: `
+        <button class="btn-ghost" data-cancel>关闭</button>
+        <button class="btn-primary" id="qlStartBtn">打开 Chrome 登录</button>`,
+      onMount(ov, closeFn) {
+        const stopPolling = () => {
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        };
+        ov.querySelectorAll('#qlSwatches .color-swatch').forEach(btn => {
+          btn.onclick = () => {
+            selectedColor = btn.dataset.c || '';
+            ov.querySelectorAll('#qlSwatches .color-swatch').forEach(b => b.classList.toggle('on', b === btn));
+          };
+        });
+
+        const cancelBtn = ov.querySelector('[data-cancel]');
+        const startBtn = ov.querySelector('#qlStartBtn');
+        const stage = ov.querySelector('#qlStage');
+        const spin = ov.querySelector('#qlSpin');
+        const msgEl = ov.querySelector('#qlMsg');
+        const credBar = ov.querySelector('#qlCredBar');
+
+        if (isRelogin && credBar) {
+          api(`/admin/accounts/${accountId}/credentials`).then(c => {
+            if (!document.body.contains(ov)) return;
+            if (!(c.email || c.password || c.totp_secret || c.verify_url)) return;
+            credBar.hidden = false;
+            credBar.innerHTML = `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <div style="font-size:12px">
+                  <b>快捷凭据：</b><span class="mono">${esc(c.email || c.label)}</span>
+                  ${c.region_hint ? ` <span class="badge warn">${esc(c.region_hint)}节点</span>` : ''}
+                  ${c.login_notes ? `<div class="text-muted" style="font-size:11px;margin-top:2px">${esc(c.login_notes)}</div>` : ''}
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${c.email ? `<button type="button" class="btn-ghost btn-xs" id="qlCopyEmail">复制邮箱</button>` : ''}
+                  ${c.password ? `<button type="button" class="btn-ghost btn-xs" id="qlCopyPass">复制密码</button>` : ''}
+                  ${c.totp_secret ? `<button type="button" class="btn-primary btn-xs" id="qlCopyTotp">复制最新 2FA 码</button>` : ''}
+                  ${c.verify_url ? `<button type="button" class="btn-primary btn-xs" id="qlFetchOtp">一键收码</button>` : ''}
+                  ${c.verify_url ? `<a class="btn-ghost btn-xs" href="${esc(c.verify_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">收码链接 ↗</a>` : ''}
+                </div>
+              </div>
+              <div id="qlAutofillRow" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-light)" hidden>
+                <span class="text-muted" style="font-size:11.5px;font-weight:700">⚡ 自动填表到 Chrome：</span>
+                ${c.email ? `<button type="button" class="btn-primary btn-xs" data-af="email">填入邮箱</button>` : ''}
+                ${c.password ? `<button type="button" class="btn-primary btn-xs" data-af="password">填入密码</button>` : ''}
+                ${c.totp_secret ? `<button type="button" class="btn-primary btn-xs" data-af="totp">填入实时 2FA</button>` : ''}
+                ${c.verify_url ? `<button type="button" class="btn-primary btn-xs" data-af="otp">收码并填入</button>` : ''}
+              </div>
+              <div id="qlOtpBox" class="mt-2" hidden></div>`;
+            const ce = credBar.querySelector('#qlCopyEmail');
+            if (ce) ce.onclick = () => Accounts.copyText(c.email, '邮箱已复制');
+            const cp = credBar.querySelector('#qlCopyPass');
+            if (cp) cp.onclick = () => Accounts.copyText(c.password, '密码已复制', true);
+            const ct = credBar.querySelector('#qlCopyTotp');
+            if (ct) ct.onclick = async () => {
+              try {
+                const t = await api(`/admin/accounts/${accountId}/totp`);
+                Accounts.copyText(t.code, `2FA 验证码 ${t.code} 已复制（剩 ${t.remaining}s）`, true);
+              } catch (e) { toast('获取 2FA 码失败：' + e.message, 'bad'); }
+            };
+            credBar.querySelectorAll('[data-af]').forEach(btn => {
+              btn.onclick = async () => {
+                if (!activeLoginId) return toast('请先点击「打开 Chrome 登录」启动独立窗口', 'warn');
+                const field = btn.dataset.af;
+                const oldTxt = btn.textContent;
+                btn.disabled = true;
+                btn.textContent = '填入中…';
+                try {
+                  const r = await api(`/admin/accounts/quick-login/${activeLoginId}/autofill`, {
+                    method: 'POST',
+                    body: JSON.stringify({ field }),
+                  });
+                  toast(`✓ 已自动填入${field === 'email' ? '邮箱' : field === 'password' ? '密码' : ('验证码 ' + (r.code || ''))}并切到 Chrome 窗口`, 'ok');
+                } catch (e) {
+                  toast('自动填入失败：' + e.message, 'warn');
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = oldTxt;
+                }
+              };
+            });
+            const fo = credBar.querySelector('#qlFetchOtp');
+            const otpBox = credBar.querySelector('#qlOtpBox');
+            if (fo && otpBox) {
+              fo.onclick = async () => {
+                fo.disabled = true;
+                otpBox.hidden = false;
+                otpBox.innerHTML = '<div class="hint" style="margin:0">正在拉取最新验证码…</div>';
+                try {
+                  const r = await api(`/admin/accounts/${accountId}/fetch-otp`, { method: 'POST' });
+                  const btns = (r.codes || []).map(code =>
+                    `<button type="button" class="btn-primary btn-xs mono" onclick="Accounts.copyText('${esc(code)}','验证码 ${esc(code)} 已复制')">复制 ${esc(code)}</button>`
+                  ).join(' ');
+                  otpBox.innerHTML = `<div class="vault-otp-box"><div>${btns || '<span class="badge warn">暂未识别出 6 位数字</span>'}</div><div class="mono text-muted" style="font-size:11px;word-break:break-all">${esc((r.preview || '').slice(0, 240))}</div></div>`;
+                  if (r.primary_code) Accounts.copyText(r.primary_code, `已自动复制验证码 ${r.primary_code}`);
+                } catch (e) {
+                  otpBox.innerHTML = `<div class="hint" style="margin:0;color:var(--danger)">拉取失败：${esc(e.message)}</div>`;
+                } finally {
+                  fo.disabled = false;
+                }
+              };
+            }
+          }).catch(() => {});
+        }
+
+        cancelBtn.onclick = async () => {
+          stopPolling();
+          if (activeLoginId) {
+            try { await api(`/admin/accounts/quick-login/${activeLoginId}/cancel`, { method: 'POST' }); } catch (e) {}
+          }
+          closeFn();
+        };
+
+        startBtn.onclick = async () => {
+          const keepOpenEl = ov.querySelector('#qlKeepOpen');
+          const payload = {
+            label: ov.querySelector('#qlLabel').value.trim(),
+            remark: ov.querySelector('#qlRemark').value.trim(),
+            color: selectedColor,
+            account_id: accountId || null,
+            auto_close: keepOpenEl ? !keepOpenEl.checked : false,
+            reset_cookies: true,
+          };
+          const proxyInput = ov.querySelector('#qlProxy');
+          if (proxyInput && proxyInput.value.trim()) {
+            payload.proxy = { server: proxyInput.value.trim() };
+          }
+          startBtn.disabled = true;
+          stage.hidden = false;
+          spin.hidden = false;
+          msgEl.textContent = '正在拉起独立 Chrome 窗口…';
+
+          try {
+            const started = await api('/admin/accounts/quick-login/start', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
+            activeLoginId = started.login_id;
+            const afRow = ov.querySelector('#qlAutofillRow');
+            if (afRow) afRow.hidden = false;
+            msgEl.textContent = started.message || '请在打开的 Chrome 窗口内登录 muse.ai…';
+
+            pollTimer = setInterval(async () => {
+              try {
+                const st = await api(`/admin/accounts/quick-login/${activeLoginId}`);
+                msgEl.textContent = st.message || st.status;
+                if (st.status === 'succeeded') {
+                  stopPolling();
+                  spin.hidden = true;
+                  activeLoginId = null;
+                  toast(`✓ ${st.message || '快速登录成功'}`, 'ok');
+                  closeFn();
+                  reloadActiveViews();
+                } else if (['cancelled', 'timeout', 'error'].includes(st.status)) {
+                  stopPolling();
+                  spin.hidden = true;
+                  activeLoginId = null;
+                  startBtn.disabled = false;
+                  toast(st.message || '未完成登录', st.status === 'error' ? 'bad' : 'warn');
+                }
+              } catch (e) {
+                stopPolling();
+                spin.hidden = true;
+                startBtn.disabled = false;
+              }
+            }, 1500);
+          } catch (e) {
+            spin.hidden = true;
+            msgEl.textContent = '启动失败：' + e.message;
+            startBtn.disabled = false;
+            toast('启动失败：' + e.message, 'bad');
+          }
+        };
+      },
+    });
+  },
+};
+
+/* ===== 主题 ===== */
+function applyTheme(mode, color) {
+  document.documentElement.setAttribute('data-theme', mode);
+  if (color) document.documentElement.setAttribute('data-theme-color', color);
+  else document.documentElement.removeAttribute('data-theme-color');
+  localStorage.setItem(THEME_STORE, mode);
+  localStorage.setItem(COLOR_STORE, color || '');
+}
+
+function initTheme() {
+  const mode = localStorage.getItem(THEME_STORE) ||
+    (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  const color = localStorage.getItem(COLOR_STORE) || '';
+  applyTheme(mode, color);
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'dark' ? 'light' : 'dark', document.documentElement.getAttribute('data-theme-color'));
+}
+
+/* ===== 路由 ===== */
+function goPage(name) {
+  if (State.page === 'tasks' && name !== 'tasks' && typeof Tasks !== 'undefined') {
+    Tasks.stopPolling();
+  }
+  State.page = name;
+  $$('.side-nav-item[data-page]').forEach(b => {
+    b.classList.toggle('active', b.dataset.page === name);
+  });
+  $$('.page').forEach(p => { p.hidden = p.id !== 'page-' + name; });
+
+  if (name === 'dashboard') Dashboard.load();
+  if (name === 'accounts') Accounts.load();
+  if (name === 'import' && typeof Import !== 'undefined') Import.onShow();
+  if (name === 'tasks') Tasks.load();
+  if (name === 'media') Media.load();
+  if (name === 'settings') Settings.load();
+}
+
+/* ===== 认证 ===== */
+function renderAuthGate() {
+  const existing = $('authGate');
+  if (State.authOK !== false) { if (existing) existing.remove(); return; }
+  if (existing) return;
+
+  const gate = document.createElement('div');
+  gate.className = 'auth-gate';
+  gate.id = 'authGate';
+  gate.innerHTML = `
+    <div class="auth-card">
+      <div class="auth-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      </div>
+      <h2>需要管理密钥</h2>
+      <p>请输入 .env 里配置的 MUSE2API_KEY（首次启动可在控制台查看）</p>
+      <input type="password" id="gateKey" placeholder="m2a_..." autocomplete="off">
+      <button class="btn-primary" id="gateBtn">进入</button>
+    </div>`;
+  document.body.appendChild(gate);
+
+  const submit = () => {
+    const v = $('gateKey').value.trim();
+    if (!v) return toast('请输入密钥', 'warn');
+    State.key = v;
+    localStorage.setItem(KEY_STORE, v);
+    State.authOK = null;
+    gate.remove();
+    boot();
+  };
+  $('gateBtn').onclick = submit;
+  $('gateKey').onkeydown = (e) => { if (e.key === 'Enter') submit(); };
+  setTimeout(() => $('gateKey')?.focus(), 100);
+}
