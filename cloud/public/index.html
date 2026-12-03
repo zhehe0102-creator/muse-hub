@@ -237,6 +237,7 @@
         <div class="card-head">
           <div class="card-title">🛡 全链路防封护盾策略（API + 独立浏览器）</div>
           <div class="flex gap-2">
+            <button type="button" class="btn-ghost btn-sm" onclick="Accounts.openAntiBanGuide()">📖 封号原因手册</button>
             <button type="button" class="btn-ghost btn-sm" onclick="Accounts.openAntiBanAudit()">全库防封体检</button>
             <button type="button" class="btn-primary btn-sm" onclick="Dashboard.saveAntibanConfig()">保存防封策略</button>
           </div>
@@ -302,7 +303,7 @@
         <div class="page-badges">
           <button class="btn-primary btn-sm" id="btnOpenBest" onclick="Accounts.openBestBrowser()" title="自动挑选余量最高、健康且不冲突当前窗口 IP 的账号直接打开独立浏览器">⚡ 打开最佳号</button>
           <button class="btn-primary btn-sm" id="btnAutoLoginPending" onclick="Accounts.batchAutoLoginPending()" title="在后台隔离无头浏览器中自动登录全部待登录账号（支持密码+2FA与接码链接）">🤖 自动登录待登号</button>
-          <button class="btn-ghost btn-sm" id="btnAntiBanAudit" onclick="Accounts.openAntiBanAudit()" title="全库扫描同IP关联、跨区代理、主力号分层与冷却状态">🛡 防封体检</button>
+          <button class="btn-ghost btn-sm" id="btnAntiBanAudit" onclick="Accounts.openAntiBanAudit()" title="全库防封健康体检 + Muse 封号原因与防封指南">🛡 防封体检/指南</button>
           <button class="btn-ghost btn-sm" id="btnPrivacyMask" onclick="Accounts.togglePrivacyMask()" title="一键模糊邮箱与备注防窥屏（快捷键 L）">👁 隐私遮罩</button>
           <button class="btn-ghost btn-sm" onclick="Accounts.openSharedProxyModal()" title="选择多个账号绑定并共用同一个独立代理节点">🌐 共用代理</button>
           <button class="btn-ghost btn-sm" onclick="Import.openCardImport()">+ 粘贴卡密</button>

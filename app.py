@@ -4393,17 +4393,36 @@ def run_antiban_audit(_=Depends(auth)):
             "accounts": [{"id": x["id"], "label": x.get("email") or x.get("label")} for x in cooled],
         })
 
-    # 5. 新号 24h 养号期提示
+    # 5. 新号 24~48h 养号期提示
     warmup = [a for a in logged if a.get("warmup_active")]
     if warmup:
         findings.append({
             "id": "warmup_list",
             "severity": "low",
             "category": "新号养号观察",
-            "title": f"{len(warmup)} 个账号处于登录 24 小时养号期",
-            "detail": "刚登录的新号建议先在独立浏览器里正常轻度互动，API 轮转已默认优先避开养号期新号。",
+            "title": f"{len(warmup)} 个账号处于登录 24~48 小时养号期",
+            "detail": "新号前 24~48 小时最高危：请固定同一节点 IP、先做轻度正常对话，切勿立刻开启「自动批准的 Skill / 电商自动下单」或高频拉满 API；API 轮转已默认优先避开养号期新号。",
             "accounts": [{"id": x["id"], "label": x.get("email") or x.get("label")} for x in warmup],
         })
+
+    # 6. 单代理绑定过多账号的分批登录提醒（含待登录号）
+    all_proxy_groups: dict[str, list[dict]] = {}
+    for a in accounts:
+        srv = ((a.get("proxy") or {}).get("server") or "").strip().lower()
+        if srv:
+            all_proxy_groups.setdefault(srv, []).append(a)
+    for srv, grp in all_proxy_groups.items():
+        if len(grp) >= 8:
+            logged_in_grp = sum(1 for x in grp if not x.get("pending"))
+            pending_in_grp = len(grp) - logged_in_grp
+            findings.append({
+                "id": "proxy_pool_cap_" + hashlib.sha1(srv.encode()).hexdigest()[:6],
+                "severity": "medium" if logged_in_grp > 5 else "low",
+                "category": "单节点容量与分批登录提醒",
+                "title": f"节点 {srv} 共绑定 {len(grp)} 个账号（已登 {logged_in_grp} / 待登 {pending_in_grp}）",
+                "detail": "同一机房/代理 IP 切勿短时间集中批量登录十几个或几十个账号（极易触发 Meta 自拍验证与连坐封号）；建议每节点每天新登 ≤ 3~5 个、同时活跃 ≤ 3~5 个，其余保持「待登录」冷备最安全。",
+                "accounts": [{"id": x["id"], "label": x.get("email") or x.get("label")} for x in grp],
+            })
 
     # 计算综合防封健康分
     high_cnt = sum(1 for f in findings if f["severity"] == "high")

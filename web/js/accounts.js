@@ -875,7 +875,10 @@ const Accounts = {
     if (!cands.length) {
       return toast('当前没有包含邮箱与密码/接码链接的待登录账号', 'warn');
     }
-    if (!await confirmDialog(`将为 ${cands.length} 个待登录账号启动后台低风控顺序自动登录（自动区分密码+2FA 与接码链接，每号间隔 6~12 秒），确认继续？`, { title: '🤖 批量自动登录待登号' })) return;
+    const riskWarn = cands.length > 5
+      ? `\n\n⚠️ 防封高危预警：当前待登录号共 ${cands.length} 个！在同一 IP 节点下短时间集中登录超过 5 个账号，极易触发 Meta 自拍验证或连坐封号。\n建议改用「批量管理」每次只勾选 3~5 个分批登录（其余保持待登录冷备）。`
+      : '';
+    if (!await confirmDialog(`将为 ${cands.length} 个待登录账号启动后台顺序自动登录（自动区分密码+2FA 与接码链接，每号间隔 6~12 秒）。${riskWarn}\n\n确认继续？`, { title: '🤖 批量自动登录待登号', danger: cands.length > 5 })) return;
     try {
       const job = await api('/admin/accounts/batch/auto-login', {
         method: 'POST',
@@ -890,6 +893,13 @@ const Accounts = {
   async batchAutoLoginSelected() {
     const ids = Array.from(this.selectedIds);
     if (!ids.length) return toast('请先勾选至少一个账号', 'warn');
+    if (ids.length > 5) {
+      const ok = await confirmDialog(
+        `⚠️ 防封高危预警：你一次勾选了 ${ids.length} 个账号进行批量自动登录。\n同一节点 IP 短时间高频登录大量账号极易触发 Meta 自拍认证或连坐封禁！\n建议每条节点每天新登 ≤ 3~5 个号并间隔数分钟，确定仍要全部执行？`,
+        { title: '高并发登录风控提醒', danger: true }
+      );
+      if (!ok) return;
+    }
     try {
       const r = await api('/admin/accounts/batch/action', {
         method: 'POST',
@@ -1359,7 +1369,11 @@ const Accounts = {
     }
   },
 
-  async openAntiBanAudit() {
+  openAntiBanGuide() {
+    return this.openAntiBanAudit('guide');
+  },
+
+  async openAntiBanAudit(initialTab = 'audit') {
     let audit;
     try {
       audit = await api('/admin/antiban/audit');
@@ -1370,42 +1384,150 @@ const Accounts = {
     const scCls = sc >= 85 ? 'good' : sc >= 65 ? 'warn' : 'bad';
     const findings = audit.findings || [];
 
-    openModal({
-      title: '🛡 全账号库防封健康体检中心',
-      wide: true,
-      body: `
-        <div class="audit-hero">
-          <div class="audit-score ${scCls}">${sc}</div>
-          <div style="flex:1">
-            <div style="font-weight:800;font-size:15px">${sc >= 85 ? '隔离防护良好' : sc >= 65 ? '存在中度关联风险，建议优化' : '存在高危关联风险，建议立即处理'}</div>
-            <div class="text-muted" style="font-size:12px;margin-top:4px">
-              已登录活跃号 <b>${audit.logged_count}</b> 个 · 运行中独立窗口 <b>${audit.open_browser_count}</b> 个 · 检出风险 <b>${audit.risk_count}</b> 项（高危 ${audit.high_count} / 中危 ${audit.medium_count}）
-            </div>
+    const banCauses = [
+      {
+        sev: 'high',
+        tag: '高危 · 频发第一',
+        title: '1. IP 污染、跨区跳动与同 IP 集群登录',
+        detail: 'Meta 对机房/VPS/公共机场 IP 信任度极低，极易触发 Waitlist 或封控；短时间跨国家切换 IP（Location Flips）或开启 iCloud 专用代理会被判「异地盗号（ATO）」；同一出口 IP 同时活跃超过 3～5 个号，或单日连续登录大量账号，极易触发成批自拍验证与连坐封禁。',
+        action: '建议：优先独享/住宅静态 IP；必须多号共用节点时，单日登录 ≤ 3～5 个号、同时在线 ≤ 3～5 个号，且账号长期绑定固定地区节点不乱跳。',
+      },
+      {
+        sev: 'high',
+        tag: '高危 · 关联根源',
+        title: '2. 浏览器指纹、时区语言冲突与同浏览器串号',
+        detail: 'IP 在美国但系统时区是北京时间/语言为 zh-CN，或 WebRTC/DNS 泄露本机真实 IP，会直接拉满风险分；多个号共用同一个 Chrome 配置文件、Cookie、Canvas/WebGL 指纹，会被 Meta 关联图谱（Association Crawler）串成同一控制人，一号异常波及全池。',
+        action: '建议：始终通过 Muse Hub 独立防关联窗口访问，确保每个号独立目录 + 独立指纹 + 地区自动对齐时区与语言，禁止在普通浏览器切号。',
+      },
+      {
+        sev: 'high',
+        tag: '高危 · Muse 专属雷区',
+        title: '3. 开启「自动批准 Skill」与高频 Agent 越权操作',
+        detail: '实测社区最高频的 Muse 封号诱因：开启自动批准 Skill 让 Agent 无人值守高频执行网页自动化，易瞬间触发 Meta 安全警报与验证码轰炸；让 Muse 在 Amazon 等强风控电商平台自动下单/抓取，撞上平台「权限墙」后会反向污染 Meta 主号信用；高频轮询额度或无间隔刷接口也会触发反机器人封锁。',
+        action: '建议：关闭「自动批准 Skill」，对网页/外部动作保持人工确认；不要用 Muse 自动刷电商或爬虫；额度查询尽量依靠“对话顺带零开窗刷新”，避免短时间全库批量硬刷。',
+      },
+      {
+        sev: 'high',
+        tag: '高危 · 新号秒封',
+        title: '4. 跳过 24～48 小时养号期直接拉满压榨',
+        detail: '新注册、新首次登录或刚换设备/IP 的账号前 24～48 小时处于 Meta 严密观察窗。刚登录就立刻高并发跑 API、高频生图生视频或跑密集自动化任务，极易当场锁号。',
+        action: '建议：开启「养号期保护」，新号前 24～48 小时仅轻度手工对话，老号池充足时避免把新号直接投入重负载轮转。',
+      },
+      {
+        sev: 'high',
+        tag: '高危 · 支付连坐',
+        title: '5. 年龄验证黑卡、预付虚拟卡与跨号支付/账号中心关联',
+        detail: 'Muse 要求 18+ 年龄校验（Visa/Mastercard $1 预授权或绑定老 FB/IG 号）。使用黑卡、无 KYC 预付虚拟卡、账单地区不符或预授权失败会直接触发欺诈封禁；多个号共用同一张信用卡、同一个手机号或挂进同一个 Meta Accounts Center，会产生多米诺骨牌式连坐封号。',
+        action: '建议：未确认卡源合规前切勿随意绑卡；绝对不要跨号复用同一张卡、手机号或 Meta 账号中心；高价值主力号务必开启「🛡 仅手工自用」与 API 池物理隔离。',
+      },
+      {
+        sev: 'medium',
+        tag: '中/高危 · 申诉陷阱',
+        title: '6. 触发「自拍视频活体认证（Video Selfie）」后反复硬冲申诉',
+        detail: '当 IP 跳动或行为异常触发自拍视频验证时，短时间内反复重传视频、频繁点申诉或切不同 VPN 节点重登，会立刻升级为永久停用（Permanent Disable）并污染当前设备与 IP；非本人资料/批量号通过生物核验的概率极低。',
+        action: '建议：主力实名号遇自拍验证只在原固定干净 IP/设备上规范提交一次并等待 24～72 小时；批量号/池子号一旦触发直接标记停用止损，切勿反复硬冲污染同节点其他号。',
+      },
+      {
+        sev: 'medium',
+        tag: '中危 · 源头风控',
+        title: '7. 垃圾接码号段、批量成品号清扫与邀请码刷量连坐',
+        detail: '被滥用的临时邮箱/廉价接码号段与同批机刷注册的成品号，会遭遇 Meta 定期批量清扫；在污染 IP 下用脚本批量互刷 Muse 48 小时邀请码 Token 奖励，会导致邀请人与被邀请人双向封禁。',
+        action: '建议：不要拿批量低成本号当主力号存重要数据；严禁同 IP 互刷邀请码；做好「主力自用号 vs 可替换 API 号」分层管理。',
+      },
+    ];
+
+    const goldenRules = [
+      '主力号务必点开「🛡 仅手工自用」，彻底隔离 API 自动轮转与批量脚本。',
+      '单节点多号共用时：每天新增登录 ≤ 3～5 个，同一时刻并发活跃 ≤ 3～5 个，切忌一口气连登几十个。',
+      '账号地区、代理出口国家、浏览器时区与语言必须一致，绑定好后长期固定，绝不跨国来回跳。',
+      '关闭 Muse 内的「自动批准 Skill」，远离电商自动下单/批量网页抓取等越权任务。',
+      '新号老老实实度过 24～48 小时养号期，先轻度手工使用再逐步接入负载。',
+      '尽量靠 API 对话结束后的「顺带零开窗查额度」更新余量，减少短时间批量硬刷额度。',
+      '同一账号不要一边开可见浏览器一边跑 API（保持「窗口互斥保护」开启）。',
+      '单号连续报错立即触发熔断冷却（默认 2 次冷却 30 分钟），遇风控切忌死磕重试。',
+      '严禁跨号共用信用卡、手机号或 Meta Accounts Center，警惕无 KYC 虚拟卡验证失败。',
+      '遇自拍验证切忌换节点反复提交申诉；主力号静待一次结果，批量号直接止损隔离。',
+    ];
+
+    const auditTabHtml = `
+      <div class="audit-hero">
+        <div class="audit-score ${scCls}">${sc}</div>
+        <div style="flex:1">
+          <div style="font-weight:800;font-size:15px">${sc >= 85 ? '隔离防护良好' : sc >= 65 ? '存在中度关联风险，建议优化' : '存在高危关联风险，建议立即处理'}</div>
+          <div class="text-muted" style="font-size:12px;margin-top:4px">
+            已登录活跃号 <b>${audit.logged_count}</b> 个 · 运行中独立窗口 <b>${audit.open_browser_count}</b> 个 · 检出风险 <b>${audit.risk_count}</b> 项（高危 ${audit.high_count} / 中危 ${audit.medium_count}）
           </div>
         </div>
-        ${findings.length ? findings.map(f => `
-          <div class="audit-finding ${esc(f.severity)}">
+      </div>
+      ${findings.length ? findings.map(f => `
+        <div class="audit-finding ${esc(f.severity)}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <div style="font-weight:700;font-size:13px">
+              <span class="badge ${f.severity === 'high' ? 'bad' : f.severity === 'medium' ? 'warn' : 'info'}" style="margin-right:6px">${f.severity === 'high' ? '高危' : f.severity === 'medium' ? '建议' : '提示'}</span>
+              ${esc(f.title)}
+            </div>
+            <div style="display:flex;gap:6px">
+              ${f.id === 'starred_api' ? `<button type="button" class="btn-primary btn-xs" data-fix-starred>一键全部设为仅自用</button>` : ''}
+              ${(f.id === 'direct_multi' || f.id.startsWith('shared_proxy_') || f.id.startsWith('proxy_pool_cap_')) ? `<button type="button" class="btn-primary btn-xs" data-fix-proxy="${esc((f.accounts || []).map(x => x.id).join(','))}">批量 1对1 绑代理</button>` : ''}
+            </div>
+          </div>
+          <div class="text-muted" style="font-size:12px;margin-top:5px;line-height:1.55">${esc(f.detail)}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:7px">
+            ${(f.accounts || []).slice(0, 8).map(a => `<button type="button" class="badge mute mask-sensitive" style="border:none;cursor:pointer" data-open-env="${esc(a.id)}">${esc(a.label)}</button>`).join('')}
+            ${(f.accounts || []).length > 8 ? `<span class="badge mute">…共 ${f.accounts.length} 个</span>` : ''}
+          </div>
+        </div>`).join('') : '<div class="hint" style="margin:0">✓ 未发现同 IP 关联、跨区代理或未分层风险，当前防护状态非常健康！</div>'}`;
+
+    const guideTabHtml = `
+      <div class="hint" style="margin:0 0 12px 0;line-height:1.6">
+        <b>⚠️ 为什么要重视 Muse 风控？</b><br>
+        Muse（muse.ai）深度接入 Meta 账号体系，风控规则融合了 <b>IP 信誉与登录速率、浏览器设备指纹关联图谱、Agent 自动化越权检测、年龄/支付风控</b> 四道防线。下方整理了全网实测的 <b>7 大核心封号诱因</b> 与 <b>10 条防封保号铁律</b>，供日常运营随时对照避坑。
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        ${banCauses.map(c => `
+          <div class="audit-finding ${c.sev}" style="margin:0">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-              <div style="font-weight:700;font-size:13px">
-                <span class="badge ${f.severity === 'high' ? 'bad' : f.severity === 'medium' ? 'warn' : 'info'}" style="margin-right:6px">${f.severity === 'high' ? '高危' : f.severity === 'medium' ? '建议' : '提示'}</span>
-                ${esc(f.title)}
-              </div>
-              <div style="display:flex;gap:6px">
-                ${f.id === 'starred_api' ? `<button type="button" class="btn-primary btn-xs" data-fix-starred>一键全部设为仅自用</button>` : ''}
-                ${(f.id === 'direct_multi' || f.id.startsWith('shared_proxy_')) ? `<button type="button" class="btn-primary btn-xs" data-fix-proxy="${esc((f.accounts || []).map(x => x.id).join(','))}">批量 1对1 绑代理</button>` : ''}
-              </div>
+              <div style="font-weight:700;font-size:13px">${esc(c.title)}</div>
+              <span class="badge ${c.sev === 'high' ? 'bad' : 'warn'}">${esc(c.tag)}</span>
             </div>
-            <div class="text-muted" style="font-size:12px;margin-top:5px;line-height:1.5">${esc(f.detail)}</div>
-            <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:7px">
-              ${(f.accounts || []).slice(0, 8).map(a => `<button type="button" class="badge mute mask-sensitive" style="border:none;cursor:pointer" data-open-env="${esc(a.id)}">${esc(a.label)}</button>`).join('')}
-              ${(f.accounts || []).length > 8 ? `<span class="badge mute">…共 ${f.accounts.length} 个</span>` : ''}
+            <div class="text-muted" style="font-size:12px;margin-top:5px;line-height:1.6">${esc(c.detail)}</div>
+            <div style="font-size:12px;margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(16,185,129,.08);color:var(--text);line-height:1.5">
+              <b>✅ 避坑做法：</b>${esc(c.action)}
             </div>
-          </div>`).join('') : '<div class="hint" style="margin:0">✓ 未发现同 IP 关联、跨区代理或未分层风险，当前防护状态非常健康！</div>'}`,
+          </div>`).join('')}
+      </div>
+      <div class="preview-item" style="margin-top:12px">
+        <div style="font-weight:800;font-size:13px;margin-bottom:8px">🛡 Muse Hub 防封保号 10 条铁律（建议收藏）</div>
+        <ol style="margin:0;padding-left:18px;font-size:12px;line-height:1.75;color:var(--text)">
+          ${goldenRules.map(r => `<li>${esc(r)}</li>`).join('')}
+        </ol>
+      </div>`;
+
+    openModal({
+      title: '🛡 防封健康体检 & Muse 封号全原因指南',
+      wide: true,
+      body: `
+        <div class="seg mb-3" id="abModalSeg" style="width:100%;display:flex">
+          <button type="button" data-ab-tab="audit" class="${initialTab !== 'guide' ? 'on' : ''}" style="flex:1">🩺 实时风险体检（${sc} 分 · ${audit.risk_count} 项）</button>
+          <button type="button" data-ab-tab="guide" class="${initialTab === 'guide' ? 'on' : ''}" style="flex:1">📖 Muse 封号全原因与防封手册</button>
+        </div>
+        <div id="abPaneAudit" style="display:${initialTab !== 'guide' ? 'block' : 'none'}">${auditTabHtml}</div>
+        <div id="abPaneGuide" style="display:${initialTab === 'guide' ? 'block' : 'none'}">${guideTabHtml}</div>`,
       footer: `
         <button class="btn-ghost" data-policy>调节防封护盾策略</button>
         <button class="btn-primary" data-close>完成</button>`,
       onMount(ov, closeFn) {
         ov.querySelector('[data-close]').onclick = closeFn;
+        const paneAudit = ov.querySelector('#abPaneAudit');
+        const paneGuide = ov.querySelector('#abPaneGuide');
+        ov.querySelectorAll('[data-ab-tab]').forEach(btn => {
+          btn.onclick = () => {
+            const tab = btn.dataset.abTab;
+            ov.querySelectorAll('[data-ab-tab]').forEach(b => b.classList.toggle('on', b === btn));
+            if (paneAudit) paneAudit.style.display = tab === 'audit' ? 'block' : 'none';
+            if (paneGuide) paneGuide.style.display = tab === 'guide' ? 'block' : 'none';
+          };
+        });
         ov.querySelector('[data-policy]').onclick = () => {
           closeFn();
           goPage('dashboard');
@@ -1710,6 +1832,15 @@ const Accounts = {
           </div>
         </div>
         <div id="spTestRes" class="hint mb-3">填写或选择代理后，可先点下方「测试连通性」核验出口 IP 与国家，再一键下发。</div>
+        <div id="spRiskWarn" class="audit-finding high mb-3" style="display:${chosen.size > 5 ? 'block' : 'none'};margin-top:0">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <div style="font-weight:700;font-size:12px">⚠️ 同代理高密度风控提醒（当前已选 <span id="spRiskCnt">${chosen.size}</span> 个账号）</div>
+            <button type="button" class="btn-ghost btn-xs" id="spOpenGuideBtn">📖 查看 Muse 封号原因手册</button>
+          </div>
+          <div class="text-muted" style="font-size:12px;margin-top:4px;line-height:1.55">
+            提前分配代理本身不触发风控，但同一出口 IP <b>严禁一口气批量登录或同时活跃超过 3～5 个号</b>（极易触发成批自拍视频验证与连坐封号）。请务必<b>分批错峰登录（单日 ≤ 3～5 个）</b>，并在使用中控制同时活跃数；高价值主力号建议使用独享住宅 IP。
+          </div>
+        </div>
 
         <div class="preview-item">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
@@ -1738,6 +1869,15 @@ const Accounts = {
         const listEl = ov.querySelector('#spAccList');
         const selCntEl = ov.querySelector('#spSelCnt');
         const btnCntEl = ov.querySelector('#spBtnCnt');
+        const riskWarnEl = ov.querySelector('#spRiskWarn');
+        const riskCntEl = ov.querySelector('#spRiskCnt');
+        const guideBtn = ov.querySelector('#spOpenGuideBtn');
+        if (guideBtn) {
+          guideBtn.onclick = () => {
+            closeFn();
+            Accounts.openAntiBanGuide();
+          };
+        }
 
         const markCustom = () => {
           activeSourceId = '';
@@ -1781,6 +1921,8 @@ const Accounts = {
         const syncCounts = () => {
           if (selCntEl) selCntEl.textContent = chosen.size;
           if (btnCntEl) btnCntEl.textContent = chosen.size;
+          if (riskCntEl) riskCntEl.textContent = chosen.size;
+          if (riskWarnEl) riskWarnEl.style.display = chosen.size > 5 ? 'block' : 'none';
         };
 
         const renderList = () => {
