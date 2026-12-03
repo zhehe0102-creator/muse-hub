@@ -134,7 +134,12 @@ import os, subprocess, sys
 log_path = os.path.join(os.getcwd(), "server.log")
 log_fp = open(log_path, "ab", buffering=0)
 subprocess.Popen(
-    [sys.executable, "-m", "uvicorn", "app:app", "--host", sys.argv[1], "--port", sys.argv[2]],
+    [
+        sys.executable, "-m", "uvicorn", "app:app",
+        "--host", sys.argv[1],
+        "--port", sys.argv[2],
+        "--timeout-keep-alive", "75",
+    ],
     stdin=subprocess.DEVNULL,
     stdout=log_fp,
     stderr=subprocess.STDOUT,

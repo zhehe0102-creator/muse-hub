@@ -106,6 +106,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var cachedOpenBrowsers: [(id: String, title: String)] = []
     private var isFetchingBrowsers = false
     private var lastAutoRecoverAt: Date = .distantPast
+    private var activityToken: NSObjectProtocol?
     private lazy var directSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
@@ -114,6 +115,11 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 禁用 macOS App Nap，防止桌面端切到后台时 WKWebView 网络进程被挂起导致本地长连接断开
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Keep Muse Hub local WebView networking responsive"
+        )
         if let appIcon = Bundle.main.image(forResource: NSImage.Name("AppIcon")) {
             NSApp.applicationIconImage = appIcon
         }
@@ -152,6 +158,10 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
         return .terminateNow
     }
 

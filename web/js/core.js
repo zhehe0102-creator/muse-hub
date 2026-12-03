@@ -49,25 +49,40 @@ function toast(msg, kind = '') {
 }
 
 /* ===== API ===== */
+const SAFE_RETRY_POST_RE = /^\/admin\/(accounts\/[^/]+\/(browser\/(sync|open|close)|quota|session-check|proxy)|sync\/remote|proxy\/test|quota\/refresh-all|browsers\/(open-best|close-all)|antiban|settings)/;
+
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
-  if (!(opts.body instanceof FormData)) {
+  if (opts.body !== undefined && !(opts.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
   }
   if (State.key) headers['Authorization'] = 'Bearer ' + State.key;
 
   const method = String(opts.method || 'GET').toUpperCase();
-  const canRetry = method === 'GET' && opts._retried !== true;
+  const attempt = Number(opts._attempt || 0);
+  const canRetry = (method === 'GET' || (method === 'POST' && SAFE_RETRY_POST_RE.test(String(path)))) && attempt < 2;
+  const fetchOpts = { ...opts, headers, cache: 'no-store' };
+  delete fetchOpts._attempt;
+  delete fetchOpts._retried;
+
   let r;
   try {
-    r = await fetch(path, { ...opts, headers });
+    r = await fetch(path, fetchOpts);
   } catch (netErr) {
     if (canRetry) {
-      await new Promise(res => setTimeout(res, 450));
-      return api(path, { ...opts, _retried: true });
+      await new Promise(res => setTimeout(res, 220 * (attempt + 1)));
+      return api(path, { ...opts, _attempt: attempt + 1 });
     }
     const rawMsg = String((netErr && netErr.message) || netErr || '');
     if (/load failed|failed to fetch|networkerror|fetch/i.test(rawMsg)) {
+      let backendAlive = false;
+      try {
+        const probe = await fetch('/healthz', { cache: 'no-store' });
+        backendAlive = probe.ok;
+      } catch (_) { /* 后台确实不可达 */ }
+      if (backendAlive) {
+        throw new Error('本地长连接被重置，请再试一次（后台服务运行正常）');
+      }
       throw new Error('无法连接 Muse Hub 后台服务（请确认服务运行中，桌面端可按 ⌘R 自动拉起）');
     }
     throw new Error(rawMsg || '网络连接失败，请稍后重试');
