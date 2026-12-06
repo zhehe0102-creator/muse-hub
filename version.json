@@ -1,19 +1,19 @@
 {
-  "version": "2.0.0",
-  "updated_at": "2026-12-03",
+  "version": "2.2.0",
+  "updated_at": "2026-12-06",
   "repo": "https://github.com/zhehe0102-creator/muse-hub",
   "highlights": [
-    "独立防关联浏览器与确定性指纹隔离（WebGL / Canvas / Audio / ClientRects / WebRTC 全链路防泄露 + 独立代理 1对1 批量绑定）。",
-    "多语言智能无头自动登录引擎：支持中/英/日/韩页面识别，精准分流密码+2FA、邮箱接码基线防旧码、纯邮箱弹窗人工补码。",
-    "全链路防封护盾与智能调度：智能额度感知路由、会话亲和加速（Sticky Session）、窗口互斥、24h 养号期保护、自动熔断冷却、单号每小时调用上限。",
-    "三端实时互通与安全备份：支持本机 Mac + Linux 24h 云服务器 + Cloudflare Pages/D1 增量双向同步，提供 .musevault 口令加密备份、每日 7 天滚动快照、专用 API 子 Key 与公网防爆破限流。",
-    "定时错峰巡检 + 手机告警推送（Bark / Telegram / 飞书·企微 Webhook）+ macOS 原生桌面应用（高清图标、矢量菜单栏图标、一键复制密钥与扫码直达）。"
+    "全新独立「Muse 多号实时工作台」桌面模块：macOS 客户端内直接打开并实时秒切不同账号，左侧账号栏支持 272~580px 顺滑拉伸与毛玻璃右键菜单，每个账号独占持久化隔离沙盒，且指纹、时区、语言与代理和独立 Chrome 浏览器 100% 保持一致。",
+    "Muse 原生加密直连通道（Noise_XX_25519_AESGCM_SHA256 + Protobuf）+ 纯 HTTP 查额度（Next.js Server Action 动态发现）：免开浏览器毫秒级对话与 ~200ms 查额度，遇 CVM 或异常自动无感回退无头浏览器。",
+    "代理与三端同步全面增强：支持 Resin {account} 动态粘性会话模板、全局前置二级链式代理（前置 → 落地，绝不回退直连），以及三端双向同步默认保留各端本机代理保护。",
+    "保活与账号安全体系升级：Cookie 实测/估算生命周期看板 + 临期自动无头续登、同代理防限流保活、0~120 分钟自定义保活周期、单号/批量一键退出成待登录（防多号同在线），以及 .meta.com Cookie 自动识别真实邮箱。",
+    "全链路性能优化：桌面端冷启动懒加载提速 2~3 倍、工作台 SWR 秒开缓存与 GPU 微动效、GZip + ETag/304、Cmd/Ctrl+K 命令面板与媒体库分页灯箱。"
   ],
   "highlights_en": [
-    "Per-account isolated anti-detect browser profiles with deterministic hardware/WebGL/Canvas/Audio/WebRTC fingerprint isolation and 1-to-1 proxy binding.",
-    "Multilingual headless auto-login engine supporting password+2FA, email OTP link polling with baseline deduplication, and interactive manual OTP handoff.",
-    "Full anti-ban shield & smart routing: quota-aware routing, sticky session affinity, browser-window mutex, 24h warmup guard, circuit-breaker cooldown, and per-hour caps.",
-    "Three-node sync (macOS Desktop + Linux VPS + Cloudflare Pages/D1), encrypted .musevault backups, 7-day rolling snapshots, scoped API sub-keys, and auth brute-force rate limiting.",
-    "Scheduled staggered quota patrol with Bark / Telegram / Webhook mobile alerts and native macOS desktop app."
+    "New standalone Muse Multi-Account Live Workspace in the macOS desktop app: instant in-app switching across isolated persistent WKWebsiteDataStore sandboxes with resizable sidebar, 100% unified fingerprint/timezone/language/proxy parity with standalone Chrome.",
+    "Native Muse Noise_XX_25519_AESGCM_SHA256 + Protobuf streaming chat and pure-HTTP Next.js Server Action quota checks (~200ms) with seamless CDP browser fallback.",
+    "Proxy & sync upgrades: Resin {account} sticky session templates, global two-hop upstream front-proxy chaining (never falls back to direct), and preserve-local-proxy protection during 3-node sync.",
+    "Cookie lifecycle dashboard with measured vs. estimated expiry, auto headless re-login, same-proxy throttled keepalive, configurable 0-120 min keepalive intervals, one-click logout to pending, and .meta.com auto email detection.",
+    "Performance & UX polish: lazy-loaded desktop startup, SWR instant sidebar hydration, GPU micro-animations, GZip + ETag/304, Cmd/Ctrl+K command palette, and paginated media lightbox."
   ]
 }
