@@ -144,7 +144,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
     private static let defaultSidebarWidth: CGFloat = 356
     private static let minSidebarWidth: CGFloat = 272
     private static let maxSidebarWidth: CGFloat = 580
-    private static let maxLiveSessions = 10
+    private static let maxLiveSessions = 16
 
     let containerView: NSView
     let sidebarWebView: WKWebView
@@ -157,6 +157,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
     private let placeholderSpinner: NSProgressIndicator
 
     private var sessions: [String: MuseAccountWebSession] = [:]
+    private var pendingWipes: [String: [() -> Void]] = [:]
     private(set) var activeAccountId: String?
     var activeDisplayTitle: String? {
         guard let aid = activeAccountId else { return nil }
@@ -164,7 +165,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
     }
     private var cookieSyncTimer: Timer?
     private var heartbeatTimer: Timer?
-    private var pendingDownloadURL: URL?
+    private var activeDownloads: [ObjectIdentifier: URL] = [:]
 
     var onTitleChange: ((String) -> Void)?
     var onRequestAdmin: (() -> Void)?
@@ -362,9 +363,22 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
 
     // MARK: - 账号切换核心逻辑（秒切不重载 + 代理/登录态变更自动热重建）
 
-    func selectAccount(accountId: String, title: String) {
+    func selectAccount(accountId: String, title: String, forceRefresh: Bool = false) {
         activeAccountId = accountId
         onTitleChange?("Muse · \(title)")
+
+        if forceRefresh {
+            if let old = sessions.removeValue(forKey: accountId) {
+                old.popupWindows.forEach { $0.close() }
+                old.popupWindows.removeAll()
+                old.webView.stopLoading()
+                old.webView.removeFromSuperview()
+                notifySidebarLiveSessions()
+            }
+            showPlaceholder(title: "正在无感切入 \(title) …", subtitle: "已同步最新登录会话、独立指纹与代理配置，正在打开 Muse", spinning: true)
+            fetchBootstrapAndMount(accountId: accountId, title: title, forceReload: true)
+            return
+        }
 
         if let existing = sessions[accountId] {
             existing.displayTitle = title
@@ -379,11 +393,72 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         fetchBootstrapAndMount(accountId: accountId, title: title, forceReload: false)
     }
 
+    private func startTrackedWipe(accountId: String, dataStore: WKWebsiteDataStore) {
+        let alreadyWiping = (pendingWipes[accountId] != nil)
+        if !alreadyWiping {
+            pendingWipes[accountId] = []
+        }
+        let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+        dataStore.removeData(ofTypes: allTypes, modifiedSince: .distantPast) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let callbacks = self.pendingWipes.removeValue(forKey: accountId) ?? []
+                callbacks.forEach { $0() }
+            }
+        }
+    }
+
+    private func runAfterPendingWipe(accountId: String, _ work: @escaping () -> Void) {
+        if var list = pendingWipes[accountId] {
+            list.append(work)
+            pendingWipes[accountId] = list
+        } else {
+            work()
+        }
+    }
+
+    /// 工作台一键退出登录：彻底销毁内存 WebView、清空该号独立 WKWebsiteDataStore 沙盒并释放代理中转，绝不重新加载登录页（防后台挂活）。
+    func logoutAccountSession(accountId: String, displayName: String = "") {
+        let wasActive = (activeAccountId == accountId)
+        let title = displayName.isEmpty ? (sessions[accountId]?.displayTitle ?? accountId) : displayName
+        if let sess = sessions.removeValue(forKey: accountId) {
+            sess.popupWindows.forEach { $0.close() }
+            sess.popupWindows.removeAll()
+            sess.webView.stopLoading()
+            sess.webView.removeFromSuperview()
+            startTrackedWipe(accountId: accountId, dataStore: sess.dataStore)
+        } else if #available(macOS 14.0, *) {
+            let ds = WKWebsiteDataStore(forIdentifier: Self.stableUUID(for: accountId))
+            startTrackedWipe(accountId: accountId, dataStore: ds)
+        }
+        notifySidebarLiveSessions()
+        notifyBackendCloseSession(accountId: accountId)
+        if wasActive {
+            activeAccountId = nil
+            onTitleChange?("Muse Hub · 多号实时工作台")
+            showPlaceholder(
+                title: "已安全退出 \(title)",
+                subtitle: "该账号的隔离沙盒与登录态已彻底清空，点击左侧任意账号即可切换或一键自动登录",
+                spinning: false
+            )
+        }
+    }
+
     func reloadAccount(accountId: String) {
         if let existing = sessions[accountId] {
             existing.autoRetryCount = 0
-            clearStaleGatewayCookie(in: existing.dataStore) {
-                existing.webView.reload()
+            if activeAccountId == accountId {
+                showWebView(existing.webView)
+            }
+            clearStaleGatewayCookie(in: existing.dataStore) { [weak self, weak existing] in
+                guard let self = self, let existing = existing else { return }
+                let curUrl = existing.webView.url?.absoluteString ?? ""
+                if curUrl.isEmpty || curUrl == "about:blank" {
+                    let target = URL(string: "https://muse.ai/")!
+                    existing.webView.load(self.makeMuseRequest(url: target, acceptLanguage: existing.acceptLanguage))
+                } else {
+                    existing.webView.reload()
+                }
             }
         } else {
             selectAccount(accountId: accountId, title: accountId)
@@ -391,54 +466,34 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     func resetAccountSession(accountId: String) {
-        let shouldReload = (activeAccountId == accountId)
-        if let sess = sessions.removeValue(forKey: accountId) {
-            sess.popupWindows.forEach { $0.close() }
-            sess.popupWindows.removeAll()
-            sess.webView.stopLoading()
-            sess.webView.removeFromSuperview()
-            notifySidebarLiveSessions()
-            notifyBackendCloseSession(accountId: accountId)
-            let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
-            sess.dataStore.removeData(ofTypes: allTypes, modifiedSince: .distantPast) { [weak self] in
-                if shouldReload {
-                    self?.fetchBootstrapAndMount(accountId: accountId, title: accountId, forceReload: true)
-                }
-            }
-        } else {
-            notifyBackendCloseSession(accountId: accountId)
-            if #available(macOS 14.0, *) {
-                let ds = WKWebsiteDataStore(forIdentifier: Self.stableUUID(for: accountId))
-                ds.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
-                    if shouldReload {
-                        self?.fetchBootstrapAndMount(accountId: accountId, title: accountId, forceReload: true)
-                    }
-                }
-            } else if shouldReload {
-                fetchBootstrapAndMount(accountId: accountId, title: accountId, forceReload: true)
-            }
+        let prevTitle = sessions[accountId]?.displayTitle ?? accountId
+        closeAccountSession(accountId: accountId, wipeDataStore: true, clearActiveIfMatched: false, notifyBackend: true)
+        runAfterPendingWipe(accountId: accountId) { [weak self] in
+            guard let self = self, self.activeAccountId == accountId else { return }
+            self.fetchBootstrapAndMount(accountId: accountId, title: prevTitle, forceReload: true)
         }
     }
 
-    func closeAccountSession(accountId: String, wipeDataStore: Bool = false) {
+    func closeAccountSession(accountId: String, wipeDataStore: Bool = false, clearActiveIfMatched: Bool = true, notifyBackend: Bool = true) {
         if let sess = sessions.removeValue(forKey: accountId) {
             sess.popupWindows.forEach { $0.close() }
             sess.popupWindows.removeAll()
             sess.webView.stopLoading()
             sess.webView.removeFromSuperview()
             if wipeDataStore {
-                let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
-                sess.dataStore.removeData(ofTypes: allTypes, modifiedSince: .distantPast) {}
+                startTrackedWipe(accountId: accountId, dataStore: sess.dataStore)
             }
         } else if wipeDataStore {
             if #available(macOS 14.0, *) {
                 let ds = WKWebsiteDataStore(forIdentifier: Self.stableUUID(for: accountId))
-                ds.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+                startTrackedWipe(accountId: accountId, dataStore: ds)
             }
         }
         notifySidebarLiveSessions()
-        notifyBackendCloseSession(accountId: accountId)
-        if activeAccountId == accountId && !wipeDataStore {
+        if notifyBackend {
+            notifyBackendCloseSession(accountId: accountId)
+        }
+        if clearActiveIfMatched && activeAccountId == accountId {
             activeAccountId = nil
             showPlaceholder(title: "Muse 多号实时工作台", subtitle: "点击左侧任意账号即可开始", spinning: false)
         }
@@ -598,8 +653,8 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
 
     /// 切回常驻会话时后台核验：若该号在管理台修改了代理/前置中转，或在独立 Chrome 中重新登录了新会话，则自动热重建对齐！
     private func verifySessionConsistencyIfNeeded(_ sess: MuseAccountWebSession) {
-        fetchBootstrap(accountId: sess.accountId) { [weak self] result in
-            guard let self = self, case .success(let payload) = result else { return }
+        fetchBootstrap(accountId: sess.accountId) { [weak self, weak sess] result in
+            guard let self = self, let sess = sess, case .success(let payload) = result else { return }
             let pSig = (payload["proxy_signature"] as? String) ?? ""
             let pScheme = (payload["proxy_scheme"] as? String) ?? ""
             let pHost = (payload["proxy_host"] as? String) ?? ""
@@ -608,12 +663,14 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
             let newSessSig = (payload["session_signature"] as? String) ?? ""
 
             DispatchQueue.main.async {
+                guard self.sessions[sess.accountId] === sess else { return }
                 self.notifySidebarSessionMeta(payload)
                 let proxyChanged = (fullProxySig != sess.proxySignature)
                 let sessionRefreshedExternally = (!newSessSig.isEmpty && newSessSig != sess.sessionSignature)
                 if proxyChanged || sessionRefreshedExternally {
                     let title = sess.displayTitle
-                    self.closeAccountSession(accountId: sess.accountId, wipeDataStore: false)
+                    // 关键修复：热重建时既不清空 activeAccountId，也不关闭后端刚刚准备好的代理中转端口
+                    self.closeAccountSession(accountId: sess.accountId, wipeDataStore: false, clearActiveIfMatched: false, notifyBackend: false)
                     self.mountSession(accountId: sess.accountId, title: title, payload: payload, forceReload: true)
                 }
             }
@@ -621,6 +678,12 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     private func mountSession(accountId: String, title: String, payload: [String: Any], forceReload: Bool) {
+        runAfterPendingWipe(accountId: accountId) { [weak self] in
+            self?.performMountSession(accountId: accountId, title: title, payload: payload, forceReload: forceReload)
+        }
+    }
+
+    private func performMountSession(accountId: String, title: String, payload: [String: Any], forceReload: Bool) {
         if !forceReload, let existing = sessions[accountId] {
             existing.lastActiveAt = Date()
             if activeAccountId == accountId {
@@ -628,6 +691,13 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
                 notifySidebarSessionMeta(payload)
             }
             return
+        }
+        // forceReload 重建前先彻底移除旧 WKWebView，防止孤立视图叠加与内存泄漏
+        if let old = sessions.removeValue(forKey: accountId) {
+            old.popupWindows.forEach { $0.close() }
+            old.popupWindows.removeAll()
+            old.webView.stopLoading()
+            old.webView.removeFromSuperview()
         }
 
         // 强安全保护：若账号配置了代理，绝不允许因系统/端口异常而静默降级直连
@@ -820,11 +890,6 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
             guard let hatchSess = ckMap["hatch_sess"], !hatchSess.isEmpty else { return }
             let sig = "\(hatchSess)|\(ckMap["hatch_vml"] ?? "")|\(expMap["hatch_vml"] ?? 0)|\(ckMap.count)"
             if sig == sess.lastCookieSignature { return }
-            sess.lastCookieSignature = sig
-
-            // 同步更新本地 sessionSignature，避免自己回写后下次切换误判为外部新登录而触发重载
-            let digest = SHA256.hash(data: Data(hatchSess.utf8))
-            sess.sessionSignature = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
 
             let base = AppConfig.activeBaseURL()
             let key = AppConfig.activeAPIKey()
@@ -838,17 +903,23 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
                 "cookies": ckMap,
                 "expires": expMap,
             ])
-            self.apiSession.dataTask(with: req) { [weak self] data, resp, _ in
+            let digest = SHA256.hash(data: Data(hatchSess.utf8))
+            let newSessSig = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            self.apiSession.dataTask(with: req) { [weak self, weak sess] data, resp, _ in
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                guard code >= 200 && code < 300,
-                      let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (json["updated"] as? Bool) == true else { return }
+                guard code >= 200 && code < 300 else { return }
                 DispatchQueue.main.async {
-                    self?.refreshSidebarList()
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
-                    self?.refreshSidebarList()
+                    guard let self = self, let sess = sess, self.sessions[sess.accountId] === sess else { return }
+                    sess.lastCookieSignature = sig
+                    sess.sessionSignature = newSessSig
+                    if let data = data,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       (json["updated"] as? Bool) == true {
+                        self.refreshSidebarList()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                            self?.refreshSidebarList()
+                        }
+                    }
                 }
             }.resume()
         }
@@ -872,8 +943,9 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
                 guard let self = self, let sess = sess, let txt = val as? String else { return }
                 if txt.hasPrefix("AsyncSocketException") && sess.autoRetryCount < 2 {
                     sess.autoRetryCount += 1
-                    self.clearStaleGatewayCookie(in: sess.dataStore) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    self.clearStaleGatewayCookie(in: sess.dataStore) { [weak self, weak sess] in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak sess] in
+                            guard let self = self, let sess = sess, self.sessions[sess.accountId] === sess else { return }
                             sess.webView.load(self.makeMuseRequest(url: URL(string: "https://muse.ai/")!, acceptLanguage: sess.acceptLanguage))
                         }
                     }
@@ -888,13 +960,49 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         guard webView !== sidebarWebView, let sess = session(for: webView) else { return }
         let nsErr = error as NSError
         if nsErr.code == NSURLErrorCancelled { return }
-        if sess.autoRetryCount < 1 {
+        if sess.autoRetryCount < 2 {
             sess.autoRetryCount += 1
-            clearStaleGatewayCookie(in: sess.dataStore) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            clearStaleGatewayCookie(in: sess.dataStore) { [weak self, weak sess] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self, weak sess] in
+                    guard let self = self, let sess = sess, self.sessions[sess.accountId] === sess else { return }
                     sess.webView.load(self.makeMuseRequest(url: URL(string: "https://muse.ai/")!, acceptLanguage: sess.acceptLanguage))
                 }
             }
+            return
+        }
+        if activeAccountId == sess.accountId {
+            showPlaceholder(
+                title: "页面加载失败（\(sess.displayTitle)）",
+                subtitle: "\(error.localizedDescription) · 请检查该账号代理节点连通性，或点击左侧顶部刷新按钮重试",
+                spinning: false
+            )
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView !== sidebarWebView, let sess = session(for: webView) else { return }
+        let nsErr = error as NSError
+        if nsErr.code == NSURLErrorCancelled { return }
+        if sess.autoRetryCount < 1 {
+            sess.autoRetryCount += 1
+            clearStaleGatewayCookie(in: sess.dataStore) { [weak self, weak sess] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak sess] in
+                    guard let self = self, let sess = sess, self.sessions[sess.accountId] === sess else { return }
+                    sess.webView.load(self.makeMuseRequest(url: URL(string: "https://muse.ai/")!, acceptLanguage: sess.acceptLanguage))
+                }
+            }
+        }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === sidebarWebView {
+            loadSidebar()
+            return
+        }
+        guard let sess = session(for: webView) else { return }
+        clearStaleGatewayCookie(in: sess.dataStore) { [weak self, weak sess] in
+            guard let self = self, let sess = sess, self.sessions[sess.accountId] === sess else { return }
+            sess.webView.load(self.makeMuseRequest(url: URL(string: "https://muse.ai/")!, acceptLanguage: sess.acceptLanguage))
         }
     }
 
@@ -924,23 +1032,47 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         download.delegate = self
     }
 
+    private func safeDownloadDestination(suggestedFilename: String) -> URL {
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
+        var safeName = URL(fileURLWithPath: suggestedFilename).lastPathComponent
+        safeName = safeName.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        if safeName.isEmpty || safeName == "." || safeName == ".." {
+            safeName = "muse-download-\(Int(Date().timeIntervalSince1970))"
+        }
+        var dest = downloads.appendingPathComponent(safeName)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            let ext = dest.pathExtension
+            let stem = dest.deletingPathExtension().lastPathComponent
+            for idx in 1...999 {
+                let candidateName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+                let cand = downloads.appendingPathComponent(candidateName)
+                if !FileManager.default.fileExists(atPath: cand.path) {
+                    dest = cand
+                    break
+                }
+            }
+        }
+        return dest
+    }
+
     func download(_ download: WKDownload,
                   decideDestinationUsing response: URLResponse,
                   suggestedFilename: String,
                   completionHandler: @escaping (URL?) -> Void) {
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
-        let dest = downloads.appendingPathComponent(suggestedFilename)
-        try? FileManager.default.removeItem(at: dest)
-        pendingDownloadURL = dest
+        let dest = safeDownloadDestination(suggestedFilename: suggestedFilename)
+        activeDownloads[ObjectIdentifier(download)] = dest
         completionHandler(dest)
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        if let dest = pendingDownloadURL {
+        if let dest = activeDownloads.removeValue(forKey: ObjectIdentifier(download)) {
             NSWorkspace.shared.activateFileViewerSelecting([dest])
-            pendingDownloadURL = nil
         }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        activeDownloads.removeValue(forKey: ObjectIdentifier(download))
     }
 
     // MARK: - WKUIDelegate（同隔离沙盒 OAuth 登录弹窗 + 文件上传）
@@ -970,6 +1102,13 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         popupWin.makeKeyAndOrderFront(nil)
         if let sess = session(for: webView) {
             sess.popupWindows.append(popupWin)
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: popupWin, queue: .main) { [weak self, weak sess, weak popupWin] _ in
+                guard let sess = sess, let win = popupWin else { return }
+                sess.popupWindows.removeAll { $0 === win }
+                if let self = self, self.sessions[sess.accountId] === sess {
+                    self.syncCookiesBack(for: sess)
+                }
+            }
         }
         return popupWV
     }
@@ -1011,14 +1150,34 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = prompt
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = input
+        if alert.runModal() == .alertFirstButtonReturn {
+            completionHandler(input.stringValue)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
                  runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping ([URL]?) -> Void) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = parameters.allowsDirectories
         panel.canChooseFiles = true
-        if let win = hostWindow {
+        if let win = webView.window ?? hostWindow {
             panel.beginSheetModal(for: win) { resp in
                 completionHandler(resp == .OK ? panel.urls : nil)
             }

@@ -703,7 +703,7 @@ const Accounts = {
         ${a.has_password ? `<button type="button" class="vault-quick-btn" onclick="Accounts.copyPassword(${escJsAttr(a.id)})">复制密码</button>` : ''}
         ${this.totpPillHtml(a)}
         ${a.verify_url ? `<button type="button" class="vault-quick-btn" onclick="Accounts.fetchOtp(${escJsAttr(a.id)})">一键收码</button>` : ''}
-        ${a.verify_url ? `<a class="vault-quick-btn" href="${esc(a.verify_url)}" target="_blank" rel="noopener noreferrer">打开链接 ↗</a>` : ''}
+        ${safeHttpUrl(a.verify_url) ? `<a class="vault-quick-btn" href="${esc(safeHttpUrl(a.verify_url))}" target="_blank" rel="noopener noreferrer">打开链接 ↗</a>` : ''}
       </div>
 
       ${this.otpBoxHtml(a)}
@@ -816,7 +816,7 @@ const Accounts = {
             ${a.has_password ? `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.copyPassword(${escJsAttr(a.id)})">复制密码</button>` : ''}
             ${this.totpPillHtml(a)}
             ${a.verify_url ? `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.fetchOtp(${escJsAttr(a.id)})">一键收码</button>` : ''}
-            ${a.verify_url ? `<a class="btn-ghost btn-xs" href="${esc(a.verify_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">链接 ↗</a>` : ''}
+            ${safeHttpUrl(a.verify_url) ? `<a class="btn-ghost btn-xs" href="${esc(safeHttpUrl(a.verify_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">链接 ↗</a>` : ''}
           </div>
           ${this.otpResultMap[a.id] ? `<div class="mt-2">${this.otpBoxHtml(a)}</div>` : ''}
         </td>
@@ -1154,6 +1154,7 @@ const Accounts = {
     )) return;
     try {
       const r = await api(`/admin/accounts/${encodeURIComponent(id)}/logout`, { method: 'POST' });
+      notifyDesktopAccountSession('logoutAccountSession', id);
       toast('✓ ' + (r.message || '已退出登录并转为待登录'), 'ok');
       reloadActiveViews();
     } catch (e) {
@@ -1178,6 +1179,7 @@ const Accounts = {
         method: 'POST',
         body: JSON.stringify({ account_ids: loggedIds, action: 'logout' }),
       });
+      notifyDesktopAccountSession('logoutAccountSession', loggedIds);
       this.selectedIds.clear();
       this.batchMode = false;
       toast(`✓ 已将 ${r.affected ?? loggedIds.length} 个账号退出为待登录`, 'ok');
@@ -1302,6 +1304,7 @@ const Accounts = {
         method: 'POST',
         body: JSON.stringify({ ids, action: 'delete' }),
       });
+      notifyDesktopAccountSession('closeAccountSession', ids);
       this.selectedIds.clear();
       this.batchMode = false;
       toast(`✓ 已删除 ${r.affected} 个账号`, 'ok');
@@ -1334,12 +1337,7 @@ const Accounts = {
           ov.querySelector('[data-copy]').onclick = () => Accounts.copyText(r.text || '', `已复制 ${r.count} 条卡密`);
           ov.querySelector('[data-dl]').onclick = () => {
             const blob = new Blob([r.text || ''], { type: 'text/plain;charset=utf-8' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `muse-cards-${new Date().toISOString().slice(0, 10)}.txt`;
-            a.click();
-            URL.revokeObjectURL(url);
+            downloadBlob(blob, `muse-cards-${new Date().toISOString().slice(0, 10)}.txt`);
           };
         },
       });
@@ -2066,7 +2064,6 @@ const Accounts = {
             srvEl.value = btn.dataset.srv || '';
             usrEl.value = btn.dataset.usr || '';
             pwdEl.value = '';
-            if (frontEl) frontEl.checked = btn.dataset.front === '1';
             pwdEl.placeholder = btn.dataset.haspw === '1' ? '••••••（将自动继承已保存密码）' : '';
             lastTestedStatus = null;
             ov.querySelectorAll('.sp-preset-btn').forEach(b => {
@@ -2397,7 +2394,6 @@ const Accounts = {
             srvEl.value = btn.dataset.srv || '';
             usrEl.value = btn.dataset.usr || '';
             pwdEl.value = '';
-            if (frontEl) frontEl.checked = btn.dataset.front === '1';
             pwdEl.placeholder = btn.dataset.haspw === '1' ? '••••••（将自动继承已保存密码）' : '';
             ov.querySelectorAll('.px-reuse-btn').forEach(b => {
               const on = b === btn;
@@ -2565,7 +2561,7 @@ const Accounts = {
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 ${totpData ? `<button class="btn-primary btn-xs" id="credCopyTotp">复制 6 位码</button>` : ''}
                 <button class="btn-ghost btn-xs" id="credCopySecret">复制密钥</button>
-                ${cred.totp_url ? `<a class="btn-ghost btn-xs" href="${esc(cred.totp_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">备用网址</a>` : ''}
+                ${safeHttpUrl(cred.totp_url) ? `<a class="btn-ghost btn-xs" href="${esc(safeHttpUrl(cred.totp_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">备用网址</a>` : ''}
               </div>
             </div>
           </div>` : ''}
@@ -2580,7 +2576,7 @@ const Accounts = {
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button class="btn-primary btn-xs" id="credFetchOtp">一键收码</button>
                 <button class="btn-ghost btn-xs" id="credCopyVerify">复制链接</button>
-                <a class="btn-ghost btn-xs" href="${esc(cred.verify_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">浏览器打开 ↗</a>
+                ${safeHttpUrl(cred.verify_url) ? `<a class="btn-ghost btn-xs" href="${esc(safeHttpUrl(cred.verify_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">浏览器打开 ↗</a>` : ''}
               </div>
             </div>
             <div id="credOtpOut" class="mt-2"></div>
@@ -2824,6 +2820,7 @@ const Accounts = {
     if (!await confirmDialog(`确定删除账号「${label}」？如果窗口已打开将同步关闭。`, { danger: true, title: '删除账号' })) return;
     try {
       await api(`/admin/accounts/${id}`, { method: 'DELETE' });
+      notifyDesktopAccountSession('closeAccountSession', id);
       this.selectedIds.delete(id);
       delete this.credCache[id];
       toast('已删除', 'ok');

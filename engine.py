@@ -982,6 +982,8 @@ class MuseEngine:
                     cookies = renewed["cookies"]
                 if renewed.get("cookies_exp"):
                     expires = renewed["cookies_exp"]
+                if renewed.get("rotated") and account_id:
+                    self._report_rotated_cookies(account_id, cookies, expires)
                 if account_id:
                     last_map[account_id] = now_ts
             except (MuseAuthError, MuseProxyError):
@@ -1951,79 +1953,90 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None):
-        """发一条消息，流式 yield 增量文本。"""
+                    stop_event=None, reference_images: list[str] | None = None):
+        """发一条消息，流式 yield 增量文本（支持携带多模态参考图/视频附件）。"""
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
-        base_agent, base_text, _ = self._poll_chat()
-        self._send(prompt)
+        attach_info = None
+        try:
+            if reference_images:
+                attach_info = self._attach_images(reference_images)
+            base_agent, base_text, _ = self._poll_chat()
+            self._send(prompt)
 
-        t_sent = time.time()
-        deadline = t_sent + timeout
-        first_token_deadline = min(deadline, t_sent + 40.0)
-        sent, last, stable = "", None, 0
-        got_first = False
+            t_sent = time.time()
+            deadline = t_sent + timeout
+            first_token_deadline = min(deadline, t_sent + 40.0)
+            sent, last, stable = "", None, 0
+            got_first = False
 
-        # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
-        while time.time() < first_token_deadline:
-            if stop_event is not None and stop_event.is_set():
-                return
-            time.sleep(0.06)
-            cnt, cur, has_stop = self._poll_chat()
-            if not cur or (cnt <= base_agent and cur == base_text):
-                if time.time() - t_sent > 14.0:
-                    try:
-                        tail = self.page.js("document.body.innerText.slice(-500)") or ""
-                    except Exception:
-                        tail = ""
-                    if "Still sending" in tail or "Connecting..." in tail:
-                        raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
-                continue
+            # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
+            while time.time() < first_token_deadline:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                time.sleep(0.06)
+                cnt, cur, has_stop = self._poll_chat()
+                if not cur or (cnt <= base_agent and cur == base_text):
+                    if time.time() - t_sent > 14.0:
+                        try:
+                            tail = self.page.js("document.body.innerText.slice(-500)") or ""
+                        except Exception:
+                            tail = ""
+                        if "Still sending" in tail or "Connecting..." in tail:
+                            raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
+                    continue
 
-            delta = cur[len(sent):] if cur.startswith(sent) else cur
-            if delta:
-                sent = cur
-                yield delta
-                last = cur
-                got_first = True
-                break
-
-        if not got_first:
-            raise MuseGenerationError("等待助手首字响应超时")
-
-        # 2. 持续捕获增量文本
-        last_cnt = base_agent
-        while time.time() < deadline:
-            if stop_event is not None and stop_event.is_set():
-                return
-            time.sleep(0.06)
-            cnt, cur, has_stop = self._poll_chat()
-            if not cur:
-                continue
-
-            if cur != last or cnt != last_cnt:
                 delta = cur[len(sent):] if cur.startswith(sent) else cur
                 if delta:
                     sent = cur
                     yield delta
-                last, last_cnt, stable = cur, cnt, 0
-            else:
-                stable += 1
-                # Stop 按钮消失且气泡数与正文连续 8 次（约 0.48s）无变化再退出，防止代码块/重排尾字被截断
-                if not has_stop and stable >= 8:
-                    return
-                # Stop 按钮仍在时绝不过早截断（模型思考、代码块或网络抖动），允许等待至 stable >= 80（约 5s）防卡死
-                if has_stop and stable >= 80:
-                    return
+                    last = cur
+                    got_first = True
+                    break
 
-        raise MuseGenerationError("等待助手回复超时")
+            if not got_first:
+                raise MuseGenerationError("等待助手首字响应超时")
+
+            # 2. 持续捕获增量文本
+            last_cnt = base_agent
+            while time.time() < deadline:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                time.sleep(0.06)
+                cnt, cur, has_stop = self._poll_chat()
+                if not cur:
+                    continue
+
+                if cur != last or cnt != last_cnt:
+                    delta = cur[len(sent):] if cur.startswith(sent) else cur
+                    if delta:
+                        sent = cur
+                        yield delta
+                    last, last_cnt, stable = cur, cnt, 0
+                else:
+                    stable += 1
+                    # Stop 按钮消失且气泡数与正文连续 8 次（约 0.48s）无变化再退出，防止代码块/重排尾字被截断
+                    if not has_stop and stable >= 8:
+                        return
+                    # Stop 按钮仍在时绝不过早截断（模型思考、代码块或网络抖动），允许等待至 stable >= 80（约 5s）防卡死
+                    if has_stop and stable >= 80:
+                        return
+
+            raise MuseGenerationError("等待助手回复超时")
+        finally:
+            if attach_info and attach_info.get("dir"):
+                shutil.rmtree(attach_info["dir"], ignore_errors=True)
 
     def chat(self, cookies: dict, prompt: str, expires: dict | None = None,
-             timeout: int | None = None, account_id: str | None = None) -> str:
-        """发一条消息，返回完整回复文本（非流式）。"""
+             timeout: int | None = None, account_id: str | None = None,
+             reference_images: list[str] | None = None) -> str:
+        """发一条消息，返回完整回复文本（非流式，支持多模态附件）。"""
         out = ""
-        for chunk in self.chat_stream(cookies, prompt, expires, timeout, account_id=account_id):
+        for chunk in self.chat_stream(
+            cookies, prompt, expires, timeout,
+            account_id=account_id, reference_images=reference_images,
+        ):
             out += chunk
         return out
 
@@ -2349,14 +2362,20 @@ class MuseEngine:
         upload_dir = tempfile.mkdtemp(prefix="muse2api-refs-", dir=self.cfg.profile_dir)
         hashes = set()
         try:
+            import random as _rand
+            from media_continuity import natural_upload_filename
+            used_names: set[str] = set()
             for index, data, mime in files:
-                path = os.path.join(
-                    upload_dir, f"reference_{index}{REFERENCE_MIME_EXT.get(mime, '.bin')}")
+                fname = natural_upload_filename(mime)
+                while fname in used_names:
+                    fname = natural_upload_filename(mime)
+                used_names.add(fname)
+                path = os.path.join(upload_dir, fname)
                 with open(path, "wb") as f:
                     f.write(data)
                 hashes.add(hashlib.sha256(data).hexdigest())
                 self._set_input_files([path])
-                time.sleep(0.35)
+                time.sleep(_rand.uniform(0.32, 0.58))
         except MuseGenerationError:
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise
@@ -2458,19 +2477,20 @@ class MuseEngine:
 
             if data:
                 ext = self._pick_ext(mime, url, expect)
+                kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
+                if expect == "video" and kind != "video":
+                    raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
                 name = f"{uuid.uuid4().hex}{ext}"
                 dst = os.path.join(self.cfg.media_dir, name)
                 with open(dst, "wb") as f:
                     f.write(data)
-                kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
-                if expect == "video" and kind != "video":
-                    raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
                 return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                         "kind": kind,
                         "via": "blob", "attachment": att.get("tid"),
                         "w": out_w, "h": out_h}
 
-            path = self._download_fallback(selected_src)
+            rem_dl = max(5, min(180, int(deadline - time.time())))
+            path = self._download_fallback(selected_src, timeout=rem_dl)
             if not path:
                 raise MuseGenerationError("已生成但未能取回文件")
             with open(path, "rb") as f:
@@ -2482,12 +2502,16 @@ class MuseEngine:
                 time.sleep(0.1)
                 continue
             ext = os.path.splitext(path)[1].lower() or ".bin"
+            kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
+            if expect == "video" and kind != "video":
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
             name = f"{uuid.uuid4().hex}{ext}"
             dst = os.path.join(self.cfg.media_dir, name)
             shutil.move(path, dst)
-            kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
-            if expect == "video" and kind != "video":
-                raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
             return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                     "kind": kind,
                     "via": "download", "attachment": att.get("tid"),

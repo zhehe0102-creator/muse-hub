@@ -33,7 +33,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制代码与必要目录
-COPY admin.html app.py browser_fingerprint.py browser_profiles.py card_parser.py cdp.py config.py engine.py store.py proxy.py muse_protocol.py desktop_workspace.py generation_timing.py thumbnails.py vault_crypto.py version.json ./
+COPY admin.html app.py browser_fingerprint.py browser_profiles.py card_parser.py cdp.py config.py engine.py store.py proxy.py muse_protocol.py desktop_workspace.py generation_timing.py thumbnails.py vault_crypto.py media_continuity.py thread_store.py canvas_store.py version.json ./
 COPY web/ ./web/
 COPY deploy/ ./deploy/
 COPY extension/ ./extension/

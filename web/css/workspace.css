@@ -332,6 +332,150 @@ html, body {
   font-weight: 600;
 }
 
+/* ========== 防过度登录护盾条 & 自动登录实时进度条 ========== */
+.ws-guard-bar {
+  flex: 0 0 auto;
+  padding: 0 10px 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ws-guard-pill {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #f8fafc;
+  color: var(--text-2);
+  font-size: 10.8px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s var(--ease-spring);
+}
+.ws-guard-pill svg { width: 12px; height: 12px; flex: 0 0 auto; }
+.ws-guard-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-guard-pill:hover { background: #eff4fb; border-color: #d2dbe8; }
+.ws-guard-pill:active { transform: scale(0.97); }
+.ws-guard-pill.on {
+  background: #eefaf3;
+  border-color: #bbf0cf;
+  color: #15803d;
+}
+.ws-guard-pill.on:hover { background: #e1f6ea; border-color: #86e3ac; }
+
+.ws-guard-act {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #fecaca;
+  border-radius: 7px;
+  background: #fff5f5;
+  color: #dc2626;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s var(--ease-spring);
+}
+.ws-guard-act[hidden] { display: none; }
+.ws-guard-act:hover { background: #fee2e2; border-color: #fca5a5; }
+.ws-guard-act:active { transform: scale(0.95); }
+
+.ws-al-banner {
+  flex: 0 0 auto;
+  margin: 0 10px 7px;
+  padding: 8px 9px 7px;
+  border-radius: 10px;
+  border: 1px solid #c7ddff;
+  background: linear-gradient(180deg, #f4f8ff 0%, #ecf4ff 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  animation: ws-card-enter 0.2s var(--ease-spring);
+}
+.ws-al-banner[hidden] { display: none; }
+.ws-al-banner.waitcode {
+  border-color: #fcd34d;
+  background: linear-gradient(180deg, #fffbeb 0%, #fef3c7 100%);
+}
+.ws-al-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ws-al-spin {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 11px;
+  border-radius: 50%;
+  border: 1.8px solid rgba(37, 99, 235, 0.22);
+  border-top-color: var(--accent);
+  animation: ws-spin 0.75s linear infinite;
+}
+.ws-al-banner.waitcode .ws-al-spin {
+  border-color: rgba(217, 119, 6, 0.25);
+  border-top-color: #d97706;
+}
+.ws-al-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1e3a8a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-al-banner.waitcode .ws-al-name { color: #92400e; }
+.ws-al-btn {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  border-radius: 6px;
+  background: #ffffff;
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ws-al-btn:hover { background: #eff6ff; }
+.ws-al-banner.waitcode .ws-al-btn {
+  border-color: #f59e0b;
+  background: #f59e0b;
+  color: #ffffff;
+}
+.ws-al-stage {
+  font-size: 10.5px;
+  color: #475569;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-al-bar {
+  height: 3.5px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.14);
+  overflow: hidden;
+}
+.ws-al-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6 0%, #2563eb 100%);
+  transition: width 0.35s var(--ease-spring);
+}
+.ws-al-banner.waitcode .ws-al-fill {
+  background: linear-gradient(90deg, #f59e0b 0%, #d97706 100%);
+}
+
 /* ========== 账号卡片列表（丝滑滚动 + 轻量 GPU 动效） ========== */
 .ws-cards {
   flex: 1 1 auto;
@@ -533,6 +677,38 @@ html, body {
 .ws-mini-btn:active { transform: scale(0.9); }
 .ws-mini-btn.danger:hover { background: rgba(239, 68, 68, 0.12); color: var(--bad); }
 .ws-mini-btn svg { width: 13px; height: 13px; }
+.ws-mini-btn.logout-chip {
+  width: auto;
+  padding: 0 6px;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #dc2626;
+  background: rgba(254, 242, 242, 0.92);
+  border: 1px solid #fecaca;
+}
+.ws-mini-btn.logout-chip:hover {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #b91c1c;
+}
+.ws-mini-btn.logout-chip svg { width: 11.5px; height: 11.5px; }
+.ws-mini-btn.login-chip {
+  width: auto;
+  padding: 0 6px;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #1d4ed8;
+  background: rgba(239, 246, 255, 0.96);
+  border: 1px solid #bfdbfe;
+}
+.ws-mini-btn.login-chip:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1e40af;
+}
+.ws-mini-btn.login-chip svg { width: 11.5px; height: 11.5px; }
 
 /* 第二行：套餐 + 丝滑进度条 + 百分比 */
 .ws-card-mid {
@@ -592,6 +768,95 @@ html, body {
 }
 .ws-extra-pill.pending { background: #f1f5f9; color: #64748b; }
 .ws-extra-pill.bad { background: #fef2f2; color: #dc2626; }
+
+/* 卡片底部直达动作胶囊：待登录「自动登录」/ 登录中进度 / 待填码 */
+.ws-act-pill {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 10.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s var(--ease-spring), box-shadow 0.14s ease;
+}
+.ws-act-pill:active { transform: scale(0.94); }
+.ws-act-pill.login {
+  background: linear-gradient(180deg, #eff6ff 0%, #e0edff 100%);
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+.ws-act-pill.login:hover {
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.28);
+}
+.ws-act-pill.relogin {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #dc2626;
+}
+.ws-act-pill.relogin:hover {
+  background: #ef4444;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+.ws-act-pill.loading {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+  color: #4338ca;
+}
+.ws-act-pill.waitcode {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+  animation: ws-pulse 1.5s ease-in-out infinite;
+}
+.ws-act-pill .ws-mini-spin {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(67, 56, 202, 0.25);
+  border-top-color: #4338ca;
+  animation: ws-spin 0.75s linear infinite;
+}
+
+.ws-al-code-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.ws-al-code-row input {
+  flex: 1 1 auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 2px;
+  font-weight: 700;
+}
+.ws-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ws-preset-chip {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #f8fafc;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.ws-preset-chip:hover { background: #eff6ff; border-color: #bfdbfe; color: var(--accent); }
+.ws-preset-chip.on { background: #eaf2ff; border-color: var(--accent-ring); color: var(--accent); }
 
 .ws-empty {
   padding: 36px 14px;

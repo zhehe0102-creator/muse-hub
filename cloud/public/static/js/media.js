@@ -270,8 +270,12 @@ const Media = {
 
           const foot = ov.querySelector('#lbFooter');
           foot.innerHTML = `
-            ${!isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbReuseImg">🎨 以此图去图生图</button>` : ''}
+            ${!isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbReuseImg">🎨 以此图继续修改</button>` : ''}
             ${!isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbReuseVid">🎬 作视频首帧</button>` : ''}
+            ${isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbEditVid">✏️ 修改此视频</button>` : ''}
+            ${isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbExtendVid">⏭ 尾帧续拍</button>` : ''}
+            ${isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbFrameImg">🖼 抽尾帧去改图</button>` : ''}
+            <button type="button" class="btn-ghost btn-sm" id="lbToCanvas">🧩 发送到画布</button>
             <a href="${url}" download="${esc(name)}"><button type="button" class="btn-ghost btn-sm">下载原文件</button></a>
             <button type="button" class="btn-danger btn-sm" id="lbDel">删除</button>
             <button type="button" class="btn-primary btn-sm" id="lbDone">关闭</button>`;
@@ -288,9 +292,17 @@ const Media = {
           bodyBox.querySelector('#lbCopyUrl').onclick = () => Accounts.copyText(fullUrl, '媒体直链已复制');
 
           const ri = foot.querySelector('#lbReuseImg');
-          if (ri) ri.onclick = () => { cleanupClose(); Dashboard.openPlaygroundWithRef('image', url, name); };
+          if (ri) ri.onclick = () => { cleanupClose(); Dashboard.openPlaygroundWithRef('image', url, name, { taskId: m.task_id || '', mediaName: name }); };
           const rv = foot.querySelector('#lbReuseVid');
-          if (rv) rv.onclick = () => { cleanupClose(); Dashboard.openPlaygroundWithRef('video', url, name); };
+          if (rv) rv.onclick = () => { cleanupClose(); Dashboard.openPlaygroundWithRef('video', url, name, { mediaName: name }); };
+          const ev = foot.querySelector('#lbEditVid');
+          if (ev) ev.onclick = () => { cleanupClose(); Dashboard.openPlaygroundWithRef('video', url, name, { mediaName: name, isVideo: true, editMode: 'video_edit', taskId: m.task_id || '' }); };
+          const xv = foot.querySelector('#lbExtendVid');
+          if (xv) xv.onclick = () => { cleanupClose(); Dashboard.openPlaygroundForVideoExtend(name, m.task_id || ''); };
+          const fi = foot.querySelector('#lbFrameImg');
+          if (fi) fi.onclick = () => { cleanupClose(); Dashboard.extractVideoFrameToPlayground(name, 'image', { sourceVideo: name }); };
+          const tc = foot.querySelector('#lbToCanvas');
+          if (tc) tc.onclick = () => { cleanupClose(); if (typeof Canvas !== 'undefined') Canvas.openWithMedia(name, isVideo, m.prompt || name, m.task_id || ''); };
 
           foot.querySelector('#lbDone').onclick = cleanupClose;
           foot.querySelector('#lbDel').onclick = async () => {
@@ -309,6 +321,8 @@ const Media = {
         };
 
         keyHandler = (e) => {
+          const overlays = document.querySelectorAll('.modal-overlay');
+          if (overlays.length && overlays[overlays.length - 1] !== ov) return;
           if (e.key === 'ArrowLeft' && list.length > 1) {
             idx = (idx - 1 + list.length) % list.length;
             renderSlide();
@@ -340,12 +354,7 @@ const Media = {
       });
       if (!resp.ok) throw new Error('打包失败 (HTTP ' + resp.status + ')');
       const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `muse-media-${new Date().toISOString().slice(0, 10)}.zip`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBlob(blob, `muse-media-${new Date().toISOString().slice(0, 10)}.zip`);
       toast(`✓ 已开始下载 ${names.length} 个文件的 ZIP 包`, 'ok');
     } catch (e) {
       toast('打包失败：' + e.message, 'bad');

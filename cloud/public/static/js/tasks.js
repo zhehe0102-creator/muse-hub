@@ -211,7 +211,7 @@ const Tasks = {
           <div class="preview-item">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
               <span class="text-muted" style="font-size:11.5px">提示词 (Prompt)</span>
-              <button type="button" class="btn-ghost btn-xs" onclick="Accounts.copyText(${JSON.stringify(t.prompt || '')},'提示词已复制')">复制提示词</button>
+              <button type="button" class="btn-ghost btn-xs" onclick="Accounts.copyText(${escJsAttr(t.prompt || '')},'提示词已复制')">复制提示词</button>
             </div>
             <div style="font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word">${esc(t.prompt || '—')}</div>
           </div>

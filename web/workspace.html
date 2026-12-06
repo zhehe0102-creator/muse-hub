@@ -100,11 +100,36 @@
         <input type="text" id="wsSearchInput" placeholder="搜索邮箱、标签或备注… (⌘F)" autocomplete="off">
         <button type="button" class="ws-search-clear" id="btnSearchClear" hidden title="清空搜索">×</button>
       </div>
-      <div class="ws-filter-pills" id="wsFilterPills">
+      <div class="ws-filter-pills" id="wsFilterPills" style="flex-wrap:wrap">
         <button type="button" class="ws-fpill on" data-filter="all">全部 <b id="cntAll">0</b></button>
         <button type="button" class="ws-fpill" data-filter="logged">已登录 <b id="cntLogged">0</b></button>
+        <button type="button" class="ws-fpill" data-filter="rich">有余额 <b id="cntRich">0</b></button>
         <button type="button" class="ws-fpill" data-filter="pending">待登录 <b id="cntPending">0</b></button>
+        <button type="button" class="ws-fpill" data-filter="bad">异常 <b id="cntBad">0</b></button>
       </div>
+    </div>
+
+    <!-- 同时在线数量控制条：默认不限制，点击可自由自定义在线上限 -->
+    <div class="ws-guard-bar" id="wsGuardBar">
+      <button type="button" class="ws-guard-pill" id="btnOnlineGuard" title="点击自定义同时在线账号上限（默认不限制；设置上限 N 后，自动登录新号超过 N 个时自动退旧）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+        <span id="wsGuardLabel">同时在线：不限</span>
+      </button>
+      <button type="button" class="ws-guard-act" id="btnGuardQuickLogout" hidden title="一键安全退出其他已登录账号">仅留当前</button>
+    </div>
+
+    <!-- 自动登录后台实时进度条（不打断右侧当前对话） -->
+    <div class="ws-al-banner" id="wsAutoLoginBanner" hidden>
+      <div class="ws-al-top">
+        <span class="ws-al-spin" id="wsAlSpin"></span>
+        <span class="ws-al-name" id="wsAlName">正在自动登录…</span>
+        <button type="button" class="ws-al-btn" id="wsAlAction">详情</button>
+      </div>
+      <div class="ws-al-stage" id="wsAlStage">准备启动隔离无头浏览器…</div>
+      <div class="ws-al-bar"><div class="ws-al-fill" id="wsAlFill" style="width:10%"></div></div>
     </div>
 
     <div class="ws-cards" id="wsAccountList">

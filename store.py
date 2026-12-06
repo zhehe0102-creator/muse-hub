@@ -500,20 +500,22 @@ class Store:
         return None
 
     def hourly_call_count(self, aid: str) -> int:
-        now = time.time()
-        cutoff = now - 3600.0
-        ts_list = self._hourly_calls.get(aid) or []
-        fresh = [t for t in ts_list if t >= cutoff]
-        if len(fresh) != len(ts_list):
-            self._hourly_calls[aid] = fresh
-        return len(fresh)
+        with _LOCK:
+            now = time.time()
+            cutoff = now - 3600.0
+            ts_list = self._hourly_calls.get(aid) or []
+            fresh = [t for t in ts_list if t >= cutoff]
+            if len(fresh) != len(ts_list):
+                self._hourly_calls[aid] = fresh
+            return len(fresh)
 
     def record_hourly_call(self, aid: str):
-        now = time.time()
-        cutoff = now - 3600.0
-        ts_list = [t for t in (self._hourly_calls.get(aid) or []) if t >= cutoff]
-        ts_list.append(now)
-        self._hourly_calls[aid] = ts_list
+        with _LOCK:
+            now = time.time()
+            cutoff = now - 3600.0
+            ts_list = [t for t in (self._hourly_calls.get(aid) or []) if t >= cutoff]
+            ts_list.append(now)
+            self._hourly_calls[aid] = ts_list
 
     def append_event(self, aid: str, kind: str, text: str):
         """在账号上追加一条简短关键操作/风控事件（最多保留最近 15 条）。"""
@@ -817,7 +819,8 @@ class Store:
         mtime = self._file_mtime(self.cfg.accounts_file)
         if mtime and mtime != self._accounts_mtime:
             with _LOCK:
-                if mtime != self._accounts_mtime:
+                cur_mtime = self._file_mtime(self.cfg.accounts_file)
+                if cur_mtime and cur_mtime != self._accounts_mtime:
                     self._load_accounts_locked()
 
     # ---------- 面板设置与账号锁定 ----------
@@ -1002,59 +1005,60 @@ class Store:
         return item
 
     def list_accounts(self) -> list[dict]:
-        self._reload_if_changed()
-        active_id = self.active_account_id()
-        # 统计同代理与直连账号数（包含禁用账号，避免共用代理的禁用号被误报为独立IP）
-        proxy_counts: dict[str, int] = {}
-        for a in self.accounts:
-            srv = ((a.get("proxy") or {}).get("server") or "").strip().lower()
-            if srv:
-                proxy_counts[srv] = proxy_counts.get(srv, 0) + 1
-        out = []
-        for a in self.accounts:
-            item = self.public_account(a)
-            item["active"] = (a["id"] == active_id)
-            pdir = self.account_profile_dir(a["id"])
-            item["profile_exists"] = os.path.isdir(pdir)
-            srv = ((a.get("proxy") or {}).get("server") or "").strip().lower()
-            shared_cnt = proxy_counts.get(srv, 0) if srv else 0
-            ps = a.get("proxy_status") or {}
-            exit_country = (ps.get("exit_country") or "").strip().upper()
-            hint_region = (a.get("region_hint") or "").strip().upper()
-            region_mismatch = bool(exit_country and hint_region and exit_country != hint_region)
-            if srv and shared_cnt <= 1 and not region_mismatch:
-                iso_level = "high"
-                iso_label = "强隔离 · 独立IP"
-            elif region_mismatch:
-                iso_level = "warn"
-                iso_label = f"IP地区({exit_country})≠{hint_region}"
-            elif srv and shared_cnt > 1:
-                iso_level = "warn"
-                iso_label = f"共用代理({shared_cnt}号)"
-            else:
-                iso_level = "medium"
-                iso_label = "独立指纹 · 本机网络"
-            item["isolation"] = {
-                "level": iso_level,
-                "label": iso_label,
-                "fp_id": item["fingerprint"]["fp_id"],
-                "profile_isolated": True,
-                "webrtc_protected": True,
-                "proxy_configured": bool(srv),
-                "proxy_shared_count": shared_cnt,
-                "exit_ip": ps.get("exit_ip"),
-                "exit_country": exit_country or None,
-                "region_mismatch": region_mismatch,
-            }
-            has_cookies = bool(a.get("cookies"))
-            item["hourly_calls"] = self.hourly_call_count(a["id"])
-            item["cookie_count"] = len(a.get("cookies", {}))
-            item["essential_ok"] = (
-                all(a.get("cookies", {}).get(n) for n in ESSENTIAL_COOKIES)
-                if has_cookies else False
-            )
-            out.append(item)
-        return out
+        with _LOCK:
+            self._reload_if_changed()
+            active_id = self.active_account_id()
+            # 统计同代理与直连账号数（包含禁用账号，避免共用代理的禁用号被误报为独立IP）
+            proxy_counts: dict[str, int] = {}
+            for a in self.accounts:
+                srv = ((a.get("proxy") or {}).get("server") or "").strip().lower()
+                if srv:
+                    proxy_counts[srv] = proxy_counts.get(srv, 0) + 1
+            out = []
+            for a in self.accounts:
+                item = self.public_account(a)
+                item["active"] = (a["id"] == active_id)
+                pdir = self.account_profile_dir(a["id"])
+                item["profile_exists"] = os.path.isdir(pdir)
+                srv = ((a.get("proxy") or {}).get("server") or "").strip().lower()
+                shared_cnt = proxy_counts.get(srv, 0) if srv else 0
+                ps = a.get("proxy_status") or {}
+                exit_country = (ps.get("exit_country") or "").strip().upper()
+                hint_region = (a.get("region_hint") or "").strip().upper()
+                region_mismatch = bool(exit_country and hint_region and exit_country != hint_region)
+                if srv and shared_cnt <= 1 and not region_mismatch:
+                    iso_level = "high"
+                    iso_label = "强隔离 · 独立IP"
+                elif region_mismatch:
+                    iso_level = "warn"
+                    iso_label = f"IP地区({exit_country})≠{hint_region}"
+                elif srv and shared_cnt > 1:
+                    iso_level = "warn"
+                    iso_label = f"共用代理({shared_cnt}号)"
+                else:
+                    iso_level = "medium"
+                    iso_label = "独立指纹 · 本机网络"
+                item["isolation"] = {
+                    "level": iso_level,
+                    "label": iso_label,
+                    "fp_id": item["fingerprint"]["fp_id"],
+                    "profile_isolated": True,
+                    "webrtc_protected": True,
+                    "proxy_configured": bool(srv),
+                    "proxy_shared_count": shared_cnt,
+                    "exit_ip": ps.get("exit_ip"),
+                    "exit_country": exit_country or None,
+                    "region_mismatch": region_mismatch,
+                }
+                has_cookies = bool(a.get("cookies"))
+                item["hourly_calls"] = self.hourly_call_count(a["id"])
+                item["cookie_count"] = len(a.get("cookies", {}))
+                item["essential_ok"] = (
+                    all(a.get("cookies", {}).get(n) for n in ESSENTIAL_COOKIES)
+                    if has_cookies else False
+                )
+                out.append(item)
+            return out
 
     def ensure_account_fingerprint(self, aid: str) -> dict:
         """获取或补全并持久化该账号的独立浏览器指纹。"""
@@ -1251,21 +1255,23 @@ class Store:
                     return
 
     def get_account(self, aid: str) -> dict | None:
-        self._reload_if_changed()
-        for a in self.accounts:
-            if a["id"] == aid:
-                return a
-        return None
+        with _LOCK:
+            self._reload_if_changed()
+            for a in self.accounts:
+                if a["id"] == aid:
+                    return a
+            return None
 
     def get_account_by_email(self, email: str) -> dict | None:
-        self._reload_if_changed()
-        target = (email or "").strip().lower()
-        if not target:
+        with _LOCK:
+            self._reload_if_changed()
+            target = (email or "").strip().lower()
+            if not target:
+                return None
+            for a in self.accounts:
+                if (a.get("email") or "").strip().lower() == target:
+                    return a
             return None
-        for a in self.accounts:
-            if (a.get("email") or "").strip().lower() == target:
-                return a
-        return None
 
     def update_account(self, aid: str, **kw) -> dict | None:
         """更新标签 / 启用状态 / cookies / 有效期等；值为 None 的字段跳过。
@@ -1550,30 +1556,31 @@ class Store:
             }
 
     def stats(self) -> dict:
-        self._reload_if_changed()
-        now = int(time.time())
-        total = len(self.accounts)
-        enabled = sum(1 for a in self.accounts if a.get("enabled", True))
-        pending = sum(1 for a in self.accounts if not a.get("cookies"))
-        bad = sum(1 for a in self.accounts
-                  if a.get("enabled", True) and a.get("cookies") and a.get("ok") is False)
-        healthy = sum(1 for a in self.accounts
-                      if a.get("enabled", True) and a.get("cookies") and a.get("ok") is True)
-        expiring = 0
-        expired = 0
-        for a in self.accounts:
-            if not (a.get("enabled", True) and a.get("cookies")):
-                continue
-            exp_ts = _safe_int(a.get("expires_at"), 0)
-            if exp_ts <= 0:
-                continue
-            if exp_ts <= now:
-                expired += 1
-            elif exp_ts - now < 3 * 86400:
-                expiring += 1
-        return {"total": total, "enabled": enabled, "disabled": total - enabled,
-                "pending": pending, "healthy": healthy, "error": bad,
-                "expiring": expiring, "expired": expired}
+        with _LOCK:
+            self._reload_if_changed()
+            now = int(time.time())
+            total = len(self.accounts)
+            enabled = sum(1 for a in self.accounts if a.get("enabled", True))
+            pending = sum(1 for a in self.accounts if not a.get("cookies"))
+            bad = sum(1 for a in self.accounts
+                      if a.get("enabled", True) and a.get("cookies") and a.get("ok") is False)
+            healthy = sum(1 for a in self.accounts
+                          if a.get("enabled", True) and a.get("cookies") and a.get("ok") is True)
+            expiring = 0
+            expired = 0
+            for a in self.accounts:
+                if not (a.get("enabled", True) and a.get("cookies")):
+                    continue
+                exp_ts = _safe_int(a.get("expires_at"), 0)
+                if exp_ts <= 0:
+                    continue
+                if exp_ts <= now:
+                    expired += 1
+                elif exp_ts - now < 3 * 86400:
+                    expiring += 1
+            return {"total": total, "enabled": enabled, "disabled": total - enabled,
+                    "pending": pending, "healthy": healthy, "error": bad,
+                    "expiring": expiring, "expired": expired}
 
     # ---------- 任务 ----------
     def create_task(self, kind: str, prompt: str) -> dict:
@@ -1607,12 +1614,18 @@ class Store:
             return t
 
     def get_task(self, tid: str) -> dict | None:
-        return self.tasks.get(tid)
+        with _LOCK:
+            return self.tasks.get(tid)
+
+    def tasks_snapshot(self) -> list[dict]:
+        with _LOCK:
+            return list(self.tasks.values())
 
     def list_tasks(self, limit: int = 50) -> list[dict]:
-        items = sorted(self.tasks.values(),
-                       key=lambda t: t.get("created_at") or 0, reverse=True)
-        return items[:limit]
+        with _LOCK:
+            items = sorted(self.tasks.values(),
+                           key=lambda t: t.get("created_at") or 0, reverse=True)
+            return items[:limit]
 
     def delete_task(self, tid: str) -> bool:
         with _LOCK:

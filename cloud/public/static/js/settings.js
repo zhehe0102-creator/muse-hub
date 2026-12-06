@@ -259,12 +259,7 @@ const Settings = {
               body: JSON.stringify({ passphrase: p1 }),
             });
             const blob = new Blob([JSON.stringify(r.vault, null, 2)], { type: 'application/json;charset=utf-8' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = r.filename || 'muse-hub-vault.musevault';
-            a.click();
-            URL.revokeObjectURL(url);
+            downloadBlob(blob, r.filename || 'muse-hub-vault.musevault');
             toast(`✓ 已加密导出 ${r.account_count} 个账号`, 'ok');
             closeFn();
           } catch (e) {
@@ -528,7 +523,12 @@ const Settings = {
   },
   copy(id) {
     const el = $(id);
-    navigator.clipboard.writeText(el.value).then(() => toast('已复制', 'ok'));
+    if (!el || !el.value) return toast('无可复制内容', 'warn');
+    if (typeof Accounts !== 'undefined' && Accounts.copyText) {
+      Accounts.copyText(el.value, '已复制', id === 'inKey');
+    } else if (navigator.clipboard) {
+      navigator.clipboard.writeText(el.value).then(() => toast('已复制', 'ok')).catch(() => toast('复制失败，请手动选中复制', 'warn'));
+    }
   },
   toggleKey() {
     const el = $('inKey');

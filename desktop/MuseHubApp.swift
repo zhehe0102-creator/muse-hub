@@ -105,7 +105,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var statusItem: NSStatusItem!
     private var statusMenu: NSMenu!
     private var allowTerminate = false
-    private var pendingDownloadURL: URL?
+    private var activeDownloads: [ObjectIdentifier: URL] = [:]
     private var cachedOpenBrowsers: [(id: String, title: String)] = []
     private var isFetchingBrowsers = false
     private var lastAutoRecoverAt: Date = .distantPast
@@ -219,10 +219,13 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         viewMenu.addItem(withTitle: "缩小界面", action: #selector(zoomOut), keyEquivalent: "-")
         viewMenu.addItem(withTitle: "恢复默认缩放", action: #selector(zoomReset), keyEquivalent: "0")
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "切换到本机服务", action: #selector(switchToLocalMode), keyEquivalent: "1")
-        viewMenu.addItem(withTitle: "切换到\(AppConfig.cloudNodeLabel())", action: #selector(switchToOriginCloudMode), keyEquivalent: "2")
+        let localItem = viewMenu.addItem(withTitle: "切换到本机服务", action: #selector(switchToLocalMode), keyEquivalent: "1")
+        localItem.keyEquivalentModifierMask = [.option, .command]
+        let cloudItem = viewMenu.addItem(withTitle: "切换到\(AppConfig.cloudNodeLabel())", action: #selector(switchToOriginCloudMode), keyEquivalent: "2")
+        cloudItem.keyEquivalentModifierMask = [.option, .command]
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "进入 / 退出全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        let fsItem = viewMenu.addItem(withTitle: "进入 / 退出全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fsItem.keyEquivalentModifierMask = [.control, .command]
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
@@ -288,6 +291,14 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         refreshOpenBrowsersAsync()
     }
 
+    private func adminSession(for url: URL) -> URLSession {
+        let host = (url.host ?? "").lowercased()
+        if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+            return directSession
+        }
+        return URLSession.shared
+    }
+
     private func refreshOpenBrowsersAsync() {
         if isFetchingBrowsers { return }
         let base = AppConfig.activeBaseURL()
@@ -302,7 +313,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         if !key.isEmpty {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        adminSession(for: reqURL).dataTask(with: req) { [weak self] data, _, _ in
             var list: [(id: String, title: String)] = []
             if let data = data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -619,22 +630,28 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         case "selectAccount":
             let aid = (body["account_id"] as? String) ?? ""
             let title = (body["title"] as? String) ?? aid
+            let forceRefresh = (body["force_refresh"] as? Bool) ?? false
             if !aid.isEmpty {
                 activeAppMode = "workspace"
                 workspaceController.containerView.isHidden = false
                 webView.isHidden = true
-                workspaceController.selectAccount(accountId: aid, title: title)
+                workspaceController.selectAccount(accountId: aid, title: title, forceRefresh: forceRefresh)
             }
         case "reloadAccount":
             if let aid = body["account_id"] as? String, !aid.isEmpty {
                 workspaceController.reloadAccount(accountId: aid)
             }
+        case "logoutAccountSession":
+            if let aid = (body["account_id"] as? String) ?? (body["accountId"] as? String), !aid.isEmpty {
+                let title = (body["title"] as? String) ?? ""
+                workspaceController.logoutAccountSession(accountId: aid, displayName: title)
+            }
         case "resetAccountSession":
-            if let aid = body["account_id"] as? String, !aid.isEmpty {
+            if let aid = (body["account_id"] as? String) ?? (body["accountId"] as? String), !aid.isEmpty {
                 workspaceController.resetAccountSession(accountId: aid)
             }
         case "closeAccountSession":
-            if let aid = body["account_id"] as? String, !aid.isEmpty {
+            if let aid = (body["account_id"] as? String) ?? (body["accountId"] as? String), !aid.isEmpty {
                 workspaceController.closeAccountSession(accountId: aid, wipeDataStore: true)
             }
         case "updateTitle":
@@ -737,7 +754,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["content": raw, "skip_existing": true])
 
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        adminSession(for: url).dataTask(with: req) { data, resp, err in
             DispatchQueue.main.async {
                 let alert = NSAlert()
                 if let err = err {
@@ -754,6 +771,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                     alert.messageText = "免登录建档完成"
                     alert.informativeText = "成功新增 \(added) 个账号\(skipped > 0 ? "（跳过重复 \(skipped) 个）" : "")，全程未触发登录。"
                     self.webView.evaluateJavaScript("if(typeof Accounts!=='undefined'){Accounts.load();}", completionHandler: nil)
+                    self.workspaceController.refreshSidebarList()
                 } else {
                     alert.messageText = "未识别出有效账号"
                     alert.informativeText = (json["detail"] as? String) ?? "HTTP \(code)"
@@ -774,7 +792,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        adminSession(for: url).dataTask(with: req) { data, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let json = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
             let msg = (json["message"] as? String) ?? (json["detail"] as? String) ?? ""
@@ -797,8 +815,9 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func focusBrowserFromMenu(_ sender: NSMenuItem) {
-        guard let aid = sender.representedObject as? String, !aid.isEmpty else { return }
-        postAdminAction(path: "/admin/accounts/\(aid)/browser/open")
+        guard let aid = sender.representedObject as? String, !aid.isEmpty,
+              let encoded = aid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return }
+        postAdminAction(path: "/admin/accounts/\(encoded)/browser/open")
     }
 
     @objc private func closeAllBrowsersFromMenu() {
@@ -950,7 +969,9 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             AppConfig.connectionMode = (modeSeg.selectedSegment == 1) ? "remote" : "local"
             AppConfig.remoteURL = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             AppConfig.remoteAPIKey = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            workspaceController.closeAllSessions()
             loadInitialPage()
+            refreshOpenBrowsersAsync()
         }
     }
 
@@ -962,7 +983,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         if !key.isEmpty {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
-        URLSession.shared.dataTask(with: req) { data, _, _ in
+        adminSession(for: reqURL).dataTask(with: req) { data, _, _ in
             var targetURL = "\(base)/admin"
             var hint = "若需要在手机打开，请先在「设置 -> 多平台/多地区互通」开启多端访问或连接 Tailscale/公网地址。"
             if let data = data,
@@ -1027,14 +1048,19 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func quitAndStopDaemon() {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = ["start.sh", "stop"]
-        proc.currentDirectoryURL = URL(fileURLWithPath: AppConfig.projectRoot)
-        try? proc.run()
-        proc.waitUntilExit()
-        allowTerminate = true
-        NSApp.terminate(nil)
+        workspaceController.closeAllSessions()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = ["start.sh", "stop"]
+            proc.currentDirectoryURL = URL(fileURLWithPath: AppConfig.projectRoot)
+            try? proc.run()
+            proc.waitUntilExit()
+            DispatchQueue.main.async {
+                self.allowTerminate = true
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     // MARK: - WKNavigationDelegate & WKUIDelegate
@@ -1084,7 +1110,8 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
         let activeHost = URL(string: AppConfig.activeBaseURL())?.host?.lowercased()
         let reqHost = url.host?.lowercased()
-        if let reqHost = reqHost, let activeHost = activeHost, reqHost != activeHost {
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        if isMainFrame, let reqHost = reqHost, let activeHost = activeHost, reqHost != activeHost {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
@@ -1103,23 +1130,47 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         download.delegate = self
     }
 
+    private func safeDownloadDestination(suggestedFilename: String) -> URL {
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
+        var safeName = URL(fileURLWithPath: suggestedFilename).lastPathComponent
+        safeName = safeName.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        if safeName.isEmpty || safeName == "." || safeName == ".." {
+            safeName = "muse-download-\(Int(Date().timeIntervalSince1970))"
+        }
+        var dest = downloads.appendingPathComponent(safeName)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            let ext = dest.pathExtension
+            let stem = dest.deletingPathExtension().lastPathComponent
+            for idx in 1...999 {
+                let candidateName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+                let cand = downloads.appendingPathComponent(candidateName)
+                if !FileManager.default.fileExists(atPath: cand.path) {
+                    dest = cand
+                    break
+                }
+            }
+        }
+        return dest
+    }
+
     func download(_ download: WKDownload,
                   decideDestinationUsing response: URLResponse,
                   suggestedFilename: String,
                   completionHandler: @escaping (URL?) -> Void) {
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
-        let dest = downloads.appendingPathComponent(suggestedFilename)
-        try? FileManager.default.removeItem(at: dest)
-        pendingDownloadURL = dest
+        let dest = safeDownloadDestination(suggestedFilename: suggestedFilename)
+        activeDownloads[ObjectIdentifier(download)] = dest
         completionHandler(dest)
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        if let dest = pendingDownloadURL {
+        if let dest = activeDownloads.removeValue(forKey: ObjectIdentifier(download)) {
             NSWorkspace.shared.activateFileViewerSelecting([dest])
-            pendingDownloadURL = nil
         }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        activeDownloads.removeValue(forKey: ObjectIdentifier(download))
     }
 
     func webView(_ webView: WKWebView,
@@ -1157,14 +1208,34 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = prompt
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = input
+        if alert.runModal() == .alertFirstButtonReturn {
+            completionHandler(input.stringValue)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
                  runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping ([URL]?) -> Void) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = parameters.allowsDirectories
         panel.canChooseFiles = true
-        panel.beginSheetModal(for: window) { resp in
+        panel.beginSheetModal(for: webView.window ?? window) { resp in
             completionHandler(resp == .OK ? panel.urls : nil)
         }
     }

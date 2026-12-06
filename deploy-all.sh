@@ -30,7 +30,7 @@ if [ -n "$VPS_HOST" ]; then
   COPYFILE_DISABLE=1 tar -C "$ROOT" -czf - \
     app.py store.py engine.py browser_profiles.py browser_fingerprint.py \
     card_parser.py vault_crypto.py config.py cdp.py proxy.py muse_protocol.py desktop_workspace.py thumbnails.py \
-    generation_timing.py requirements.txt version.json web \
+    generation_timing.py media_continuity.py thread_store.py canvas_store.py requirements.txt version.json web \
     | ssh -o BatchMode=yes "$VPS_HOST" "tar -C $VPS_DIR -xzf - && find $VPS_DIR -name '._*' -delete && systemctl restart muse-hub && sleep 2 && systemctl is-active muse-hub nginx"
 else
   echo "==> [3/4] 未配置 MUSE_VPS_HOST，跳过远程 Linux 服务器同步"

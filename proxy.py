@@ -6,10 +6,11 @@ import base64
 from contextlib import contextmanager
 import ipaddress
 import re
-import select
+import selectors
 import socket
 import socketserver
 import threading
+import time
 from urllib.parse import quote, unquote, urlsplit
 
 
@@ -327,36 +328,51 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                 upstream.sendall(b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n")
             client.settimeout(120)
             upstream.settimeout(120)
-            active = [client, upstream]
-            while not relay.closed and len(active) == 2:
-                readable, _, _ = select.select(active, [], [], 1)
-                for source in readable:
-                    peer = upstream if source is client else client
-                    data = source.recv(65536)
-                    if not data:
-                        # 半关闭优雅转发 FIN，避免未发完的数据被直接 RST (errno 104)
-                        try:
-                            peer.shutdown(socket.SHUT_WR)
-                        except OSError:
-                            pass
-                        active.remove(source)
-                        break
-                    peer.sendall(data)
-            # 若一侧已半关闭，短时间内排空另一侧残余在途响应
-            if not relay.closed and len(active) == 1:
-                rem_sock = active[0]
-                peer = upstream if rem_sock is client else client
-                rem_sock.settimeout(2)
-                for _ in range(16):
-                    if relay.closed:
-                        break
-                    r, _, _ = select.select([rem_sock], [], [], 0.25)
-                    if not r:
-                        break
-                    chunk = rem_sock.recv(65536)
-                    if not chunk:
-                        break
-                    peer.sendall(chunk)
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(client, selectors.EVENT_READ, upstream)
+                sel.register(upstream, selectors.EVENT_READ, client)
+                last_active = time.monotonic()
+                idle_limit = 120.0
+                while not relay.closed and len(sel.get_map()) == 2:
+                    events = sel.select(timeout=1.0)
+                    if not events:
+                        if time.monotonic() - last_active >= idle_limit:
+                            break
+                        continue
+                    last_active = time.monotonic()
+                    for key, _ in events:
+                        source = key.fileobj
+                        peer = key.data
+                        data = source.recv(65536)
+                        if not data:
+                            try:
+                                peer.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            try:
+                                sel.unregister(source)
+                            except (KeyError, ValueError):
+                                pass
+                            break
+                        peer.sendall(data)
+                # 若一侧已半关闭，短时间内排空另一侧残余在途响应
+                if not relay.closed and len(sel.get_map()) == 1:
+                    rem_key = next(iter(sel.get_map().values()))
+                    rem_sock = rem_key.fileobj
+                    peer = rem_key.data
+                    rem_sock.settimeout(2)
+                    for _ in range(16):
+                        if relay.closed:
+                            break
+                        if not sel.select(timeout=0.25):
+                            break
+                        chunk = rem_sock.recv(65536)
+                        if not chunk:
+                            break
+                        peer.sendall(chunk)
+            finally:
+                sel.close()
         except (OSError, ValueError, UnicodeError):
             # A failed proxy must never trigger a direct connection.
             try:

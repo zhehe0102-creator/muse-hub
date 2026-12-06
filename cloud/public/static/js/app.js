@@ -18,6 +18,7 @@ const CommandPalette = {
         { label: '+ 粘贴登记卡密', sub: '智能识别多格式账号入库', run: () => Import.openCardImport() },
         { label: '切换到：账号库', sub: '#accounts', run: () => goPage('accounts') },
         { label: '切换到：API 网关与总览看板', sub: '#dashboard', run: () => goPage('dashboard') },
+        { label: '切换到：无限创意画布（生图/视频节点）', sub: '#canvas', run: () => goPage('canvas') },
         { label: '切换到：快速登录与导入', sub: '#import', run: () => goPage('import') },
         { label: '切换到：生成任务', sub: '#tasks', run: () => goPage('tasks') },
         { label: '切换到：媒体资产库', sub: '#media', run: () => goPage('media') },
@@ -100,14 +101,21 @@ const CommandPalette = {
         renderList();
         setTimeout(() => inp.focus(), 40);
       },
+      onClose() {
+        CommandPalette._open = false;
+      },
     });
   },
 };
 
+let _bootListenersBound = false;
+
 function boot() {
   const hash = (location.hash || '').replace('#', '').trim();
-  const valid = ['accounts', 'import', 'dashboard', 'tasks', 'media', 'settings'];
+  const valid = ['accounts', 'import', 'dashboard', 'canvas', 'tasks', 'media', 'settings'];
   goPage(valid.includes(hash) ? hash : 'accounts');
+  if (_bootListenersBound) return;
+  _bootListenersBound = true;
   setInterval(() => {
     if (document.hidden) return;
     if (State.page === 'dashboard' && State.authOK !== false) Dashboard.load(true);

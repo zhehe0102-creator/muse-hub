@@ -140,14 +140,22 @@ def _ensure_relay_for(aid: str, resolved_proxy: dict | None) -> tuple[str | None
             pass
 
     relay = HTTPProxyRelay(resolved_proxy)
+    redundant_relay = None
     with _RELAY_LOCK:
         prev = _WEBVIEW_RELAYS.get(aid)
-        if prev:
-            try:
-                prev[1].close()
-            except Exception:  # noqa: BLE001
-                pass
-        _WEBVIEW_RELAYS[aid] = (dict(resolved_proxy), relay)
+        if prev and prev[0] == resolved_proxy and not prev[1].closed:
+            # 并发调用方已建成同代理中转，关闭冗余实例并复用已返回端口，避免打断对方连接
+            redundant_relay = relay
+            relay = prev[1]
+        else:
+            if prev:
+                redundant_relay = prev[1]
+            _WEBVIEW_RELAYS[aid] = (dict(resolved_proxy), relay)
+    if redundant_relay is not None:
+        try:
+            redundant_relay.close()
+        except Exception:  # noqa: BLE001
+            pass
     parsed = urlsplit(relay.url)
     return parsed.hostname, parsed.port
 

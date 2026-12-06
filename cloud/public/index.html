@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="/static/css/layout.css">
 <link rel="stylesheet" href="/static/css/components.css">
 <link rel="stylesheet" href="/static/css/pages.css">
+<link rel="stylesheet" href="/static/css/canvas.css?v=4">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 </head>
 <body>
@@ -45,6 +46,11 @@
     <button class="side-nav-item" data-page="dashboard" title="API 网关">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
       <span class="nav-label">网关</span>
+    </button>
+
+    <button class="side-nav-item" data-page="canvas" title="无限创意画布（可视化生图/改图/视频续拍/合片）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v4.5a3 3 0 0 0 3 3H14"/></svg>
+      <span class="nav-label">画布</span>
     </button>
 
     <button class="side-nav-item" data-page="tasks" title="任务记录">
@@ -147,24 +153,36 @@
 
         <!-- 对话调试 -->
         <div id="pgChatPane">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;font-size:11.5px">
+            <span class="text-muted">支持跨账号持久化续接（同号优先 + 额度满/冷却时自动无感换号接力）与多模态图片对话</span>
+            <span id="pgChatThreadBadge" class="badge info" hidden></span>
+          </div>
           <div class="pg-chat-log" id="pgChatLog">
-            <div class="pg-empty">输入任意问题点击发送，即可通过 <code>/v1/chat/completions</code> 实时流式测试网关连通性与回复速度。</div>
+            <div class="pg-empty">输入任意问题点击发送，即可通过 <code>/v1/chat/completions</code> 实时流式测试网关连通性、多模态识图与跨账号无缝续聊。</div>
+          </div>
+          <div class="pg-ref-bar mt-2" style="margin-bottom:4px">
+            <label class="btn-ghost btn-xs" style="cursor:pointer;margin:0">
+              📎 附带图片对话（可选）
+              <input type="file" id="pgChatFile" accept="image/*" hidden onchange="Dashboard.onChatRefChange(this)">
+            </label>
+            <span id="pgChatRefPreview" class="pg-ref-chip" hidden></span>
           </div>
           <div class="pg-input-row mt-2">
             <textarea id="pgChatInput" rows="2" placeholder="输入测试消息（Cmd/Ctrl + Enter 发送）…"></textarea>
             <div class="pg-input-btns">
               <button type="button" class="btn-primary btn-sm" id="pgChatSendBtn" onclick="Dashboard.sendChat()">发送对话</button>
-              <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.clearChat()">清空会话</button>
+              <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.clearChat()">新建会话</button>
             </div>
           </div>
         </div>
 
-        <!-- 生图/编辑调试 -->
+        <!-- 生图/连续修改调试 -->
         <div id="pgImagePane" hidden>
+          <div id="pgImgParentChip" class="preview-item mb-2" style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px" hidden></div>
           <div class="form-row">
             <div class="form-group" style="flex:3">
-              <label>生图 / 编辑提示词</label>
-              <textarea id="pgImgPrompt" rows="2" placeholder="例如：一只在东京霓虹雨夜屋顶上看月亮的柴犬，赛博朋克电影光影，8K 写实"></textarea>
+              <label>生图 / 连续修改提示词</label>
+              <textarea id="pgImgPrompt" rows="2" placeholder="全新生图或填写修改要求（例如：保持主体不变，把背景换成东京雨夜霓虹）"></textarea>
             </div>
             <div class="form-group" style="flex:1;min-width:150px">
               <label>画幅比例</label>
@@ -180,32 +198,71 @@
           </div>
           <div class="pg-ref-bar mt-2">
             <label class="btn-ghost btn-xs" style="cursor:pointer;margin:0">
-              📎 上传参考图（可选，图生图）
-              <input type="file" id="pgImgFile" accept="image/*" hidden onchange="Dashboard.onRefFileChange('image', this)">
+              📎 添加参考图/素材（支持多选）
+              <input type="file" id="pgImgFile" accept="image/*,video/mp4,video/webm,video/quicktime" multiple hidden onchange="Dashboard.onRefFileChange('image', this)">
             </label>
             <span id="pgImgRefPreview" class="pg-ref-chip" hidden></span>
             <div style="flex:1"></div>
             <button type="button" class="btn-primary btn-sm" id="pgImgRunBtn" onclick="Dashboard.runImage()">提交生图任务</button>
           </div>
           <div id="pgImgResult" class="pg-result mt-3" hidden></div>
+          <div id="pgImgTimeline" class="mt-3" hidden></div>
         </div>
 
-        <!-- 生视频调试 -->
+        <!-- 生视频 / 修改视频 / 尾帧续拍调试 -->
         <div id="pgVideoPane" hidden>
-          <div class="form-group">
-            <label>视频生成提示词</label>
-            <textarea id="pgVidPrompt" rows="2" placeholder="例如：航拍镜头缓缓掠过清晨薄雾中的富士山与樱花大道，温暖日出光影，电影质感"></textarea>
+          <div id="pgVidParentChip" class="preview-item mb-2" style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px" hidden></div>
+          <div class="form-row">
+            <div class="form-group" style="flex:3">
+              <label>视频生成 / 二次修改 / 续拍提示词</label>
+              <textarea id="pgVidPrompt" rows="2" placeholder="例如：航拍镜头缓缓掠过清晨薄雾中的富士山与樱花大道；若基于上一段修改，直接写修改指令即可"></textarea>
+            </div>
+            <div class="form-group" style="flex:1;min-width:165px">
+              <label>创作 / 修改模式</label>
+              <select id="pgVidEditMode" onchange="Dashboard.renderParentChip('video')">
+                <option value="auto">自动（新生成 / 原视频修改）</option>
+                <option value="video_edit">✏️ 原视频直改（保留主体改画面）</option>
+                <option value="extend_last_frame">⏭ 尾帧无缝续拍（延续下一镜头）</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row mt-1">
+            <div class="form-group" style="flex:1;min-width:130px">
+              <label>画幅比例</label>
+              <select id="pgVidRatio">
+                <option value="">自动（继承/默认）</option>
+                <option value="16:9">16:9 横屏</option>
+                <option value="9:16">9:16 竖屏</option>
+                <option value="1:1">1:1 方形</option>
+              </select>
+            </div>
+            <div class="form-group" style="flex:1;min-width:110px">
+              <label>时长</label>
+              <select id="pgVidDur">
+                <option value="">默认 (6秒)</option>
+                <option value="6">6 秒</option>
+                <option value="8">8 秒</option>
+                <option value="10">10 秒</option>
+              </select>
+            </div>
+            <div class="form-group" style="flex:2;display:flex;align-items:flex-end;padding-bottom:6px">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;font-weight:500">
+                <input type="checkbox" id="pgVidAutoConcat" checked>
+                <span>尾帧续拍完成后自动离线拼接完整长视频</span>
+              </label>
+            </div>
           </div>
           <div class="pg-ref-bar mt-2">
             <label class="btn-ghost btn-xs" style="cursor:pointer;margin:0">
-              📎 上传首帧参考图（可选，图生视频）
-              <input type="file" id="pgVidFile" accept="image/*" hidden onchange="Dashboard.onRefFileChange('video', this)">
+              📎 添加参考图 / 原视频 MP4（支持多选）
+              <input type="file" id="pgVidFile" accept="image/*,video/mp4,video/webm,video/quicktime" multiple hidden onchange="Dashboard.onRefFileChange('video', this)">
             </label>
             <span id="pgVidRefPreview" class="pg-ref-chip" hidden></span>
             <div style="flex:1"></div>
             <button type="button" class="btn-primary btn-sm" id="pgVidRunBtn" onclick="Dashboard.runVideo()">提交视频任务</button>
           </div>
           <div id="pgVidResult" class="pg-result mt-3" hidden></div>
+          <div id="pgVidTimeline" class="mt-3" hidden></div>
         </div>
       </div>
 
@@ -950,11 +1007,139 @@
       </div>
     </section>
 
+    <!-- ========== 无限创意画布（Canvas Studio v2） ========== -->
+    <section class="page" id="page-canvas" hidden>
+      <!-- 顶部毛玻璃悬浮工具条 -->
+      <div class="cv-topbar">
+        <div class="cv-bar-pill">
+          <select id="cvProjectSel" class="cv-project-sel" title="切换创意画布项目" onchange="Canvas.openBoard(this.value)"></select>
+          <button type="button" class="cv-tool-btn" onclick="Canvas.createBoard()" title="新建画布">＋ 新建</button>
+          <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.renameBoard()" title="重命名当前画布">✎</button>
+          <button type="button" class="cv-tool-btn icon-only danger" onclick="Canvas.deleteBoard()" title="删除当前画布">🗑</button>
+          <span class="cv-tool-sep"></span>
+          <button type="button" class="cv-tool-btn icon-only" id="cvUndoBtn" onclick="Canvas.undo()" title="撤销 (⌘Z)" disabled>↶</button>
+          <button type="button" class="cv-tool-btn icon-only" id="cvRedoBtn" onclick="Canvas.redo()" title="重做 (⌘⇧Z)" disabled>↷</button>
+          <span class="cv-queue-badge" id="cvQueueBadge" hidden></span>
+        </div>
+
+        <div class="cv-bar-pill">
+          <button type="button" class="cv-tool-btn" onclick="Canvas.addNoteNode()" title="在画布添加文字便签（记分镜脚本/提示词）">📝 便签</button>
+          <input type="file" id="cvUploadInput" accept="image/*,video/mp4,video/webm,video/quicktime" multiple hidden onchange="Canvas.onUploadInput(this)">
+          <button type="button" class="cv-tool-btn" onclick="$('cvUploadInput').click()" title="上传本地图片或 MP4 视频（也可直接拖入或 ⌘V 粘贴截图）">📤 上传</button>
+          <button type="button" class="cv-tool-btn" onclick="Canvas.toggleMediaDrawer()" title="从历史媒体库挑选素材加入画布">🗂 媒体库</button>
+          <button type="button" class="cv-tool-btn" onclick="Canvas.exportStoryboard()" title="将画布全部分镜与提示词导出为离线 HTML 故事板">📑 故事板</button>
+          <span class="cv-tool-sep"></span>
+          <button type="button" class="cv-tool-btn primary" onclick="Canvas.mergeVideos()" title="将选中（或画布中全部）视频按顺序离线无缝拼成完整成片">🎞 合并成片</button>
+          <button type="button" class="cv-tool-btn" onclick="Canvas.autoLayout()" title="按创作血缘树自动整齐排版">✨ 排版</button>
+          <span class="cv-tool-sep"></span>
+          <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.toggleMiniMap()" title="切换右下角缩略小地图">🗺</button>
+          <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.zoomStep(-0.15)" title="缩小画布">－</button>
+          <span class="cv-zoom-txt" id="cvZoomTxt" onclick="Canvas.resetZoom()" title="点击重置为 100%">100%</span>
+          <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.zoomStep(0.15)" title="放大画布">＋</button>
+          <button type="button" class="cv-tool-btn" onclick="Canvas.fitView()" title="自适应居中显示全部节点">⊡ 适配</button>
+        </div>
+      </div>
+
+      <!-- 多选 / 连线批量浮动工具条 -->
+      <div class="cv-multi-bar" id="cvMultiBar" hidden></div>
+
+      <!-- 无限画布视口与 Retina 屏幕空间投影层 -->
+      <div class="cv-viewport" id="cvViewport">
+        <div class="cv-world" id="cvWorld">
+          <svg class="cv-edges-svg" id="cvEdgesSvg" aria-hidden="true"></svg>
+          <div id="cvNodesLayer"></div>
+        </div>
+        <div class="cv-marquee" id="cvMarquee" hidden></div>
+      </div>
+
+      <!-- 右下角轻量化画布小地图 -->
+      <div class="cv-minimap" id="cvMiniMap" hidden title="点击快速平移定位画布区域"></div>
+
+      <!-- 空画布极简引导卡 -->
+      <div class="cv-empty-guide" id="cvEmptyGuide">
+        <h3>🎨 Muse 无限创意画布</h3>
+        <p>直接在下方输入想法起稿（支持顶部横条向上拖拽自由拉伸提示词空间），或直接拖入文件 / <code>⌘V</code> 粘贴截图。右键画布或节点可呼出快捷菜单；按住 <code>Shift</code> 框选或拖线即可多素材融合与合片。</p>
+        <div class="cv-quick-prompts">
+          <button type="button" class="cv-quick-chip" onclick="Canvas.applyQuickPrompt('image', '赛博雨夜东京街头，霓虹倒影在湿润沥青路面，电影级 35mm 胶片质感，高细节光影')">🌃 赛博雨夜街头</button>
+          <button type="button" class="cv-quick-chip" onclick="Canvas.applyQuickPrompt('image', '极简苹果风工业设计产品摄影，磨砂钛金属无线耳机悬浮于柔和晨光中，干净阴影，商业棚拍')">🎧 极简商业棚拍</button>
+          <button type="button" class="cv-quick-chip" onclick="Canvas.applyQuickPrompt('video', '航拍云海日出，金色晨光穿透山峰与薄雾，慢速向前推镜，电影级 4K 流畅运镜')">🎬 云海日出航拍</button>
+          <button type="button" class="cv-quick-chip" onclick="Canvas.toggleMediaDrawer()">🗂 从媒体库导入素材</button>
+        </div>
+      </div>
+
+      <!-- 右侧滑出式媒体库抽屉 -->
+      <aside class="cv-media-drawer" id="cvMediaDrawer" hidden>
+        <div class="cv-drawer-head">
+          <span>🗂 媒体库快速导入</span>
+          <button type="button" class="btn-ghost btn-xs" onclick="Canvas.toggleMediaDrawer()">关闭</button>
+        </div>
+        <div class="cv-drawer-grid" id="cvDrawerGrid"></div>
+      </aside>
+
+      <!-- 底部悬浮可拉伸「精致魔法创作台」 -->
+      <div class="cv-composer" id="cvComposer">
+        <div class="cv-resize-handle" id="cvResizeHandle" title="按住上下拖拽自由调整提示词编辑区高度，双击一键展开/收起">
+          <div class="cv-resize-grip"></div>
+        </div>
+        <div class="cv-ctx-row" id="cvCtxRow" hidden></div>
+        <div class="cv-style-row" id="cvStyleRow" hidden>
+          <button type="button" class="cv-style-chip" onclick="Canvas.appendStylePreset('电影级 35mm 胶片质感，柔和丁达尔光影，浅景深自然散景')">🎬 电影胶片</button>
+          <button type="button" class="cv-style-chip" onclick="Canvas.appendStylePreset('极简商业棚拍，柔和漫反射布光，干净质感细节，8K 超清')">📸 商业棚拍</button>
+          <button type="button" class="cv-style-chip" onclick="Canvas.appendStylePreset('新海诚风格精致日系动漫，通透云光与细腻色彩层次')">🌸 日系动漫</button>
+          <button type="button" class="cv-style-chip" onclick="Canvas.appendStylePreset('严格保持参考主体人脸、服装与光影一致性，仅按要求微调场景与动作')">🔒 锁主体一致</button>
+          <button type="button" class="cv-style-chip" onclick="Canvas.appendStylePreset('缓慢平滑推进运镜，电影级稳定器防抖，自然流畅动作节奏')">🎥 电影运镜</button>
+        </div>
+        <div class="cv-prompt-wrap">
+          <textarea id="cvPromptInput" class="cv-prompt-input" placeholder="输入创意描述，直接生成全新高清图片（Enter 发送，Shift+Enter 换行，顶部横条可向上拖拽拉伸）…"></textarea>
+          <div class="cv-prompt-counter">
+            <span id="cvPromptCount"></span>
+            <button type="button" class="cv-prompt-clear" id="cvPromptClear" onclick="Canvas.clearPromptInput()" title="清空提示词" hidden>×</button>
+          </div>
+        </div>
+        <div class="cv-comp-bar">
+          <div class="cv-comp-left">
+            <div class="cv-kind-seg" id="cvKindSeg">
+              <button type="button" class="on" data-kind="image" onclick="Canvas.setKind('image')">🎨 生图</button>
+              <button type="button" data-kind="video" onclick="Canvas.setKind('video')">🎬 视频</button>
+            </div>
+            <select id="cvRatioSel" class="cv-mini-sel" title="画面比例">
+              <option value="">默认比例</option>
+              <option value="1:1">1:1 方形</option>
+              <option value="16:9">16:9 横屏</option>
+              <option value="9:16">9:16 竖屏</option>
+              <option value="4:3">4:3 横屏</option>
+              <option value="3:4">3:4 竖屏</option>
+            </select>
+            <select id="cvDurSel" class="cv-mini-sel" title="视频时长" hidden>
+              <option value="5">5 秒</option>
+              <option value="8">8 秒</option>
+              <option value="10">10 秒</option>
+            </select>
+            <select id="cvBatchSel" class="cv-mini-sel" title="单次并行抽卡数量（自动走多号轮换防封池并发）" onchange="Canvas.setBatchCount(this.value)">
+              <option value="1">×1</option>
+              <option value="2">×2 并行</option>
+              <option value="4">×4 抽卡</option>
+            </select>
+            <select id="cvAccSel" class="cv-mini-sel" title="选择自动防封轮换或指定特定健康账号生成" style="max-width:130px">
+              <option value="">⚡ 自动轮换</option>
+            </select>
+          </div>
+          <div class="cv-comp-right">
+            <button type="button" class="cv-tool-btn" onclick="Canvas.toggleStyleRow()" title="展开/收起一键风格预设胶囊">🎨 风格</button>
+            <button type="button" class="cv-tool-btn" id="cvEnhanceBtn" onclick="Canvas.enhancePrompt()" title="按当前选中的画幅与时长，由 AI 自动润色扩写提示词">✨ 扩写</button>
+            <button type="button" class="cv-tool-btn" id="cvExpandPromptBtn" onclick="Canvas.togglePromptExpand()" title="展开大提示词编辑区（也可拖拽顶部横条自由拉伸）">⤢ 展开</button>
+            <button type="button" class="cv-run-btn" id="cvRunBtn" onclick="Canvas.generate()">生成 ↵</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
   </main>
 </div>
 
 <div class="toast-wrap" id="toasts"></div>
 <div id="modalRoot"></div>
+<div class="cv-ctx-menu" id="cvCtxMenu" hidden></div>
 
 <script defer src="/static/js/core.js"></script>
 <script defer src="/static/js/dashboard.js"></script>
@@ -962,6 +1147,7 @@
 <script defer src="/static/js/import.js"></script>
 <script defer src="/static/js/tasks.js"></script>
 <script defer src="/static/js/media.js"></script>
+<script defer src="/static/js/canvas.js?v=4"></script>
 <script defer src="/static/js/settings.js"></script>
 <script defer src="/static/js/app.js"></script>
 </body>

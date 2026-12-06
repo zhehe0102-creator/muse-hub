@@ -1,19 +1,17 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "updated_at": "2026-12-06",
   "repo": "https://github.com/zhehe0102-creator/muse-hub",
   "highlights": [
-    "全新独立「Muse 多号实时工作台」桌面模块：macOS 客户端内直接打开并实时秒切不同账号，左侧账号栏支持 272~580px 顺滑拉伸与毛玻璃右键菜单，每个账号独占持久化隔离沙盒，且指纹、时区、语言与代理和独立 Chrome 浏览器 100% 保持一致。",
-    "Muse 原生加密直连通道（Noise_XX_25519_AESGCM_SHA256 + Protobuf）+ 纯 HTTP 查额度（Next.js Server Action 动态发现）：免开浏览器毫秒级对话与 ~200ms 查额度，遇 CVM 或异常自动无感回退无头浏览器。",
-    "代理与三端同步全面增强：支持 Resin {account} 动态粘性会话模板、全局前置二级链式代理（前置 → 落地，绝不回退直连），以及三端双向同步默认保留各端本机代理保护。",
-    "保活与账号安全体系升级：Cookie 实测/估算生命周期看板 + 临期自动无头续登、同代理防限流保活、0~120 分钟自定义保活周期、单号/批量一键退出成待登录（防多号同在线），以及 .meta.com Cookie 自动识别真实邮箱。",
-    "全链路性能优化：桌面端冷启动懒加载提速 2~3 倍、工作台 SWR 秒开缓存与 GPU 微动效、GZip + ETag/304、Cmd/Ctrl+K 命令面板与媒体库分页灯箱。"
+    "全新「Muse 无限创意画布（Canvas Studio v2）」：Retina 零模糊屏幕空间投影渲染、可自由上下拉伸的精巧魔法创作台、节点原地改图/改视频/尾帧续拍/任意当前帧截取、批量并发抽卡（×1/×2/×4）、连线点击断开、引用调序、一键风格预设、指定账号定向生成、右下角缩略小地图与离线故事板导出。",
+    "API 多模态持续创作与跨账号无感续接：原生支持 parent_task_id / parent_media / thread_id / previous_response_id、原视频直改与尾帧续拍自动拼接长视频、PNG/MP4/JPEG/WebP 全平台元数据清洗与跨号自然节拍抖动。",
+    "工作台多号自动登录与 200+ 账号高效筛选：内置单号自动登录/退登按钮、自定义同时在线数量上限（默认不限），以及「全部 / 已登录 / 有余额 / 待登录 / 异常」多维快捷筛选与健康度出口 IP 去重看板。",
+    "全栈安全与稳定性深度审计加固：修复发布清单、路径穿越、SSRF、DOM XSS、Store/代理中转并发锁、macOS WKWebView 快捷键冲突与下载安全、弹窗生命周期与跨画布隔离等 30+ 项核心缺陷。"
   ],
   "highlights_en": [
-    "New standalone Muse Multi-Account Live Workspace in the macOS desktop app: instant in-app switching across isolated persistent WKWebsiteDataStore sandboxes with resizable sidebar, 100% unified fingerprint/timezone/language/proxy parity with standalone Chrome.",
-    "Native Muse Noise_XX_25519_AESGCM_SHA256 + Protobuf streaming chat and pure-HTTP Next.js Server Action quota checks (~200ms) with seamless CDP browser fallback.",
-    "Proxy & sync upgrades: Resin {account} sticky session templates, global two-hop upstream front-proxy chaining (never falls back to direct), and preserve-local-proxy protection during 3-node sync.",
-    "Cookie lifecycle dashboard with measured vs. estimated expiry, auto headless re-login, same-proxy throttled keepalive, configurable 0-120 min keepalive intervals, one-click logout to pending, and .meta.com auto email detection.",
-    "Performance & UX polish: lazy-loaded desktop startup, SWR instant sidebar hydration, GPU micro-animations, GZip + ETag/304, Cmd/Ctrl+K command palette, and paginated media lightbox."
+    "New Muse Canvas Studio v2: crisp Retina screen-space projection, resizable compact prompt bar, in-place image/video editing, last-frame extension & current-frame capture, parallel batch generation, clickable edge removal, reference reordering, style presets, account targeting, minimap and offline storyboard export.",
+    "Full API multimodal continuity & cross-account handoff: parent_task_id, parent_media, thread_id, previous_response_id, video edit/extend with offline auto-concat, and cross-platform metadata stripping.",
+    "Workspace auto-login, one-click logout, customizable online account cap, 200+ account status filters, and API gateway IP deduplication health summary.",
+    "Full-stack security and stability audit fixes across backend, frontend, canvas, workspace, and macOS desktop app."
   ]
 }

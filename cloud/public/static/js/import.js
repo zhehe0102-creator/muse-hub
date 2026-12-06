@@ -568,12 +568,7 @@ user2@example.com----密码：MyPass123----2FA密钥：ABCD1234EFGH5678----2FA�
       });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const blob = await r.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `muse-accounts-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBlob(blob, `muse-accounts-${new Date().toISOString().slice(0, 10)}.json`);
       toast('✓ 已导出备份 JSON', 'ok');
     } catch (e) {
       toast('导出失败：' + e.message, 'bad');

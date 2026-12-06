@@ -8,15 +8,21 @@ const Dashboard = {
   pgMode: 'chat',
   chatHistory: [],
   chatBusy: false,
-  refImages: { image: null, video: null }, // { name, dataUrl }
-  pgPollTimer: null,
+  chatThreadId: '',
+  chatRef: null, // { name, dataUrl }
+  refImages: { image: [], video: [] }, // [{ name, dataUrl, mediaRef, isVideo }]
+  parentCtx: { image: null, video: null }, // { taskId, threadId, filename, label, url, isVideo, prompt }
+  timelines: { image: [], video: [] }, // [{ version, taskId, threadId, filename, url, mergedUrl, prompt, editMode }]
+  pgPollTimers: { image: null, video: null },
+  healthSummary: null,
 
   async load(silent = false, forceSync = false) {
     try {
-      const [statusRes, overviewRes, lifecycleRes] = await Promise.allSettled([
+      const [statusRes, overviewRes, lifecycleRes, healthRes] = await Promise.allSettled([
         api(forceSync ? '/admin/status?sync=1' : '/admin/status'),
         api('/admin/api-overview'),
         api('/admin/cookies/lifecycle?compact=1'),
+        api('/admin/accounts/health-summary'),
       ]);
       if (statusRes.status === 'rejected') throw statusRes.reason;
       const d = statusRes.value;
@@ -30,6 +36,7 @@ const Dashboard = {
       State.conservativeMode = Boolean(d.conservative_mode);
       this.overview = overviewRes.status === 'fulfilled' ? overviewRes.value : null;
       this.cookieLifecycle = lifecycleRes.status === 'fulfilled' ? lifecycleRes.value : null;
+      this.healthSummary = healthRes.status === 'fulfilled' ? healthRes.value : null;
 
       this.renderStats(d);
       this.renderPills(d);
@@ -54,11 +61,19 @@ const Dashboard = {
     const q = (this.overview && this.overview.queue) || {};
     const openCount = Object.keys(State.openBrowsers || {}).length;
 
+    const hs = this.healthSummary || {};
+    const sharedIpCnt = (hs.shared_ip_groups || []).length;
+    const riskTxt = [
+      hs.cooldown_count ? `${hs.cooldown_count} 号冷却中` : '',
+      sharedIpCnt ? `${sharedIpCnt} 组同出口 IP` : '',
+      hs.region_mismatch_count ? `${hs.region_mismatch_count} 号地区偏差` : '',
+    ].filter(Boolean).join(' · ');
+
     $('dashStats').innerHTML = `
       <div class="stat-card ok">
         <div class="stat-label">可用账号</div>
         <div class="stat-value">${st.healthy ?? 0} <span style="font-size:14px;color:var(--text-muted);font-weight:600">/ ${st.total ?? 0}</span></div>
-        <div class="stat-sub">${st.enabled ?? 0} 个启用 · ${st.pending ?? 0} 个待登录</div>
+        <div class="stat-sub">${st.enabled ?? 0} 启用 · ${hs.distinct_exit_ips ? `${hs.distinct_exit_ips} 独立出口 IP` : `${st.pending ?? 0} 待登录`}</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">API 调用次数</div>
@@ -70,10 +85,10 @@ const Dashboard = {
         <div class="stat-value">${q.active ?? 0} <span style="font-size:13px;color:var(--text-muted);font-weight:600">运行中</span></div>
         <div class="stat-sub">已完成 ${q.completed ?? 0} · 失败 ${q.failed ?? 0}</div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">独立浏览器 / 媒体</div>
-        <div class="stat-value">${openCount} <span style="font-size:13px;color:var(--text-muted);font-weight:600">窗口</span></div>
-        <div class="stat-sub">媒体资产 ${d.media_count ?? 0} 个</div>
+      <div class="stat-card ${riskTxt ? 'warn' : ''}">
+        <div class="stat-label">${riskTxt ? '风控与隔离健康' : '独立浏览器 / 媒体'}</div>
+        <div class="stat-value">${riskTxt ? (hs.ready_api_count ?? st.healthy ?? 0) : openCount} <span style="font-size:13px;color:var(--text-muted);font-weight:600">${riskTxt ? '可调度' : '窗口'}</span></div>
+        <div class="stat-sub">${riskTxt ? esc(riskTxt) : `媒体资产 ${d.media_count ?? 0} 个`}</div>
       </div>`;
   },
 
@@ -239,63 +254,222 @@ const Dashboard = {
     if ($('pgVideoPane')) $('pgVideoPane').hidden = mode !== 'video';
   },
 
-  openPlaygroundWithRef(mode, imageUrl, label = '媒体库图片') {
+  openPlaygroundWithRef(mode, imageUrl, label = '媒体库素材', opts = {}) {
     goPage('dashboard');
     history.replaceState({}, '', '#dashboard');
     this.setPgMode(mode);
-    // 将媒体库相对路径转成绝对/base64，优先抓取成 dataURL 避免鉴权/外链限制
+    const mediaName = opts.mediaName || (imageUrl.startsWith('/v1/media/') ? decodeURIComponent(imageUrl.slice(10)) : '');
+    const isVideo = Boolean(opts.isVideo || /\.(mp4|webm|mov)$/i.test(label || mediaName));
+
+    if (opts.editMode && mode === 'video' && $('pgVidEditMode')) {
+      $('pgVidEditMode').value = opts.editMode;
+    }
+
+    if (opts.taskId || (isVideo && opts.editMode)) {
+      this.parentCtx[mode] = {
+        taskId: opts.taskId || '',
+        threadId: opts.threadId || '',
+        filename: mediaName,
+        label: label || mediaName,
+        url: imageUrl,
+        isVideo,
+        prompt: opts.prompt || '',
+      };
+      this.renderParentChip(mode);
+    }
+
+    if (mediaName) {
+      // 零拷贝安全本地引用 media://<filename>，后端自动剥离元数据防跨号关联，免转大体积 Base64
+      const item = { name: label || mediaName, dataUrl: imageUrl, mediaRef: `media://${mediaName}`, isVideo };
+      if (!Array.isArray(this.refImages[mode])) this.refImages[mode] = [];
+      if (opts.replace !== false) this.refImages[mode] = [item];
+      else this.refImages[mode].push(item);
+      this.renderRefPreview(mode);
+      const card = $('apiPlaygroundCard');
+      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      toast(`✓ 已将「${label}」载入为${isVideo ? '参考视频' : '参考图'}`, 'ok');
+      return;
+    }
+
     fetch(imageUrl).then(r => r.blob()).then(blob => {
       const reader = new FileReader();
       reader.onload = () => {
-        this.refImages[mode] = { name: label, dataUrl: reader.result };
+        this.refImages[mode] = [{ name: label, dataUrl: reader.result, mediaRef: '', isVideo }];
         this.renderRefPreview(mode);
         const card = $('apiPlaygroundCard');
         if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        toast(`✓ 已将「${label}」载入为参考图`, 'ok');
+        toast(`✓ 已将「${label}」载入为参考素材`, 'ok');
       };
       reader.readAsDataURL(blob);
-    }).catch(() => toast('载入参考图失败', 'bad'));
+    }).catch(() => toast('载入参考素材失败', 'bad'));
   },
 
-  onRefFileChange(mode, input) {
+  openPlaygroundForVideoExtend(videoFilename, parentTaskId = '') {
+    goPage('dashboard');
+    history.replaceState({}, '', '#dashboard');
+    this.setPgMode('video');
+    if ($('pgVidEditMode')) $('pgVidEditMode').value = 'extend_last_frame';
+    this.parentCtx.video = {
+      taskId: parentTaskId || '',
+      threadId: '',
+      filename: videoFilename,
+      label: videoFilename,
+      url: '/v1/media/' + encodeURIComponent(videoFilename),
+      isVideo: true,
+    };
+    this.refImages.video = [];
+    this.renderParentChip('video');
+    this.renderRefPreview('video');
+    const card = $('apiPlaygroundCard');
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if ($('pgVidPrompt')) $('pgVidPrompt').focus();
+    toast(`✓ 已锁定「${videoFilename}」尾帧续拍：提交后将自动离线抽尾帧并可选拼接成片`, 'ok');
+  },
+
+  async extractVideoFrameToPlayground(videoFilename, targetMode = 'video', opts = {}) {
+    toast('正在离线抽取视频尾帧（纯净无元数据）…');
+    try {
+      const r = await api(`/admin/media/${encodeURIComponent(videoFilename)}/extract-frame`, {
+        method: 'POST',
+        body: JSON.stringify({ position: opts.position || 'last' }),
+      });
+      if (targetMode === 'video') {
+        this.openPlaygroundWithRef('video', r.url, `${videoFilename} 尾帧`, {
+          mediaName: r.filename,
+          isVideo: false,
+          editMode: 'extend_last_frame',
+          taskId: opts.parentTaskId || '',
+          threadId: opts.threadId || '',
+        });
+        toast('✓ 已抽取尾帧并载入为下一段视频首帧，直接填写续拍动作即可', 'ok');
+      } else {
+        this.openPlaygroundWithRef('image', r.url, `${videoFilename} 尾帧`, {
+          mediaName: r.filename,
+          isVideo: false,
+        });
+        toast('✓ 已抽取尾帧并载入改图台，修改满意后可一键转视频', 'ok');
+      }
+    } catch (e) {
+      toast('抽取视频尾帧失败：' + e.message, 'bad');
+    }
+  },
+
+  onChatRefChange(input) {
     const file = input.files && input.files[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      this.refImages[mode] = { name: file.name, dataUrl: reader.result };
-      this.renderRefPreview(mode);
+      this.chatRef = { name: file.name, dataUrl: reader.result };
+      this.renderChatRefPreview();
     };
     reader.readAsDataURL(file);
     input.value = '';
   },
 
-  clearRef(mode) {
-    this.refImages[mode] = null;
-    this.renderRefPreview(mode);
+  clearChatRef() {
+    this.chatRef = null;
+    this.renderChatRefPreview();
   },
 
-  renderRefPreview(mode) {
-    const el = $(mode === 'image' ? 'pgImgRefPreview' : 'pgVidRefPreview');
+  renderChatRefPreview() {
+    const el = $('pgChatRefPreview');
     if (!el) return;
-    const ref = this.refImages[mode];
-    if (!ref) {
+    if (!this.chatRef) {
       el.hidden = true;
       el.innerHTML = '';
       return;
     }
     el.hidden = false;
-    el.innerHTML = `<img src="${ref.dataUrl}" alt=""><span>${esc(ref.name.slice(0, 22))}</span><button type="button" class="btn-ghost btn-xs" style="padding:0 5px" onclick="Dashboard.clearRef('${mode}')">×</button>`;
+    el.innerHTML = `<img src="${this.chatRef.dataUrl}" alt=""><span>${esc(this.chatRef.name.slice(0, 22))}</span><button type="button" class="btn-ghost btn-xs" style="padding:0 5px" onclick="Dashboard.clearChatRef()">×</button>`;
+  },
+
+  onRefFileChange(mode, input) {
+    const files = Array.from(input.files || []);
+    if (!files.length) return;
+    if (!Array.isArray(this.refImages[mode])) this.refImages[mode] = [];
+    files.slice(0, 6).forEach(file => {
+      const isVideo = (file.type || '').startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
+      const reader = new FileReader();
+      reader.onload = () => {
+        this.refImages[mode].push({ name: file.name, dataUrl: reader.result, mediaRef: '', isVideo });
+        this.refImages[mode] = this.refImages[mode].slice(-6);
+        this.renderRefPreview(mode);
+      };
+      reader.readAsDataURL(file);
+    });
+    input.value = '';
+  },
+
+  clearRef(mode, idx = -1) {
+    if (!Array.isArray(this.refImages[mode])) this.refImages[mode] = [];
+    if (idx >= 0) this.refImages[mode].splice(idx, 1);
+    else this.refImages[mode] = [];
+    this.renderRefPreview(mode);
+  },
+
+  clearParentCtx(mode) {
+    this.parentCtx[mode] = null;
+    this.renderParentChip(mode);
+  },
+
+  renderParentChip(mode) {
+    const el = $(mode === 'video' ? 'pgVidParentChip' : 'pgImgParentChip');
+    if (!el) return;
+    const p = this.parentCtx[mode];
+    if (!p) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    el.hidden = false;
+    const modeTxt = mode === 'video' && $('pgVidEditMode')
+      ? ($('pgVidEditMode').value === 'extend_last_frame' ? '尾帧无缝续拍' : '基于上一版继续修改')
+      : '基于上一版继续修改';
+    el.innerHTML = `
+      <span>🔗 <b>${esc(modeTxt)}</b>：<code>${esc(p.label || p.filename || p.taskId)}</code>${p.threadId ? ` · 会话 <code>${esc(p.threadId)}</code>` : ''}</span>
+      <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.clearParentCtx('${mode}')">解除关联（全新生成）</button>`;
+  },
+
+  renderRefPreview(mode) {
+    const el = $(mode === 'image' ? 'pgImgRefPreview' : 'pgVidRefPreview');
+    if (!el) return;
+    const list = Array.isArray(this.refImages[mode]) ? this.refImages[mode] : [];
+    if (!list.length) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    el.hidden = false;
+    el.innerHTML = list.map((ref, idx) => `
+      <span style="display:inline-flex;align-items:center;gap:4px;margin-right:6px">
+        ${ref.isVideo ? '🎬' : `<img src="${esc(ref.dataUrl)}" alt="">`}
+        <span>${esc(ref.name.slice(0, 18))}</span>
+        <button type="button" class="btn-ghost btn-xs" style="padding:0 5px" onclick="Dashboard.clearRef('${mode}', ${idx})">×</button>
+      </span>`).join('');
+  },
+
+  renderChatThreadBadge() {
+    const b = $('pgChatThreadBadge');
+    if (!b) return;
+    if (!this.chatThreadId) {
+      b.hidden = true;
+      return;
+    }
+    b.hidden = false;
+    b.textContent = `跨号会话：${this.chatThreadId}`;
   },
 
   renderChatLog() {
     const box = $('pgChatLog');
+    this.renderChatThreadBadge();
     if (!box) return;
     if (!this.chatHistory.length) {
-      box.innerHTML = '<div class="pg-empty">输入任意问题点击发送，即可通过 <code>/v1/chat/completions</code> 实时流式测试网关连通性与回复速度。</div>';
+      box.innerHTML = '<div class="pg-empty">输入任意问题点击发送，即可通过 <code>/v1/chat/completions</code> 实时流式测试网关连通性、多模态识图与跨账号无缝续聊。</div>';
       return;
     }
     box.innerHTML = this.chatHistory.map(m => `
       <div class="pg-msg ${esc(m.role)}">
+        ${m.image ? `<div style="margin-bottom:6px"><img src="${esc(m.image)}" alt="" style="max-width:160px;max-height:110px;border-radius:8px"></div>` : ''}
         <div>${esc(m.content || (m.streaming ? '思考中…' : ''))}</div>
         ${m.meta ? `<div class="pg-msg-meta">${esc(m.meta)}</div>` : ''}
       </div>`).join('');
@@ -305,6 +479,8 @@ const Dashboard = {
   clearChat() {
     if (this.chatBusy) return toast('请等待当前回复完成', 'warn');
     this.chatHistory = [];
+    this.chatThreadId = '';
+    this.clearChatRef();
     this.renderChatLog();
   },
 
@@ -315,15 +491,27 @@ const Dashboard = {
     const text = (inp && inp.value || '').trim();
     if (!text) return toast('请输入测试消息', 'warn');
 
+    const attached = this.chatRef;
     const msgs = this.chatHistory
       .filter(m => m.role === 'user' || m.role === 'assistant')
       .map(m => ({ role: m.role, content: m.content }));
-    msgs.push({ role: 'user', content: text });
+    if (attached && attached.dataUrl) {
+      msgs.push({
+        role: 'user',
+        content: [
+          { type: 'text', text },
+          { type: 'image_url', image_url: { url: attached.dataUrl } },
+        ],
+      });
+    } else {
+      msgs.push({ role: 'user', content: text });
+    }
 
-    this.chatHistory.push({ role: 'user', content: text });
+    this.chatHistory.push({ role: 'user', content: text, image: attached ? attached.dataUrl : '' });
     const assistantMsg = { role: 'assistant', content: '', streaming: true, meta: '流式接收中…' };
     this.chatHistory.push(assistantMsg);
     if (inp) inp.value = '';
+    this.clearChatRef();
     this.chatBusy = true;
     if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
     this.renderChatLog();
@@ -332,10 +520,13 @@ const Dashboard = {
     try {
       const headers = { 'Content-Type': 'application/json' };
       if (State.key) headers['Authorization'] = 'Bearer ' + State.key;
+      if (this.chatThreadId) headers['X-Thread-Id'] = this.chatThreadId;
+      const body = { model: 'muse-spark', stream: true, messages: msgs };
+      if (this.chatThreadId) body.thread_id = this.chatThreadId;
       const resp = await fetch('/v1/chat/completions', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ model: 'muse-spark', stream: true, messages: msgs }),
+        body: JSON.stringify(body),
       });
       if (!resp.ok) {
         const errTxt = await resp.text();
@@ -343,6 +534,10 @@ const Dashboard = {
         try { const j = JSON.parse(errTxt); errMsg = j.detail || j.error?.message || errTxt; } catch (e) {}
         throw new Error(errMsg || ('HTTP ' + resp.status));
       }
+      const respTid = resp.headers.get('X-Muse-Thread-Id') || '';
+      const switched = resp.headers.get('X-Muse-Account-Switched') === '1';
+      if (respTid) this.chatThreadId = respTid;
+
       const reader = resp.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buf = '';
@@ -373,7 +568,7 @@ const Dashboard = {
       }
       const sec = ((performance.now() - t0) / 1000).toFixed(1);
       assistantMsg.streaming = false;
-      assistantMsg.meta = `muse-spark · 耗时 ${sec}s`;
+      assistantMsg.meta = `muse-spark · ${sec}s${switched ? ' · 🔄 已跨号无感接力' : ' · 同号续接'}`;
       this.renderChatLog();
       api('/admin/api-overview').then(ov => { this.overview = ov; this.renderRecentCalls(); }).catch(() => {});
     } catch (e) {
@@ -388,11 +583,24 @@ const Dashboard = {
     }
   },
 
+  _splitMediaRefs(list) {
+    const images = [];
+    const videos = [];
+    (list || []).forEach(item => {
+      const val = item.mediaRef || item.dataUrl;
+      if (!val) return;
+      if (item.isVideo) videos.push(val);
+      else images.push(val);
+    });
+    return { images, videos };
+  },
+
   async runImage() {
     const prompt = ($('pgImgPrompt')?.value || '').trim();
-    if (!prompt) return toast('请输入生图提示词', 'warn');
+    if (!prompt) return toast('请输入生图或修改提示词', 'warn');
     const ratio = $('pgImgRatio')?.value || '';
-    const ref = this.refImages.image;
+    const pctx = this.parentCtx.image;
+    const { images, videos } = this._splitMediaRefs(this.refImages.image);
     const btn = $('pgImgRunBtn');
     const box = $('pgImgResult');
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
@@ -401,8 +609,12 @@ const Dashboard = {
     try {
       const payload = { prompt, model: 'muse-image', async: true };
       if (ratio) payload.aspect_ratio = ratio;
-      if (ref && ref.dataUrl) payload.images = [ref.dataUrl];
-      const endpoint = (ref && ref.dataUrl) ? '/v1/images/edits' : '/v1/images/tasks';
+      if (images.length) payload.images = images;
+      if (videos.length) payload.videos = videos;
+      if (pctx && pctx.taskId) payload.parent_task_id = pctx.taskId;
+      else if (pctx && pctx.filename) payload.parent_media = pctx.filename;
+      if (pctx && pctx.threadId) payload.thread_id = pctx.threadId;
+      const endpoint = (images.length || videos.length || (pctx && (pctx.taskId || pctx.filename))) ? '/v1/images/edits' : '/v1/images/tasks';
       const task = await api(endpoint, { method: 'POST', body: JSON.stringify(payload) });
       const tid = task.task_id || task.id;
       toast(`✓ 生图任务已入队 (${tid})`, 'ok');
@@ -416,16 +628,36 @@ const Dashboard = {
 
   async runVideo() {
     const prompt = ($('pgVidPrompt')?.value || '').trim();
-    if (!prompt) return toast('请输入视频生成提示词', 'warn');
-    const ref = this.refImages.video;
+    if (!prompt) return toast('请输入视频生成或修改提示词', 'warn');
+    const pctx = this.parentCtx.video;
+    const editMode = $('pgVidEditMode')?.value || 'auto';
+    const ratio = $('pgVidRatio')?.value || '';
+    const dur = Number($('pgVidDur')?.value || 0);
+    const autoConcat = Boolean($('pgVidAutoConcat')?.checked);
+    const { images, videos } = this._splitMediaRefs(this.refImages.video);
     const btn = $('pgVidRunBtn');
     const box = $('pgVidResult');
     if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
-    if (box) { box.hidden = false; box.innerHTML = '<div class="hint" style="margin:0">正在提交视频生成任务…</div>'; }
+    if (box) { box.hidden = false; box.innerHTML = '<div class="hint" style="margin:0">正在提交视频任务（支持跨号安全去元数据接力）…</div>'; }
 
     try {
-      const payload = { prompt, model: 'muse-video' };
-      if (ref && ref.dataUrl) payload.images = [ref.dataUrl];
+      const payload = { prompt, model: 'muse-video', edit_mode: editMode, auto_concat: autoConcat };
+      if (ratio) payload.aspect_ratio = ratio;
+      if (dur > 0) payload.duration = dur;
+      if (pctx && (pctx.taskId || pctx.filename)) {
+        if (pctx.taskId) payload.parent_task_id = pctx.taskId;
+        if (pctx.filename) payload.parent_media = pctx.filename;
+        if (pctx.threadId) payload.thread_id = pctx.threadId;
+        if (editMode !== 'extend_last_frame') {
+          if (images.length) payload.images = images;
+          if (videos.length) payload.videos = videos;
+        } else if (images.length) {
+          payload.images = images;
+        }
+      } else {
+        if (images.length) payload.images = images;
+        if (videos.length) payload.videos = videos;
+      }
       const task = await api('/v1/videos', { method: 'POST', body: JSON.stringify(payload) });
       const tid = task.task_id || task.id;
       toast(`✓ 视频任务已入队 (${tid})`, 'ok');
@@ -437,41 +669,164 @@ const Dashboard = {
     }
   },
 
+  continueFromOutput(kind, taskId, threadId, filename, editMode = 'auto') {
+    const url = '/v1/media/' + encodeURIComponent(filename);
+    const isVideo = kind === 'video';
+    this.setPgMode(kind);
+    if (kind === 'video' && $('pgVidEditMode')) {
+      $('pgVidEditMode').value = editMode || 'video_edit';
+    }
+    this.parentCtx[kind] = {
+      taskId: taskId || '',
+      threadId: threadId || '',
+      filename,
+      label: filename,
+      url,
+      isVideo,
+    };
+    this.renderParentChip(kind);
+    if (kind === 'video' && editMode === 'extend_last_frame') {
+      this.refImages.video = [];
+      this.renderRefPreview('video');
+      if ($('pgVidPrompt')) { $('pgVidPrompt').value = ''; $('pgVidPrompt').focus(); }
+      toast('✓ 已锁定为尾帧续拍模式：填写下一段动作即可自动无缝续拍并拼接', 'ok');
+    } else {
+      this.refImages[kind] = [{ name: filename, dataUrl: url, mediaRef: `media://${filename}`, isVideo }];
+      this.renderRefPreview(kind);
+      const inp = $(kind === 'video' ? 'pgVidPrompt' : 'pgImgPrompt');
+      if (inp) { inp.value = ''; inp.focus(); }
+      toast(`✓ 已锁定 ${filename} 为上一版，直接输入修改指令即可继续迭代`, 'ok');
+    }
+  },
+
+  renderTimeline(kind) {
+    const box = $(kind === 'video' ? 'pgVidTimeline' : 'pgImgTimeline');
+    if (!box) return;
+    const list = this.timelines[kind] || [];
+    if (!list.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    const canConcat = kind === 'video' && list.length >= 2;
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+        <span style="font-size:12px;font-weight:700">🕘 连续创作版本时间线（共 ${list.length} 版 · 点击任意版本继续修改/分叉）</span>
+        ${canConcat ? `<button type="button" class="btn-primary btn-xs" onclick="Dashboard.concatVideoTimeline()">🎞 一键离线合并全部 ${list.length} 段成片</button>` : ''}
+      </div>
+      <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px">
+        ${list.map((it, i) => `
+          <div class="preview-item" style="min-width:155px;max-width:175px;flex:0 0 auto;padding:6px;cursor:pointer" onclick="Dashboard.continueFromOutput('${kind}', ${escJsAttr(it.taskId)}, ${escJsAttr(it.threadId)}, ${escJsAttr(it.filename)}, '${kind === 'video' ? 'video_edit' : 'auto'}')">
+            <div style="font-size:11px;font-weight:700;margin-bottom:4px;display:flex;justify-content:space-between">
+              <span>v${it.version || (i + 1)}</span>
+              <span class="text-muted">${esc(it.editMode || '生成')}</span>
+            </div>
+            ${kind === 'video'
+              ? `<video src="${esc(it.url)}" muted style="width:100%;height:76px;object-fit:cover;border-radius:6px;background:#0f172a"></video>`
+              : `<img src="${esc(it.url)}" alt="" style="width:100%;height:76px;object-fit:cover;border-radius:6px">`}
+            <div class="text-muted" style="font-size:10.5px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.prompt || '')}">${esc(it.prompt || it.filename)}</div>
+          </div>`).join('')}
+      </div>`;
+  },
+
+  async concatVideoTimeline() {
+    const clips = (this.timelines.video || []).map(x => x.filename).filter(Boolean);
+    if (clips.length < 2) return toast('至少需要 2 段视频才能合并', 'warn');
+    toast(`正在离线无缝合并 ${clips.length} 段视频…`);
+    try {
+      const r = await api('/admin/media/concat', {
+        method: 'POST',
+        body: JSON.stringify({ names: clips }),
+      });
+      const box = $('pgVidResult');
+      if (box) {
+        box.hidden = false;
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+            <span class="badge ok">🎞 已合并 ${clips.length} 段完整成片（离线合成，零上游请求）</span>
+            <a class="btn-primary btn-xs" href="${esc(r.url)}" download="${esc(r.filename)}" style="text-decoration:none">下载完整成片</a>
+          </div>
+          <video src="${esc(r.url)}" controls autoplay></video>`;
+      }
+      toast('✓ 完整成片已合成并存入媒体库', 'ok');
+    } catch (e) {
+      toast('视频合并失败：' + e.message, 'bad');
+    }
+  },
+
   pollPlaygroundTask(kind, tid, box, btn, resetText) {
-    if (this.pgPollTimer) clearInterval(this.pgPollTimer);
+    const lane = kind === 'video' ? 'video' : 'image';
+    if (this.pgPollTimers[lane]) {
+      clearTimeout(this.pgPollTimers[lane]);
+      this.pgPollTimers[lane] = null;
+    }
     const pollUrl = kind === 'video' ? `/v1/videos/${tid}` : `/v1/images/tasks/${tid}`;
+    let stopped = false;
     const tick = async () => {
+      if (stopped) return;
       try {
         const st = await api(pollUrl);
         const pct = st.progress ?? 10;
         if (st.status === 'completed') {
-          clearInterval(this.pgPollTimer);
-          this.pgPollTimer = null;
+          stopped = true;
+          this.pgPollTimers[lane] = null;
           if (btn) { btn.disabled = false; btn.textContent = resetText; }
           const url = st.url || (st.data && st.data[0] && st.data[0].url) || (st.video && st.video.url) || '';
           const fname = (st.result && st.result.filename) || '';
           const localUrl = fname ? ('/v1/media/' + encodeURIComponent(fname)) : url;
+          const mergedUrl = st.merged_url || (st.result && st.result.merged_url) || '';
+          const mergedFname = (st.result && st.result.merged_filename) || '';
+          const threadId = st.thread_id || (st.result && st.result.thread_id) || '';
+          const version = st.version || (st.result && st.result.version) || (this.timelines[kind].length + 1);
+
+          if (fname && !this.timelines[kind].some(x => x.taskId === tid)) {
+            this.timelines[kind].push({
+              version,
+              taskId: tid,
+              threadId,
+              filename: fname,
+              url: localUrl,
+              mergedUrl,
+              prompt: st.prompt || '',
+              editMode: st.edit_mode || (st.result && st.result.edit_mode) || '',
+            });
+            this.renderTimeline(kind);
+          }
+
           if (box) {
+            const continueBtns = kind === 'video' && fname
+              ? `<button type="button" class="btn-primary btn-xs" onclick="Dashboard.continueFromOutput('video', ${escJsAttr(tid)}, ${escJsAttr(threadId)}, ${escJsAttr(fname)}, 'video_edit')">✏️ 修改此视频</button>
+                 <button type="button" class="btn-primary btn-xs" onclick="Dashboard.continueFromOutput('video', ${escJsAttr(tid)}, ${escJsAttr(threadId)}, ${escJsAttr(fname)}, 'extend_last_frame')">⏭ 尾帧续拍下一段</button>
+                 <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.extractVideoFrameToPlayground(${escJsAttr(fname)}, 'image')">🖼 抽尾帧改图</button>`
+              : (fname
+                ? `<button type="button" class="btn-primary btn-xs" onclick="Dashboard.continueFromOutput('image', ${escJsAttr(tid)}, ${escJsAttr(threadId)}, ${escJsAttr(fname)}, 'auto')">✏️ 在此图继续修改</button>
+                   <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.openPlaygroundWithRef('video', ${escJsAttr(localUrl)}, ${escJsAttr(fname)}, { mediaName: ${escJsAttr(fname)} })">🎬 转动态视频</button>`
+                : '');
             box.innerHTML = `
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
-                <span class="badge ok">✓ 生成完成${st.elapsed ? ` · ${Number(st.elapsed).toFixed(1)}s` : ''}</span>
-                <div style="display:flex;gap:6px">
+                <span class="badge ok">✓ v${version} 生成完成${st.elapsed ? ` · ${Number(st.elapsed).toFixed(1)}s` : ''}</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${continueBtns}
                   ${localUrl ? `<a class="btn-ghost btn-xs" href="${esc(localUrl)}" download="${esc(fname || 'muse-output')}" style="text-decoration:none">下载</a>` : ''}
-                  <button type="button" class="btn-ghost btn-xs" onclick="goPage('media')">去媒体库查看</button>
+                  ${mergedUrl ? `<a class="btn-ghost btn-xs" href="${esc(mergedUrl)}" download="${esc(mergedFname || 'muse-merged.mp4')}" style="text-decoration:none">🎞 下载拼接成片</a>` : ''}
+                  <button type="button" class="btn-ghost btn-xs" onclick="goPage('media')">媒体库</button>
                 </div>
               </div>
               ${kind === 'video'
-                ? `<video src="${esc(localUrl)}" controls autoplay></video>`
+                ? `<video src="${esc(mergedUrl || localUrl)}" controls autoplay></video>${mergedUrl ? '<div class="text-muted mt-1" style="font-size:11px">当前播放为自动拼接后的完整长视频（上方可分别下载单段或成片）</div>' : ''}`
                 : `<img src="${esc(localUrl)}" alt="生成结果">`}`;
           }
-          toast('✓ 生成完成，已自动存入媒体库', 'ok');
+          toast('✓ 生成完成，可直接点击继续修改或尾帧续拍', 'ok');
           this.load();
+          return;
         } else if (st.status === 'failed' || st.status === 'interrupted') {
-          clearInterval(this.pgPollTimer);
-          this.pgPollTimer = null;
+          stopped = true;
+          this.pgPollTimers[lane] = null;
           if (btn) { btn.disabled = false; btn.textContent = resetText; }
           if (box) box.innerHTML = `<div class="hint" style="margin:0;color:var(--danger)">生成失败：${esc(st.error || st.status)}</div>`;
           toast('任务失败：' + (st.error || st.status), 'bad');
+          return;
         } else if (box) {
           box.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:6px">
@@ -480,14 +835,15 @@ const Dashboard = {
             </div>
             <div class="task-progress"><div class="task-progress-fill" style="width:${pct}%"></div></div>`;
         }
+        if (!stopped) this.pgPollTimers[lane] = setTimeout(tick, 2500);
       } catch (e) {
-        clearInterval(this.pgPollTimer);
-        this.pgPollTimer = null;
+        stopped = true;
+        this.pgPollTimers[lane] = null;
         if (btn) { btn.disabled = false; btn.textContent = resetText; }
+        if (box) box.innerHTML = `<div class="hint" style="margin:0;color:var(--danger)">轮询任务状态中断：${esc(e.message || '网络异常')}</div>`;
       }
     };
     tick();
-    this.pgPollTimer = setInterval(tick, 2500);
   },
 
   renderActiveSelect() {

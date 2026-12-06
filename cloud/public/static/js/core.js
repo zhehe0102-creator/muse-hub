@@ -163,6 +163,42 @@ function escJsAttr(s) {
   return esc(JSON.stringify(String(s == null ? '' : s)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'));
 }
 
+/** 仅放行 http/https URL，阻断 javascript:/data: 协议 XSS 注入 */
+function safeHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+  } catch (e) {}
+  return '';
+}
+
+/** 兼容 Safari / macOS WKWebView 的 Blob 文件下载（延迟释放 ObjectURL） */
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'download';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 10000);
+}
+
+/** 通知桌面端同步清理对应账号的工作台沙盒会话 */
+function notifyDesktopAccountSession(action, accountIds) {
+  const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.museDesktop;
+  if (!bridge) return;
+  const list = Array.isArray(accountIds) ? accountIds : [accountIds];
+  list.filter(Boolean).forEach(aid => {
+    try { bridge.postMessage({ action, account_id: String(aid) }); } catch (e) {}
+  });
+}
+
 function fmtTime(ts) {
   if (!ts) return '—';
   const d = new Date(ts * 1000);
@@ -193,7 +229,7 @@ function reloadActiveViews() {
 }
 
 /* ===== Modal ===== */
-function openModal({ title, body, footer, wide = false, onMount }) {
+function openModal({ title, body, footer, wide = false, onMount, onClose }) {
   const root = $('modalRoot');
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
@@ -216,8 +252,16 @@ function openModal({ title, body, footer, wide = false, onMount }) {
     closed = true;
     overlay.remove();
     document.removeEventListener('keydown', onEsc);
+    if (typeof onClose === 'function') {
+      try { onClose(); } catch (e) {}
+    }
   };
-  const onEsc = (e) => { if (e.key === 'Escape') close(); };
+  const onEsc = (e) => {
+    if (e.key !== 'Escape') return;
+    const overlays = document.querySelectorAll('.modal-overlay');
+    if (overlays.length && overlays[overlays.length - 1] !== overlay) return;
+    close();
+  };
   overlay.querySelector('[data-close]').onclick = close;
   overlay.onclick = (e) => { if (e.target === overlay) close(); };
   document.addEventListener('keydown', onEsc);
@@ -228,16 +272,23 @@ function openModal({ title, body, footer, wide = false, onMount }) {
 
 function confirmDialog(msg, { title = '确认', danger = false } = {}) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     openModal({
       title,
-      body: `<div class="hint" style="font-size:13.5px">${esc(msg)}</div>`,
+      body: `<div class="hint" style="font-size:13.5px;white-space:pre-line">${esc(msg)}</div>`,
       footer: `
         <button class="btn-ghost" data-no>取消</button>
         <button class="${danger ? 'btn-danger' : 'btn-primary'}" data-yes>确定</button>`,
       onMount(overlay, closeFn) {
-        overlay.querySelector('[data-no]').onclick = () => { closeFn(); resolve(false); };
-        overlay.querySelector('[data-yes]').onclick = () => { closeFn(); resolve(true); };
+        overlay.querySelector('[data-no]').onclick = () => { finish(false); closeFn(); };
+        overlay.querySelector('[data-yes]').onclick = () => { finish(true); closeFn(); };
       },
+      onClose() { finish(false); },
     });
   });
 }
@@ -327,7 +378,7 @@ const QuickLogin = {
                   ${c.password ? `<button type="button" class="btn-ghost btn-xs" id="qlCopyPass">复制密码</button>` : ''}
                   ${c.totp_secret ? `<button type="button" class="btn-primary btn-xs" id="qlCopyTotp">复制最新 2FA 码</button>` : ''}
                   ${c.verify_url ? `<button type="button" class="btn-primary btn-xs" id="qlFetchOtp">一键收码</button>` : ''}
-                  ${c.verify_url ? `<a class="btn-ghost btn-xs" href="${esc(c.verify_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">收码链接 ↗</a>` : ''}
+                  ${safeHttpUrl(c.verify_url) ? `<a class="btn-ghost btn-xs" href="${esc(safeHttpUrl(c.verify_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">收码链接 ↗</a>` : ''}
                 </div>
               </div>
               <div id="qlAutofillRow" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-light)" hidden>
@@ -394,13 +445,7 @@ const QuickLogin = {
           }).catch(() => {});
         }
 
-        cancelBtn.onclick = async () => {
-          stopPolling();
-          if (activeLoginId) {
-            try { await api(`/admin/accounts/quick-login/${activeLoginId}/cancel`, { method: 'POST' }); } catch (e) {}
-          }
-          closeFn();
-        };
+        cancelBtn.onclick = () => closeFn();
 
         startBtn.onclick = async () => {
           const keepOpenEl = ov.querySelector('#qlKeepOpen');
@@ -463,6 +508,14 @@ const QuickLogin = {
           }
         };
       },
+      onClose() {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (activeLoginId) {
+          const lid = activeLoginId;
+          activeLoginId = null;
+          api(`/admin/accounts/quick-login/${lid}/cancel`, { method: 'POST' }).catch(() => {});
+        }
+      },
     });
   },
 };
@@ -493,6 +546,9 @@ function goPage(name) {
   if (State.page === 'tasks' && name !== 'tasks' && typeof Tasks !== 'undefined') {
     Tasks.stopPolling();
   }
+  if (State.page === 'canvas' && name !== 'canvas' && typeof Canvas !== 'undefined') {
+    Canvas.onLeave();
+  }
   State.page = name;
   $$('.side-nav-item[data-page]').forEach(b => {
     b.classList.toggle('active', b.dataset.page === name);
@@ -502,6 +558,7 @@ function goPage(name) {
   if (mc) mc.scrollTop = 0;
 
   if (name === 'dashboard') Dashboard.load();
+  if (name === 'canvas' && typeof Canvas !== 'undefined') Canvas.load();
   if (name === 'accounts') Accounts.load();
   if (name === 'import' && typeof Import !== 'undefined') Import.onShow();
   if (name === 'tasks') Tasks.load();

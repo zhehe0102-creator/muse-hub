@@ -42,6 +42,7 @@ import random
 import re
 import shutil
 import queue
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -52,7 +53,8 @@ from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
-from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
+from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
+from starlette.background import BackgroundTask
 
 from browser_profiles import BrowserProfileManager, GuiUnavailableError, has_gui_environment
 from card_parser import extract_otp_codes, generate_totp, normalize_totp_secret, parse_account_cards
@@ -77,6 +79,16 @@ from proxy import expand_proxy_template, normalize_server, request_proxy_context
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 from vault_crypto import decrypt_vault, encrypt_vault
+from media_continuity import (
+    concat_video_clips,
+    extract_video_frame,
+    load_local_media_as_data_url,
+    resolve_safe_media_path,
+    safe_media_filename,
+    strip_media_metadata_bytes,
+)
+from thread_store import ThreadStore, build_natural_chat_prompt
+from canvas_store import CanvasStore
 
 import sys
 log = logging.getLogger("muse2api")
@@ -148,7 +160,7 @@ _origins = [o.strip() for o in (CFG.cors_origins or "").split(",") if o.strip()]
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 app.add_middleware(CORSMiddleware,
-                   allow_origins=["*"],
+                   allow_origins=_origins if _origins else ["*"],
                    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                    allow_headers=["*"],
                    expose_headers=["X-Muse2api-Usage", "Content-Disposition", "X-Request-Id", "ETag"],
@@ -167,7 +179,20 @@ try:
             exclude_content_types=("text/event-stream",),
         )
     else:
-        app.add_middleware(_GZipMiddleware, minimum_size=1024, compresslevel=6)
+        class _SSEAwareGZipMiddleware:
+            def __init__(self, asgi_app, minimum_size: int = 1024, compresslevel: int = 6):
+                self._app = asgi_app
+                self._gzip = _GZipMiddleware(asgi_app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+            async def __call__(self, scope, receive, send):
+                if scope.get("type") == "http":
+                    path = scope.get("path") or ""
+                    if path.startswith(("/v1/chat/completions", "/v1/responses")):
+                        await self._app(scope, receive, send)
+                        return
+                await self._gzip(scope, receive, send)
+
+        app.add_middleware(_SSEAwareGZipMiddleware, minimum_size=1024, compresslevel=6)
 except Exception:  # noqa: BLE001
     pass
 
@@ -186,6 +211,8 @@ def _resolve_effective_proxy(account: dict | None, raw_proxy: dict | None = None
 
 
 store = Store(CFG)
+threads = ThreadStore(os.path.join(CFG.data_dir, "threads.json"))
+canvases = CanvasStore(os.path.join(CFG.data_dir, "canvases.json"))
 engine = MuseEngine(CFG)
 engine.proxy_resolver = lambda aid: _resolve_effective_proxy(store.get_account(aid))
 engine.fingerprint_resolver = lambda aid: store.ensure_account_fingerprint(aid)
@@ -619,12 +646,34 @@ def _check_auth_rate_limit(ip: str):
             raise HTTPException(429, f"认证失败次数过多，该 IP 已触发安全保护，请约 {mins} 分钟后再试")
 
 
+def _prune_auth_maps_locked(now: float):
+    """清理过期的鉴权失败与封禁条目，并限制最大表容量防止公网扫描打爆内存。"""
+    cutoff = now - _AUTH_FAIL_WINDOW
+    for k in list(_AUTH_BLOCKED_UNTIL.keys()):
+        if _AUTH_BLOCKED_UNTIL.get(k, 0.0) <= now:
+            _AUTH_BLOCKED_UNTIL.pop(k, None)
+    for k in list(_AUTH_FAILS.keys()):
+        fresh = [t for t in (_AUTH_FAILS.get(k) or []) if t >= cutoff]
+        if fresh:
+            _AUTH_FAILS[k] = fresh
+        else:
+            _AUTH_FAILS.pop(k, None)
+    if len(_AUTH_FAILS) > 4096:
+        for k in list(_AUTH_FAILS.keys())[:len(_AUTH_FAILS) - 2048]:
+            _AUTH_FAILS.pop(k, None)
+    if len(_AUTH_BLOCKED_UNTIL) > 4096:
+        for k in list(_AUTH_BLOCKED_UNTIL.keys())[:len(_AUTH_BLOCKED_UNTIL) - 2048]:
+            _AUTH_BLOCKED_UNTIL.pop(k, None)
+
+
 def _record_auth_failure(ip: str):
     if _is_loopback_ip(ip):
         return
     now = time.monotonic()
     cutoff = now - _AUTH_FAIL_WINDOW
     with _AUTH_FAIL_LOCK:
+        if len(_AUTH_FAILS) > 1024 or len(_AUTH_BLOCKED_UNTIL) > 1024:
+            _prune_auth_maps_locked(now)
         hist = [t for t in (_AUTH_FAILS.get(ip) or []) if t >= cutoff]
         hist.append(now)
         _AUTH_FAILS[ip] = hist
@@ -690,8 +739,56 @@ _ALERT_DEDUP_LOCK = threading.Lock()
 _ALERT_LAST_SENT: dict[str, float] = {}
 
 
+def _assert_public_http_url(raw_url: str, *, label: str = "目标地址") -> str:
+    """校验 HTTP/HTTPS 外联地址并阻断本机/私网/云元数据 IP，防止回显或盲打 SSRF。"""
+    import socket as _sock
+    url = str(raw_url or "").strip()
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"{label}必须是有效的 http:// 或 https:// 地址")
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError(f"{label}不允许访问本机或内网主机")
+    try:
+        infos = _sock.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=_sock.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"{label}域名解析失败: {exc}") from None
+    if not infos:
+        raise ValueError(f"{label}无法解析有效公网地址")
+    for _, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local
+                or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified):
+            raise ValueError(f"{label}解析到非公网地址 ({ip_str})，已出于安全拦截")
+    return url
+
+
+def _safe_public_request(method: str, url: str, *, label: str = "外联地址", max_redirects: int = 3, **kwargs):
+    """逐跳校验重定向目标均为公网 IP 的安全 HTTP 请求。"""
+    import requests
+    cur_url = _assert_public_http_url(url, label=label)
+    req_kwargs = dict(kwargs)
+    req_kwargs["allow_redirects"] = False
+    for _ in range(max_redirects + 1):
+        resp = requests.request(method, cur_url, **req_kwargs)
+        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+            next_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+            cur_url = _assert_public_http_url(next_url, label=label)
+            if resp.status_code == 303:
+                method = "GET"
+                req_kwargs.pop("json", None)
+                req_kwargs.pop("data", None)
+            continue
+        return resp
+    raise ValueError(f"{label}重定向次数过多")
+
+
 def _send_alert_sync(title: str, body: str, force: bool = False) -> dict:
-    """按配置向 Bark / Telegram / Webhook 发送通知，返回各通道投递结果。"""
+    """按配置向 Bark / Telegram / Webhook 发送通知，返回各通道投递结果（内置 SSRF 与 Token 校验）。"""
     import requests
     from urllib.parse import quote
 
@@ -707,27 +804,33 @@ def _send_alert_sync(title: str, body: str, force: bool = False) -> dict:
 
     if bark and bark.startswith(("http://", "https://")):
         try:
-            r = requests.post(
-                bark,
+            r = _safe_public_request(
+                "POST", bark, label="Bark 推送地址",
                 json={"title": title[:80], "body": body[:600], "group": "MuseHub"},
                 timeout=8,
             )
             if r.status_code >= 400:
-                r = requests.get(f"{bark}/{quote(title[:60])}/{quote(body[:300])}", timeout=8)
+                r = _safe_public_request(
+                    "GET", f"{bark}/{quote(title[:60])}/{quote(body[:300])}",
+                    label="Bark 推送地址", timeout=8,
+                )
             results["bark"] = "ok" if r.status_code < 400 else f"HTTP {r.status_code}"
         except Exception as exc:  # noqa: BLE001
             results["bark"] = f"失败: {str(exc)[:80]}"
 
     if tg_token and tg_chat:
-        try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{tg_token}/sendMessage",
-                json={"chat_id": tg_chat, "text": f"【{title}】\n{body}"[:3500]},
-                timeout=10,
-            )
-            results["telegram"] = "ok" if r.status_code < 400 else f"HTTP {r.status_code}"
-        except Exception as exc:  # noqa: BLE001
-            results["telegram"] = f"失败: {str(exc)[:80]}"
+        if not re.match(r"^\d+:[A-Za-z0-9_-]{20,}$", tg_token):
+            results["telegram"] = "失败: Bot Token 格式无效"
+        else:
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                    json={"chat_id": tg_chat, "text": f"【{title}】\n{body}"[:3500]},
+                    timeout=10, allow_redirects=False,
+                )
+                results["telegram"] = "ok" if r.status_code < 400 else f"HTTP {r.status_code}"
+            except Exception as exc:  # noqa: BLE001
+                results["telegram"] = f"失败: {str(exc)[:80]}"
 
     if webhook and webhook.startswith(("http://", "https://")):
         try:
@@ -740,7 +843,7 @@ def _send_alert_sync(title: str, body: str, force: bool = False) -> dict:
                 "body": body,
                 "source": "muse-hub",
             }
-            r = requests.post(webhook, json=payload, timeout=10)
+            r = _safe_public_request("POST", webhook, label="Webhook 地址", json=payload, timeout=10)
             results["webhook"] = "ok" if r.status_code < 400 else f"HTTP {r.status_code}"
         except Exception as exc:  # noqa: BLE001
             results["webhook"] = f"失败: {str(exc)[:80]}"
@@ -934,7 +1037,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
-                     used_account_ref: list[str] | None = None):
+                     used_account_ref: list[str] | None = None,
+                     reference_images: list[str] | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -990,12 +1094,19 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     leased_id = cur_id
                     cur_cookies = alt["cookies"]
                     cur_exp = alt.get("cookies_exp")
+                    # 跨号重试前施加自然随机抖动，防止同出口短时间连发触发关联风控
+                    time.sleep(random.uniform(1.8, 3.6))
                     _apply_human_pace(cur_id)
                     log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
                 elif cur_id:
-                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout, enforce_api_policy=True)
-                    leased_id = cur_id
-                    store.record_account_use(cur_id)
+                    try:
+                        ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout, enforce_api_policy=True)
+                        leased_id = cur_id
+                        store.record_account_use(cur_id)
+                    except Exception as acq_exc:
+                        last_exc = acq_exc
+                        log.warning("【对话首号获取失败】账号 %s 不可用，尝试自动切号重试: %s", cur_id, acq_exc)
+                        continue
 
                 yielded = False
                 try:
@@ -1009,10 +1120,10 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         return
 
                     # 优先走 Muse 原生 Noise_XX + Protobuf 直连通道（0 浏览器启动，低延迟低内存）；
-                    # 遇 CVM / 握手异常 / 首字前断开则无感回退至现有无头 Chromium CDP 引擎。
+                    # 若本轮携带图片/视频附件，或遇 CVM / 握手异常 / 首字前断开，则无缝走 CDP 多模态通道。
                     used_native = False
                     ab_cfg = store.get_antiban_config()
-                    if NATIVE_PROTOCOL_AVAILABLE and ab_cfg.get("native_protocol_chat", True):
+                    if not reference_images and NATIVE_PROTOCOL_AVAILABLE and ab_cfg.get("native_protocol_chat", True):
                         eff_proxy = _account_proxy(store.get_account(cur_id) or {}) if cur_id else None
                         try:
                             for chunk in chat_stream_native(
@@ -1040,7 +1151,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     engine.start()
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
-                        account_id=cur_id, stop_event=stop_event
+                        account_id=cur_id, stop_event=stop_event,
+                        reference_images=reference_images,
                     ):
                         yielded = True
                         if not _put_safe(("data", chunk)):
@@ -1063,6 +1175,11 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     last_exc = exc
                     try:
                         engine.reset_thread()
+                    except Exception:
+                        pass
+                    try:
+                        engine.close_current_page()
+                        _clear_account_proxy()
                     except Exception:
                         pass
                     if yielded:
@@ -1119,6 +1236,10 @@ class ImageRequest(BaseModel):
     audios: list | None = None
     files: list | None = None
     reference_image: str | None = None
+    parent_task_id: str | None = None
+    parent_media: str | None = None
+    thread_id: str | None = None
+    account_id: str | None = None
     async_: bool = Field(False, alias="async")
 
 
@@ -1129,7 +1250,7 @@ class VideoRequest(BaseModel):
     size: str | None = None
     aspect_ratio: str | None = None
     resolution: str | None = None
-    timeout: int | None = None
+    timeout: int | None = Field(default=None, ge=1, le=1800)
     extra: str | None = None
     image: Any = None
     images: list | None = None
@@ -1138,6 +1259,12 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    parent_task_id: str | None = None
+    parent_media: str | None = None
+    thread_id: str | None = None
+    account_id: str | None = None
+    edit_mode: str = "auto"           # auto | video_edit | extend_last_frame | keyframe_edit
+    auto_concat: bool = False         # extend_last_frame 完成后自动与父视频离线无缝拼接
 
 
 class ChatMessage(BaseModel):
@@ -1159,8 +1286,11 @@ class ChatRequest(BaseModel):
     stream: bool = False
     temperature: float | None = None
     max_tokens: int | None = None
-    timeout: int | None = None
+    timeout: int | None = Field(default=None, ge=1, le=600)
     prompt: str | None = None       # 兼容把 prompt 直接放顶层的客户端
+    user: str | None = None
+    thread_id: str | None = None
+    previous_response_id: str | None = None
     # 下面这些声明出来只是为了「能读到」，muse.ai 端不做对应处理
     tools: list | None = None
     tool_choice: object | None = None
@@ -1175,9 +1305,12 @@ class ResponsesRequest(BaseModel):
     instructions: str | None = None
     stream: bool = False
     max_output_tokens: int | None = None
-    timeout: int | None = None
+    timeout: int | None = Field(default=None, ge=1, le=600)
     tools: list | None = None
     store: bool | None = None
+    user: str | None = None
+    thread_id: str | None = None
+    previous_response_id: str | None = None
 
 
 class AccountProxy(BaseModel):
@@ -1398,14 +1531,19 @@ def _reference_legend(kinds: list[str]) -> str:
     return "附件对照：" + "，".join(parts)
 
 def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
-    refs = _image_references(r)
-    has_ref = bool(refs)
-    kinds = kinds or ["image"] * len(refs)
+    if kinds is not None:
+        ref_count = len(kinds)
+        has_ref = ref_count > 0
+    else:
+        refs = _image_references(r)
+        ref_count = len(refs)
+        has_ref = ref_count > 0
+        kinds = ["image"] * ref_count
     if has_ref and any(k != "image" for k in kinds):
         parts = [f"基于我本次上传附带的参考素材（{_describe_kinds(kinds)}；{_reference_legend(kinds)}；"
                  f"只使用本次上传的这些附件，各附件的用途以下面的描述为准）"
                  f"进行生图/编辑，输出一张图片：{r.prompt.strip()}"]
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(r.prompt):
+    elif ref_count > 1 and _REFERENCE_TOKEN.search(r.prompt):
         parts = [f"基于我本次上传附带的参考图片（{_reference_legend(kinds)}）进行生图/编辑：{r.prompt.strip()}"]
     elif has_ref:
         parts = [f"基于我本次上传附带的参考图片进行生图/编辑：{r.prompt.strip()}"]
@@ -1636,22 +1774,27 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
     dur = r.duration or 6
-    refs = _video_references(r)
-    has_ref = bool(refs)
-    kinds = kinds or ["image"] * len(refs)
+    if kinds is not None:
+        ref_count = len(kinds)
+        has_ref = ref_count > 0
+    else:
+        refs = _video_references(r)
+        ref_count = len(refs)
+        has_ref = ref_count > 0
+        kinds = ["image"] * ref_count
     if any(k != "image" for k in kinds):
         # 不再默认「第一张图作起始画面」：实测会把模型拉回图片场景、忽略参考视频
         reference_instruction = (
             f"基于我本次上传的参考素材（{_describe_kinds(kinds)}）生成视频"
             f"（{_reference_legend(kinds)}；只使用本次上传的这些附件，严禁使用历史素材；"
             "各附件的用途以下面的描述为准）")
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
+    elif ref_count > 1 and _REFERENCE_TOKEN.search(user_prompt):
         reference_instruction = (
-            f"基于我本次上传的 {len(refs)} 张参考图片生成视频（{_reference_legend(kinds)}；"
+            f"基于我本次上传的 {ref_count} 张参考图片生成视频（{_reference_legend(kinds)}；"
             "各图片的用途以下面的描述为准，未说明时以第一张作为主要起始画面；严禁使用历史图片或其他图像）")
-    elif len(refs) > 1:
+    elif ref_count > 1:
         reference_instruction = (
-            f"基于我本次上传的 {len(refs)} 张参考图片生成视频（以第一张作为主要起始画面，"
+            f"基于我本次上传的 {ref_count} 张参考图片生成视频（以第一张作为主要起始画面，"
             "其余图片作为主体、场景与风格参考，严禁使用历史图片或其他图像）")
     else:
         reference_instruction = (
@@ -1975,10 +2118,41 @@ def _generation_callback(callback, *args):
             log.warning("Task metadata callback failed: %s", type(exc).__name__)
 
 
+def _idle_distinct_proxy_count() -> int:
+    """统计空闲且代理出口互不相同的可用账号数（防止视频过载并行竞速在同代理 IP 撞车）。"""
+    with ACCOUNT_POOL.cond:
+        busy = set(ACCOUNT_POOL.busy_accounts)
+    browser_excluded = _browser_mutex_excluded_ids()
+    keys: set[str] = set()
+    for a in store.accounts:
+        aid = a.get("id")
+        if not a.get("enabled", True) or not a.get("cookies") or not a.get("allow_api", True):
+            continue
+        if aid in busy or aid in browser_excluded:
+            continue
+        p = a.get("proxy") or {}
+        srv = (p.get("server") or "").strip().lower()
+        uname = (p.get("username") or "").strip()
+        if srv and any(tok in uname for tok in ("{account}", "{account_id}", "{email_user}")):
+            keys.add(f"tpl:{aid}")
+        elif srv:
+            keys.add(f"px:{srv}")
+        else:
+            keys.add("direct")
+    return len(keys)
+
+
+def _apply_cross_account_jitter(prev_aid: str | None, next_aid: str | None):
+    """当同一创作链/会话被迫从旧账号切换至新账号时，施加自然随机缓冲间隔（防短时间跨号连发关联）。"""
+    if prev_aid and next_aid and prev_aid != next_aid:
+        time.sleep(random.uniform(2.0, 4.2))
+
+
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
+                    preferred_account_id: str | None = None,
                     on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
@@ -1989,8 +2163,9 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     _generation_callback(on_queue, queued)
     if not acquired:
         raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
-    if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
-            and _idle_account_count() >= 2 and GEN_LOCK.acquire(blocking=False)):
+    # 防封加固：并行竞速仅在存在 >=2 个不同代理出口 IP 的空闲账号时触发，严禁同代理 IP 并行双开
+    if (kind == "video" and not account_id and not preferred_account_id and VIDEO_HEDGE and _overload_recent()
+            and _idle_distinct_proxy_count() >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
         return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
                                       reference_images, on_acquired, on_account, on_queue,
@@ -1998,6 +2173,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     try:
         return _run_generation_locked(prompt, kind, timeout, account_id,
                                       on_progress, reference_image, reference_images,
+                                      preferred_account_id=preferred_account_id,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
                                       queued=queued, queue_timeout=queue_timeout)
@@ -2083,6 +2259,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
+                    preferred_account_id: str | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
                     stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
@@ -2106,7 +2283,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 deadline += waited
             _generation_callback(on_queue, queued)
 
-    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True)
+    cur_acc = lease(account_id=account_id, preferred_id=preferred_account_id, rotate=True)
+    if preferred_account_id and cur_acc and cur_acc.get("id") != preferred_account_id:
+        _apply_cross_account_jitter(preferred_account_id, cur_acc.get("id"))
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
     last_exc = None
@@ -2270,14 +2449,29 @@ def _generic_upload_mime(mime: str) -> bool:
         "audio/m4a", "audio/x-flac", "audio/x-aac", "video/x-m4v")
 
 
-def _prepare_reference_images(images: list[str]) -> list[str]:
-    """Validate and snapshot all sources before a task is accepted."""
+def _prepare_reference_images(images: list[str], *, strip_meta: bool = True) -> list[str]:
+    """Validate and snapshot all sources before a task is accepted.
+
+    安全白名单支持 media://<name> 与同源 /v1/media/<name> 本地零拷贝读取，并在跨账号上传前剥离 EXIF/C2PA/MP4 元数据。
+    """
+    if len(images) > MAX_REFERENCE_IMAGES:
+        raise HTTPException(400, f"参考素材最多 {MAX_REFERENCE_IMAGES} 个（当前 {len(images)} 个）")
     prepared = []
     total_bytes = 0
+    pub_base = _public_base()
     for index, image in enumerate(images):
         try:
-            b64, mime = engine._normalize_image(image)
+            local_path, _fname = resolve_safe_media_path(image, CFG.media_dir, public_base=pub_base)
+            if local_path:
+                data_url = load_local_media_as_data_url(local_path, CFG.data_dir, strip_meta=strip_meta)
+                b64, mime = engine._normalize_image(data_url)
+            elif isinstance(image, str) and image.strip().startswith("media://"):
+                raise HTTPException(404, f"images[{index}]: 本地媒体文件不存在或已被删除 ({image.strip()[8:]})")
+            else:
+                b64, mime = engine._normalize_image(image)
             data = base64.b64decode(b64, validate=True)
+        except HTTPException:
+            raise
         except (RefImageSafetyError, MuseGenerationError, binascii.Error, ValueError) as exc:
             raise HTTPException(400, f"images[{index}]: {exc}") from exc
         total_bytes += len(data)
@@ -2288,17 +2482,98 @@ def _prepare_reference_images(images: list[str]) -> list[str]:
     return prepared
 
 
+def _resolve_parent_media_context(parent_task_id: str | None, thread_id: str | None,
+                                  parent_media: str | None = None) -> dict:
+    """解析父任务、父媒体文件或创作链中上一版产物（用于无感继续修改、尾帧续拍与同号优先调度）。"""
+    resolved_tid = threads.resolve_thread_id(thread_id=thread_id, parent_task_id=parent_task_id)
+    out = {
+        "thread_id": resolved_tid or (thread_id.strip()[:80] if thread_id and thread_id.strip() else ""),
+        "parent_task_id": (parent_task_id or "").strip(),
+        "filename": "",
+        "kind": "",
+        "prompt": "",
+        "aspect_ratio": "",
+        "duration": None,
+        "account_id": "",
+    }
+    if parent_task_id and parent_task_id.strip():
+        pt = store.get_task(parent_task_id.strip())
+        if pt and isinstance(pt.get("result"), dict) and pt["result"].get("filename"):
+            out["filename"] = pt["result"]["filename"]
+            out["kind"] = pt["result"].get("kind") or pt.get("kind") or ""
+            out["prompt"] = pt.get("prompt") or ""
+            out["account_id"] = pt.get("account") or ""
+            if pt.get("thread_id") and not out["thread_id"]:
+                out["thread_id"] = pt["thread_id"]
+        th_hit, ver_hit = threads.find_media_version_by_task(parent_task_id.strip())
+        if th_hit and not out["thread_id"]:
+            out["thread_id"] = th_hit["id"]
+        if ver_hit:
+            out["filename"] = out["filename"] or ver_hit.get("filename") or ""
+            out["kind"] = out["kind"] or ver_hit.get("kind") or ""
+            out["prompt"] = out["prompt"] or ver_hit.get("prompt") or ""
+            out["aspect_ratio"] = ver_hit.get("aspect_ratio") or ""
+            out["duration"] = ver_hit.get("duration")
+            out["account_id"] = out["account_id"] or ver_hit.get("account_id") or ""
+    elif resolved_tid:
+        th = threads.get(resolved_tid)
+        if th and (th.get("media_versions") or []):
+            last_v = th["media_versions"][-1]
+            out["parent_task_id"] = last_v.get("task_id") or ""
+            out["filename"] = last_v.get("filename") or ""
+            out["kind"] = last_v.get("kind") or ""
+            out["prompt"] = last_v.get("prompt") or ""
+            out["aspect_ratio"] = last_v.get("aspect_ratio") or ""
+            out["duration"] = last_v.get("duration")
+            out["account_id"] = last_v.get("account_id") or th.get("last_account_id") or ""
+
+    # 支持直接指定媒体库文件名（parent_media: "media://xxx.mp4" 或 "xxx.mp4"），兼容无 task_id 的历史媒体文件
+    if not out["filename"] and parent_media and str(parent_media).strip():
+        raw_pm = str(parent_media).strip()
+        pm_ref = raw_pm if raw_pm.startswith(("media://", "/v1/media/", "http://", "https://")) else f"media://{raw_pm}"
+        full_p, safe_fn = resolve_safe_media_path(pm_ref, CFG.media_dir, public_base=_public_base())
+        if not full_p or not safe_fn:
+            raise HTTPException(404, f"指定的父媒体文件不存在: {raw_pm}")
+        out["filename"] = safe_fn
+        out["kind"] = "video" if safe_fn.lower().endswith((".mp4", ".webm", ".mov")) else "image"
+    elif out["filename"]:
+        full_p, _ = resolve_safe_media_path(f"media://{out['filename']}", CFG.media_dir, public_base=_public_base())
+        if not full_p:
+            if parent_task_id and parent_task_id.strip():
+                raise HTTPException(404, f"父任务的媒体文件已不存在: {out['filename']}")
+            out["filename"] = ""
+    return out
+
+
+def _apply_parent_to_image_req(req: ImageRequest, raw_refs: list[str]) -> tuple[list[str], dict]:
+    """为图片修改自动挂载父产物与自然衔接上下文。"""
+    pctx = _resolve_parent_media_context(req.parent_task_id, req.thread_id, parent_media=req.parent_media)
+    refs = list(raw_refs)
+    if pctx["filename"] and not refs:
+        refs.append(f"media://{pctx['filename']}")
+    if pctx["aspect_ratio"] and not req.aspect_ratio and not req.size:
+        req.aspect_ratio = pctx["aspect_ratio"]
+    if pctx["prompt"] and pctx["filename"]:
+        prev_brief = pctx["prompt"].strip()[:180]
+        if prev_brief and prev_brief not in req.prompt:
+            req.extra = ((req.extra + "；") if req.extra else "") + f"保留上一版画面核心主体与整体风格（原画面：{prev_brief}），仅按本次说明精准调整"
+    return refs, pctx
+
+
 def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
-                 idempotency_key: str | None = None):
+                 idempotency_key: str | None = None, parent_ctx: dict | None = None):
     """Opt-in polling avoids reverse-proxy timeouts; no generation is repeated by polling."""
     if idempotency_key and len(idempotency_key) > 256:
         raise HTTPException(400, "Idempotency-Key too long")
+    pctx = parent_ctx or {}
+    th = threads.ensure_thread(pctx.get("thread_id") or req.thread_id, kind="media", title=req.prompt[:56])
+    thread_id = th["id"]
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
     request_hash = hashlib.sha256(json.dumps(
         {"request": req.model_dump(by_alias=True), "references": reference_images},
         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     with IMAGE_TASK_LOCK:
-        tasks = list(store.tasks.values())
+        tasks = store.tasks_snapshot()
         if key_hash:
             for existing in tasks:
                 if existing.get("image_request_key") == key_hash:
@@ -2306,6 +2581,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                         raise HTTPException(409, "Idempotency-Key reused with different request")
                     return JSONResponse(status_code=202, content={
                         "id": existing["id"], "task_id": existing["id"],
+                        "thread_id": existing.get("thread_id") or thread_id,
                         "object": "image.task", "status": existing["status"],
                         "progress": existing.get("progress", 0),
                         "created_at": existing["created_at"]})
@@ -2316,6 +2592,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         task = store.create_task("image", req.prompt)
         tid = task["id"]
         store.update_task(tid, api_prompt=prompt, size=req.size,
+                          thread_id=thread_id, parent_task_id=pctx.get("parent_task_id") or "",
                           response_format=req.response_format, progress=0, queue_elapsed=0.0,
                           image_request_key=key_hash, image_request_hash=request_hash)
 
@@ -2327,17 +2604,29 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         try:
             res, acc_id = _run_generation(
                 prompt, "image", req.timeout or CFG.image_timeout,
+                account_id=(req.account_id or None),
                 reference_images=reference_images,
+                preferred_account_id=(req.account_id or pctx.get("account_id") or None),
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error)
             # Store only media metadata, not large base64 payloads or reference credentials.
             fin = timing.finish()
+            u = media_url(res["filename"])
+            ver = threads.append_media_version(
+                thread_id, task_id=tid, kind="image",
+                filename=res["filename"], url=u, prompt=req.prompt,
+                parent_task_id=pctx.get("parent_task_id") or None,
+                edit_mode=("edit" if reference_images else "create"),
+                aspect_ratio=req.aspect_ratio or req.size or "",
+                account_id=acc_id or "",
+            )
             store.update_task(tid, status="completed", progress=100, account=acc_id,
+                              thread_id=thread_id, version=ver["version"],
                               **fin,
-                              url=media_url(res["filename"]),
+                              url=u,
                               result={**{k: res[k] for k in ("filename", "size", "kind")},
-                                      "url": media_url(res["filename"])})
+                                      "url": u, "thread_id": thread_id, "version": ver["version"]})
             _record_api_call("/v1/images/tasks", req.model or "muse-image", True,
                              float(fin.get("elapsed") or 0.0),
                              account_id=acc_id, prompt_preview=req.prompt)
@@ -2351,15 +2640,18 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
 
     threading.Thread(target=worker, daemon=True).start()
     return JSONResponse(status_code=202, content={
-        "id": tid, "task_id": tid, "object": "image.task", "status": "queued",
+        "id": tid, "task_id": tid, "thread_id": thread_id,
+        "parent_task_id": pctx.get("parent_task_id") or None,
+        "object": "image.task", "status": "queued",
         "progress": 0, "created_at": task["created_at"]})
 
 
 @app.post("/v1/images/tasks")
 def create_image_task(req: ImageRequest,
                       idempotency_key: str | None = Header(default=None), _=Depends(api_auth)):
-    refs = _prepare_reference_images(_image_references(req))
-    return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs, idempotency_key)
+    raw_refs, pctx = _apply_parent_to_image_req(req, _image_references(req))
+    refs = _prepare_reference_images(raw_refs)
+    return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs, idempotency_key, parent_ctx=pctx)
 
 
 @app.get("/v1/images/tasks/{task_id}")
@@ -2377,17 +2669,21 @@ def get_image_task(task_id: str, _=Depends(api_auth)):
 
 @app.post("/v1/images/generations")
 async def images_generations(req: ImageRequest, _=Depends(api_auth)):
-    ref_images = await asyncio.to_thread(
-        _prepare_reference_images, _image_references(req))
+    raw_refs, pctx = _apply_parent_to_image_req(req, _image_references(req))
+    ref_images = await asyncio.to_thread(_prepare_reference_images, raw_refs)
 
     prompt = build_image_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.image_timeout
     if req.async_:
-        return _queue_image(req, prompt, ref_images)
+        return _queue_image(req, prompt, ref_images, parent_ctx=pctx)
+    th = threads.ensure_thread(pctx.get("thread_id") or req.thread_id, kind="media", title=req.prompt[:56])
+    thread_id = th["id"]
     t0 = time.monotonic()
     try:
         res, acc_id = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+            _run_generation, prompt, "image", timeout,
+            reference_images=ref_images,
+            preferred_account_id=pctx.get("account_id") or None)
     except MuseAuthError as exc:
         _record_api_call("/v1/images/generations", req.model or "muse-image", False,
                          time.monotonic() - t0, prompt_preview=req.prompt, error=str(exc))
@@ -2399,18 +2695,36 @@ async def images_generations(req: ImageRequest, _=Depends(api_auth)):
     elapsed = round(time.monotonic() - t0, 2)
     _record_api_call("/v1/images/generations", req.model or "muse-image", True,
                      elapsed, account_id=acc_id, prompt_preview=req.prompt)
+    tid = ""
+    ver_num = 1
     try:
         t = store.create_task("image", req.prompt)
+        tid = t["id"]
+        u = media_url(res["filename"])
+        ver = threads.append_media_version(
+            thread_id, task_id=tid, kind="image",
+            filename=res["filename"], url=u, prompt=req.prompt,
+            parent_task_id=pctx.get("parent_task_id") or None,
+            edit_mode=("edit" if ref_images else "create"),
+            aspect_ratio=req.aspect_ratio or req.size or "",
+            account_id=acc_id or "",
+        )
+        ver_num = ver["version"]
         store.update_task(
-            t["id"], status="completed", progress=100, account=acc_id,
-            elapsed=elapsed, size=req.size, response_format=req.response_format,
-            api_prompt=prompt, url=media_url(res["filename"]),
+            tid, status="completed", progress=100, account=acc_id,
+            thread_id=thread_id, parent_task_id=pctx.get("parent_task_id") or "",
+            version=ver_num, elapsed=elapsed, size=req.size,
+            response_format=req.response_format, api_prompt=prompt, url=u,
             result={**{k: res[k] for k in ("filename", "size", "kind")},
-                    "url": media_url(res["filename"])},
+                    "url": u, "thread_id": thread_id, "version": ver_num},
         )
     except Exception:  # noqa: BLE001
         pass
-    return _image_response(req, res)
+    out = _image_response(req, res)
+    out["task_id"] = tid
+    out["thread_id"] = thread_id
+    out["version"] = ver_num
+    return out
 
 
 @app.post("/v1/images/edits")
@@ -2423,6 +2737,9 @@ async def images_edits(request: Request, _=Depends(api_auth)):
     aspect_ratio = None
     response_format = "url"
     timeout = None
+    parent_task_id = None
+    parent_media_in = None
+    thread_id_in = None
     ref_image_data: list[str] = []
     async_mode = False
 
@@ -2435,6 +2752,10 @@ async def images_edits(request: Request, _=Depends(api_auth)):
         size = form.get("size")
         aspect_ratio = form.get("aspect_ratio")
         response_format = form.get("response_format") or "url"
+        parent_task_id = form.get("parent_task_id")
+        parent_media_in = form.get("parent_media")
+        thread_id_in = form.get("thread_id")
+        account_id_in = form.get("account_id")
         timeout_val = form.get("timeout")
         if timeout_val:
             try:
@@ -2467,7 +2788,12 @@ async def images_edits(request: Request, _=Depends(api_auth)):
             else:
                 raise HTTPException(400, f"{name}[{index}] 不是有效素材引用")
     else:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "请求体必须是合法 JSON") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "JSON 请求体必须是对象")
         async_mode = body.get("async", False)
         prompt = body.get("prompt") or ""
         model = body.get("model") or "muse-image"
@@ -2475,6 +2801,10 @@ async def images_edits(request: Request, _=Depends(api_auth)):
         aspect_ratio = body.get("aspect_ratio")
         response_format = body.get("response_format") or "url"
         timeout = body.get("timeout")
+        parent_task_id = body.get("parent_task_id")
+        parent_media_in = body.get("parent_media")
+        thread_id_in = body.get("thread_id")
+        account_id_in = body.get("account_id")
         raw_images = body.get("images")
         if raw_images is not None and not isinstance(raw_images, list):
             raise HTTPException(400, "images 必须是数组")
@@ -2485,27 +2815,37 @@ async def images_edits(request: Request, _=Depends(api_auth)):
     if not prompt:
         prompt = "参考此图片并进行生图创作"
 
-    req_obj = ImageRequest(
-        prompt=prompt,
-        model=model,
-        size=size,
-        aspect_ratio=aspect_ratio,
-        response_format=response_format,
-        timeout=timeout,
-        images=ref_image_data,
-        **{"async": async_mode}
-    )
-    ref_image_data = await asyncio.to_thread(
-        _prepare_reference_images, ref_image_data)
+    try:
+        req_obj = ImageRequest(
+            prompt=prompt,
+            model=model,
+            size=size,
+            aspect_ratio=aspect_ratio,
+            response_format=response_format,
+            timeout=timeout,
+            images=ref_image_data,
+            parent_task_id=parent_task_id,
+            parent_media=parent_media_in,
+            thread_id=thread_id_in,
+            account_id=(str(account_id_in).strip() or None) if account_id_in else None,
+            **{"async": async_mode}
+        )
+    except ValidationError as exc:
+        raise HTTPException(422, f"请求参数校验失败: {exc.errors()[0].get('msg', '参数无效')}") from None
+    raw_refs, pctx = _apply_parent_to_image_req(req_obj, ref_image_data)
+    ref_image_data = await asyncio.to_thread(_prepare_reference_images, raw_refs)
     full_prompt = build_image_prompt(req_obj, _reference_kinds(ref_image_data))
     gen_timeout = timeout or CFG.image_timeout
     if req_obj.async_:
-        return _queue_image(req_obj, full_prompt, ref_image_data)
+        return _queue_image(req_obj, full_prompt, ref_image_data, parent_ctx=pctx)
+    th = threads.ensure_thread(pctx.get("thread_id") or req_obj.thread_id, kind="media", title=prompt[:56])
+    thread_id = th["id"]
     t0 = time.monotonic()
     try:
         res, acc_id = await asyncio.to_thread(
             _run_generation, full_prompt, "image", gen_timeout,
-            reference_images=ref_image_data)
+            reference_images=ref_image_data,
+            preferred_account_id=pctx.get("account_id") or None)
     except MuseAuthError as exc:
         _record_api_call("/v1/images/edits", model, False, time.monotonic() - t0,
                          prompt_preview=prompt, error=str(exc))
@@ -2517,33 +2857,101 @@ async def images_edits(request: Request, _=Depends(api_auth)):
     elapsed = round(time.monotonic() - t0, 2)
     _record_api_call("/v1/images/edits", model, True, elapsed,
                      account_id=acc_id, prompt_preview=prompt)
+    tid = ""
+    ver_num = 1
     try:
         t = store.create_task("image", prompt)
+        tid = t["id"]
+        u = media_url(res["filename"])
+        ver = threads.append_media_version(
+            thread_id, task_id=tid, kind="image",
+            filename=res["filename"], url=u, prompt=prompt,
+            parent_task_id=pctx.get("parent_task_id") or None,
+            edit_mode="edit",
+            aspect_ratio=req_obj.aspect_ratio or size or "",
+            account_id=acc_id or "",
+        )
+        ver_num = ver["version"]
         store.update_task(
-            t["id"], status="completed", progress=100, account=acc_id,
-            elapsed=elapsed, size=size, response_format=response_format,
-            api_prompt=full_prompt, url=media_url(res["filename"]),
+            tid, status="completed", progress=100, account=acc_id,
+            thread_id=thread_id, parent_task_id=pctx.get("parent_task_id") or "",
+            version=ver_num, elapsed=elapsed, size=size,
+            response_format=response_format, api_prompt=full_prompt, url=u,
             result={**{k: res[k] for k in ("filename", "size", "kind")},
-                    "url": media_url(res["filename"])},
+                    "url": u, "thread_id": thread_id, "version": ver_num},
         )
     except Exception:  # noqa: BLE001
         pass
-    return _image_response(req_obj, res)
+    out = _image_response(req_obj, res)
+    out["task_id"] = tid
+    out["thread_id"] = thread_id
+    out["version"] = ver_num
+    return out
 
 
-# ------------------------- 生视频（异步任务） -------------------------
+# ------------------------- 生视频（异步任务 · 支持原视频直改 / 尾帧续拍 / 自动成片拼接） -------------------------
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest, _=Depends(api_auth)):
-    ref_images = await asyncio.to_thread(
-        _prepare_reference_images, _video_references(req))
+    pctx = _resolve_parent_media_context(req.parent_task_id, req.thread_id, parent_media=req.parent_media)
+    edit_mode = (req.edit_mode or "auto").strip().lower()
+    raw_refs = list(_video_references(req))
+    parent_video_for_concat = ""
+    extracted_frame_info = None
 
+    if pctx["filename"]:
+        if pctx["aspect_ratio"] and not req.aspect_ratio and not req.size:
+            req.aspect_ratio = pctx["aspect_ratio"]
+        if pctx["duration"] and not req.duration:
+            req.duration = pctx["duration"]
+        is_parent_video = pctx["kind"] == "video" or pctx["filename"].lower().endswith((".mp4", ".webm", ".mov"))
+        if is_parent_video and edit_mode == "extend_last_frame":
+            # 尾帧无缝续拍：本地离线提取上一版视频纯净无元数据尾帧 PNG，零上游额外探测
+            try:
+                extracted_frame_info = await asyncio.to_thread(
+                    extract_video_frame, CFG.media_dir, CFG.data_dir, pctx["filename"], "last"
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(400, f"提取上一版视频尾帧失败: {exc}") from exc
+            frame_ref = f"media://{extracted_frame_info['filename']}"
+            raw_refs = [frame_ref] + [r for r in raw_refs if r != frame_ref][:MAX_REFERENCE_IMAGES - 1]
+            parent_video_for_concat = pctx["filename"]
+            prev_brief = (pctx["prompt"] or "").strip()[:160]
+            cont_note = "以上传的尾帧画面为起始帧自然延续下一段动作与运镜，保持人物外观、光线与场景连贯"
+            if prev_brief:
+                cont_note += f"（前一段镜头：{prev_brief}）"
+            req.extra = ((req.extra + "；") if req.extra else "") + cont_note
+        elif is_parent_video and edit_mode in ("video_edit", "auto") and not raw_refs:
+            # 原视频直改：自动去元数据剥离跨号关联标签后作为参考视频上传
+            raw_refs = [f"media://{pctx['filename']}"]
+            edit_mode = "video_edit"
+            prev_brief = (pctx["prompt"] or "").strip()[:160]
+            mod_note = "基于上传的原视频进行修改，尽量保留原有主体与构图节奏，重点按本次指令调整画面"
+            if prev_brief:
+                mod_note += f"（原视频内容：{prev_brief}）"
+            req.extra = ((req.extra + "；") if req.extra else "") + mod_note
+        elif not is_parent_video and not raw_refs:
+            raw_refs = [f"media://{pctx['filename']}"]
+
+    ref_images = await asyncio.to_thread(_prepare_reference_images, raw_refs)
     prompt = build_video_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.video_timeout
-    task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
-
-    store.update_task(task["id"], progress=10)
+    th = threads.ensure_thread(pctx.get("thread_id") or req.thread_id, kind="media", title=req.prompt[:56])
+    thread_id = th["id"]
+    with IMAGE_TASK_LOCK:
+        active_vids = sum(
+            t.get("kind") == "video" and t.get("status") in ("queued", "processing")
+            for t in store.tasks_snapshot()
+        )
+        if active_vids >= 8:
+            raise HTTPException(429, "视频生成队列已满（最多同时排队 8 个视频任务），请稍后重试")
+        task = store.create_task("video", req.prompt)
+    store.update_task(
+        task["id"], api_prompt=prompt, queue_elapsed=0.0, progress=10,
+        thread_id=thread_id, parent_task_id=pctx.get("parent_task_id") or "",
+        edit_mode=edit_mode,
+        extracted_frame=(media_url(extracted_frame_info["filename"]) if extracted_frame_info else ""),
+    )
 
     def worker():
         timing = TaskTiming(store, task["id"])
@@ -2553,18 +2961,56 @@ async def create_video(req: VideoRequest, _=Depends(api_auth)):
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
-                                          reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+            res, acc_id = _run_generation(
+                prompt, "video", timeout, on_progress=prog_cb,
+                account_id=(req.account_id or None),
+                reference_images=ref_images,
+                preferred_account_id=(req.account_id or pctx.get("account_id") or None),
+                on_acquired=_on_acquired, on_account=timing.account,
+                on_queue=timing.queued, on_error=timing.error,
+            )
             vurl = media_url(res["filename"])
+            merged_filename = ""
+            merged_url = ""
+            if req.auto_concat and parent_video_for_concat:
+                try:
+                    mres = concat_video_clips(CFG.media_dir, CFG.data_dir, [parent_video_for_concat, res["filename"]])
+                    merged_filename = mres["filename"]
+                    merged_url = media_url(merged_filename)
+                except Exception as mexc:  # noqa: BLE001
+                    log.warning("自动拼接续拍视频失败（保留单段结果）: %s", mexc)
+
+            ver = threads.append_media_version(
+                thread_id, task_id=task["id"], kind="video",
+                filename=res["filename"], url=vurl, prompt=req.prompt,
+                parent_task_id=pctx.get("parent_task_id") or None,
+                edit_mode=edit_mode,
+                aspect_ratio=req.aspect_ratio or req.size or "",
+                duration=req.duration,
+                account_id=acc_id or "",
+                merged_filename=merged_filename,
+                merged_url=merged_url,
+            )
             fin = timing.finish()
+            result_obj = {
+                "url": vurl,
+                "filename": res["filename"],
+                "bytes": res["size"],
+                "kind": res["kind"],
+                "thread_id": thread_id,
+                "version": ver["version"],
+                "edit_mode": edit_mode,
+            }
+            if merged_url:
+                result_obj["merged_url"] = merged_url
+                result_obj["merged_filename"] = merged_filename
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
+                              thread_id=thread_id, version=ver["version"],
                               **fin,
                               url=vurl,
-                              video={"url": vurl},
-                              result={"url": vurl,
-                                      "filename": res["filename"],
-                                      "bytes": res["size"], "kind": res["kind"]})
+                              merged_url=merged_url or None,
+                              video={"url": vurl, **({"merged_url": merged_url} if merged_url else {})},
+                              result=result_obj)
             _record_api_call("/v1/videos", req.model or "muse-video", True,
                              float(fin.get("elapsed") or 0.0),
                              account_id=acc_id, prompt_preview=req.prompt)
@@ -2579,7 +3025,10 @@ async def create_video(req: VideoRequest, _=Depends(api_auth)):
             _notify_macos("Muse Hub 视频生成失败", str(exc)[:80])
 
     threading.Thread(target=worker, daemon=True).start()
-    return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
+    return {"id": task["id"], "task_id": task["id"], "thread_id": thread_id,
+            "parent_task_id": pctx.get("parent_task_id") or None,
+            "edit_mode": edit_mode,
+            "object": "video.task", "status": "queued",
             "progress": 10, "created_at": task["created_at"]}
 
 
@@ -2676,22 +3125,142 @@ _SSE_HEADERS = {
 }
 
 
+def _extract_chat_references(messages: list[ChatMessage], max_refs: int = 3) -> list[str]:
+    """从 OpenAI messages 多模态 content 中提取真实图片/视频附件引用（取最近 max_refs 个不重复项）。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in reversed(messages or []):
+        c = m.content
+        if not isinstance(c, list):
+            continue
+        for item in reversed(c):
+            if not isinstance(item, dict):
+                continue
+            t = str(item.get("type") or "").lower()
+            ref = None
+            if t in ("image_url", "input_image"):
+                v = item.get("image_url") or item.get("url")
+                ref = v.get("url") if isinstance(v, dict) else (v if isinstance(v, str) else None)
+            elif t in ("video_url", "input_video"):
+                v = item.get("video_url") or item.get("url")
+                ref = v.get("url") if isinstance(v, dict) else (v if isinstance(v, str) else None)
+            if isinstance(ref, str) and ref.strip() and ref.strip() not in seen:
+                seen.add(ref.strip())
+                found.append(ref.strip())
+                if len(found) >= max_refs:
+                    break
+        if len(found) >= max_refs:
+            break
+    found.reverse()
+    return found
+
+
+def _prepare_chat_thread_context(
+    request: Request | None,
+    messages: list[ChatMessage],
+    fallback_prompt: str,
+    req_thread_id: str | None,
+    previous_response_id: str | None,
+) -> dict:
+    """统一处理多轮对话续接与跨账号接力胶囊：
+    - 支持「客户端每次传全量历史」与「只传最新一句 + X-Thread-Id / previous_response_id」双模式；
+    - 超过 8 轮自动滚动摘要压缩，采用自然人类语境，零机械模板特征；
+    - 自动提取多模态 image_url / media:// 附件并附带跨号去元数据清洗。
+    """
+    hdr_tid = ""
+    if request is not None:
+        hdr_tid = (request.headers.get("x-thread-id") or request.headers.get("x-conversation-id") or "").strip()
+    raw_tid = (req_thread_id or hdr_tid or "").strip()
+    resolved_tid = threads.resolve_thread_id(
+        thread_id=raw_tid or None,
+        previous_response_id=previous_response_id,
+    )
+    existing_th = threads.get(resolved_tid) if resolved_tid else None
+
+    sys_texts: list[str] = []
+    in_turns: list[dict] = []
+    for m in (messages or []):
+        role = (m.role or "").strip().lower()
+        txt = _content_text(m.content).strip()
+        if role == "tool":
+            if txt:
+                in_turns.append({"role": "user", "text": "工具返回结果：\n" + txt})
+            continue
+        if not txt:
+            if role == "assistant" and m.tool_calls:
+                in_turns.append({"role": "assistant", "text": json.dumps(m.tool_calls, ensure_ascii=False)[:600]})
+            continue
+        if role in ("system", "developer"):
+            sys_texts.append(txt)
+        else:
+            in_turns.append({"role": role, "text": txt})
+
+    if not in_turns and (fallback_prompt or "").strip():
+        in_turns.append({"role": "user", "text": fallback_prompt.strip()})
+
+    latest_user_text = ""
+    for t in reversed(in_turns):
+        if t.get("role") == "user" and t.get("text"):
+            latest_user_text = t["text"]
+            break
+
+    summary = ""
+    merged_turns: list[dict] = []
+    if existing_th and len(in_turns) == 1 and in_turns[0].get("role") == "user":
+        # 增量模式：客户端只传了最新一条 + thread_id / previous_response_id，自动拼接持久化前文胶囊
+        summary = existing_th.get("summary") or ""
+        merged_turns = list(existing_th.get("turns") or [])[-8:] + in_turns
+    else:
+        # 全量模式：客户端传了完整历史；超过 10 轮自动压缩早期轮次防爆窗
+        if len(in_turns) > 10:
+            from thread_store import _compress_older_turns
+            summary = _compress_older_turns(in_turns[:-8])
+            merged_turns = in_turns[-8:]
+        else:
+            merged_turns = in_turns
+
+    prompt = build_natural_chat_prompt(
+        system_texts=sys_texts,
+        summary=summary,
+        recent_turns=merged_turns,
+    ) or (fallback_prompt or "").strip()
+
+    raw_refs = _extract_chat_references(messages, max_refs=3)
+    # 若本轮未显式传图但续接的是带近期图/视频产物的会话且用户提及“上一张/刚才/这个”，自动携带最近 1 个本地产物
+    if not raw_refs and existing_th:
+        vers = existing_th.get("media_versions") or []
+        if vers and any(k in latest_user_text for k in ("刚才", "上一张", "上一段", "这张", "这段", "原图", "原视频", "继续改", "修改")):
+            last_fn = vers[-1].get("filename")
+            if last_fn:
+                raw_refs = [f"media://{last_fn}"]
+
+    th = threads.ensure_thread(
+        resolved_tid or raw_tid or None,
+        kind="chat",
+        title=(latest_user_text or prompt)[:56],
+    )
+    return {
+        "thread_id": th["id"],
+        "prev_account_id": (existing_th or th).get("last_account_id") or "",
+        "prompt": prompt,
+        "latest_user_text": latest_user_text or prompt,
+        "raw_refs": raw_refs,
+    }
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, response: Response = None, request: Request = None, _=Depends(api_auth)):
-    """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
-
-    说明：muse.ai 网页是**自动路由**的 agent，界面上没有模型选择器，所有请求
-    都会落到同一个网页助手（自称 Koda，底层是 Muse 系列语言模型）。所以
-    `model` 字段只用于兼容下游，不影响路由结果。
-
-    请求带 `tools` 时，会注入【工具调用协议】并把模型输出的 JSON 解析回
-    `tool_calls`（muse.ai 没有原生 function calling，这层属于协议适配）。
-
-    对话与生图/生视频共用同一个浏览器实例，靠 `GEN_LOCK` 串行。
-    """
-    prompt = build_chat_prompt(req.messages) or (req.prompt or "").strip()
+    """OpenAI 兼容的对话接口 —— 支持跨账号持久化续接（X-Thread-Id / previous_response_id）与多模态图片附件。"""
+    tctx = _prepare_chat_thread_context(
+        request, req.messages, req.prompt or "", req.thread_id, req.previous_response_id,
+    )
+    prompt = tctx["prompt"]
     if not prompt:
         raise HTTPException(400, "messages 为空")
+
+    chat_refs: list[str] = []
+    if tctx["raw_refs"]:
+        chat_refs = await asyncio.to_thread(_prepare_reference_images, tctx["raw_refs"])
 
     # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
     # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
@@ -2706,8 +3275,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
     browser_excluded = _browser_mutex_excluded_ids()
     excluded = browser_excluded | ACCOUNT_POOL.busy_snapshot()
     locked_id = store.active_account_id()
-    session_key = _derive_chat_session_key(request, req)
-    sticky_aid = _get_sticky_account(session_key)
+    session_key = _derive_chat_session_key(request, req) or f"thr:{tctx['thread_id']}"
+    prev_aid = tctx["prev_account_id"] or _get_sticky_account(session_key)
+    sticky_aid = prev_aid
     if sticky_aid and sticky_aid in excluded:
         sticky_aid = None
     acc = store.pick_account(
@@ -2731,6 +3301,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
     if not acc:
         _check_low_pool_alert()
         raise HTTPException(400, "没有可用于 API 的空闲账号（可能正打开独立窗口、处于冷却或设为仅手工自用）")
+    acc_switched = bool(prev_aid and prev_aid != acc["id"])
+    if acc_switched:
+        await asyncio.to_thread(_apply_cross_account_jitter, prev_aid, acc["id"])
     await asyncio.to_thread(_apply_human_pace, acc["id"])
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -2739,6 +3312,11 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
     used_acc_ref = [acc_id]
     cookies = acc["cookies"]
     expires = acc.get("cookies_exp")
+    thread_id = tctx["thread_id"]
+    extra_hdrs = {
+        "X-Muse-Thread-Id": thread_id,
+        "X-Muse-Account-Switched": "1" if acc_switched else "0",
+    }
 
     def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
         """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
@@ -2766,6 +3344,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
                 stream_gen = _tee(safe_chat_stream(
                     cookies, prompt, expires, timeout,
                     account_id=acc_id, used_account_ref=used_acc_ref,
+                    reference_images=chat_refs or None,
                 ))
                 if not tool_note:
                     for chunk in stream_gen:
@@ -2806,16 +3385,24 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
                                 for piece in _pace_text(buf):
                                     yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
                             yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                full_reply = "".join(raw_out)
                 if _want_usage(req.stream_options):
                     yield _sse({"id": cid, "object": "chat.completion.chunk",
                                 "created": created, "model": model,
                                 "choices": [],
-                                "usage": _chat_usage(prompt, "".join(raw_out))})
+                                "usage": _chat_usage(prompt, full_reply)})
                 yield "data: [DONE]\n\n"
                 final_aid = used_acc_ref[0] if used_acc_ref else acc_id
                 store.mark(final_aid, True, "")
                 store.record_api_success(final_aid)
                 _set_sticky_account(session_key, final_aid)
+                threads.record_chat_exchange(
+                    thread_id,
+                    user_text=tctx["latest_user_text"],
+                    assistant_text=full_reply,
+                    account_id=final_aid,
+                    response_id=cid,
+                )
                 _record_api_call("/v1/chat/completions", model, True,
                                  time.monotonic() - t0_stream, account_id=final_aid,
                                  prompt_preview=prompt)
@@ -2846,20 +3433,17 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
                         f"账号 {_account_label_for(final_aid)} 连续异常已自动熔断冷却：{str(exc)[:120]}",
                         dedup_key=f"cooldown:{final_aid}",
                     )
-                try:
-                    engine.reset_thread()
-                except Exception:
-                    pass
                 yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
             except Exception as exc:
                 yield _sse({"error": {"message": f"内部错误: {exc}", "type": "server_error", "code": 500}})
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
-                                 headers=_usage_headers(_SSE_HEADERS))
+                                 headers=_usage_headers({**_SSE_HEADERS, **extra_hdrs}))
 
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout,
             account_id=acc_id, used_account_ref=used_acc_ref,
+            reference_images=chat_refs or None,
         ))
 
     t0_chat = time.monotonic()
@@ -2894,25 +3478,32 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
     final_aid = used_acc_ref[0] if used_acc_ref else acc_id
     store.record_api_success(final_aid)
     _set_sticky_account(session_key, final_aid)
+    threads.record_chat_exchange(
+        thread_id,
+        user_text=tctx["latest_user_text"],
+        assistant_text=text,
+        account_id=final_aid,
+        response_id=cid,
+    )
     _record_api_call("/v1/chat/completions", model, True,
                      time.monotonic() - t0_chat, account_id=final_aid,
                      prompt_preview=prompt)
 
     usage = _chat_usage(prompt, text)
     if response is not None:
-        response.headers.update(_usage_headers())
+        response.headers.update(_usage_headers(extra_hdrs))
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
             return {"id": cid, "object": "chat.completion", "created": created,
-                    "model": model,
+                    "model": model, "thread_id": thread_id,
                     "choices": [{"index": 0, "finish_reason": "tool_calls",
                                  "message": {"role": "assistant",
                                              "content": rest or None,
                                              "tool_calls": calls}}],
                     "usage": usage}
     return {"id": cid, "object": "chat.completion", "created": created,
-            "model": model,
+            "model": model, "thread_id": thread_id,
             "choices": [{"index": 0, "finish_reason": "stop",
                          "message": {"role": "assistant", "content": text}}],
             "usage": usage}
@@ -2940,6 +3531,8 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                                         content=item.get("content")))
             elif itype == "input_text":
                 msgs.append(ChatMessage(role="user", content=item.get("text")))
+            elif itype in ("input_image", "image_url", "input_video", "video_url"):
+                msgs.append(ChatMessage(role="user", content=[item]))
             elif itype == "function_call_output":
                 msgs.append(ChatMessage(role="user", content="【工具执行结果】\n"
                                         + str(item.get("output") or "")))
@@ -2954,27 +3547,35 @@ def _sse_event(event: str, data: dict) -> str:
 
 
 @app.post("/v1/responses")
-async def responses_api(req: ResponsesRequest, response: Response = None, _=Depends(api_auth)):
-    """OpenAI Responses API —— 新版 Codex 默认走这个端点。
-
-    只实现 Codex 实际用到的子集：文本进 → 文本出（含流式事件）。
-    muse.ai 不会返回结构化的 tool_calls，关于工具调用的边界见 README。
-    """
-    prompt = build_chat_prompt(_responses_messages(req))
+async def responses_api(req: ResponsesRequest, response: Response = None, request: Request = None, _=Depends(api_auth)):
+    """OpenAI Responses API —— 支持 previous_response_id / X-Thread-Id 跨账号持久化续接与多模态附件。"""
+    resp_msgs = _responses_messages(req)
+    tctx = _prepare_chat_thread_context(
+        request, resp_msgs, "", req.thread_id, req.previous_response_id,
+    )
+    prompt = tctx["prompt"]
     if not prompt:
         raise HTTPException(400, "input 为空")
+
+    chat_refs: list[str] = []
+    if tctx["raw_refs"]:
+        chat_refs = await asyncio.to_thread(_prepare_reference_images, tctx["raw_refs"])
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
     browser_excluded = _browser_mutex_excluded_ids()
     excluded = browser_excluded | ACCOUNT_POOL.busy_snapshot()
     locked_id = store.active_account_id()
+    thread_id = tctx["thread_id"]
+    prev_aid = tctx["prev_account_id"] or _get_sticky_account(f"thr:{thread_id}")
+    sticky_aid = prev_aid if (prev_aid and prev_aid not in excluded) else None
     acc = store.pick_account(
         preferred_id=(locked_id if locked_id and locked_id not in excluded else None),
         rotate=not bool(locked_id and locked_id not in excluded),
         exclude_ids=excluded,
         record_use=False,
         for_api=True,
+        sticky_id=sticky_aid,
     )
     if not acc:
         acc = store.pick_account(
@@ -2983,21 +3584,30 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
             exclude_ids=browser_excluded,
             record_use=False,
             for_api=True,
+            sticky_id=None,
         )
     if not acc:
         raise HTTPException(400, "没有可用于 API 的空闲账号（可能正打开独立窗口、处于冷却或设为仅手工自用）")
+    acc_switched = bool(prev_aid and prev_aid != acc["id"])
+    if acc_switched:
+        await asyncio.to_thread(_apply_cross_account_jitter, prev_aid, acc["id"])
     await asyncio.to_thread(_apply_human_pace, acc["id"])
 
     rid = "resp_" + uuid.uuid4().hex[:24]
     mid = "msg_" + uuid.uuid4().hex[:24]
     created = int(time.time())
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
+    used_acc_ref = [acc_id]
+    extra_hdrs = {
+        "X-Muse-Thread-Id": thread_id,
+        "X-Muse-Account-Switched": "1" if acc_switched else "0",
+    }
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
         u = _chat_usage(prompt, text) if done else _ZERO_USAGE
         return {"id": rid, "object": "response", "created_at": created,
-                "status": status, "model": model,
+                "status": status, "model": model, "thread_id": thread_id,
                 "output": [{"type": "message", "id": mid, "role": "assistant",
                             "status": "completed" if done else "in_progress",
                             "content": ([{"type": "output_text", "text": text,
@@ -3023,7 +3633,11 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for chunk in safe_chat_stream(
+                    cookies, prompt, expires, timeout,
+                    account_id=acc_id, used_account_ref=used_acc_ref,
+                    reference_images=chat_refs or None,
+                ):
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -3040,53 +3654,81 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                 yield _sse_event("response.completed", {
                     "type": "response.completed",
                     "response": envelope("completed", full)})
+                final_aid = used_acc_ref[0] if used_acc_ref else acc_id
+                store.record_api_success(final_aid)
+                _set_sticky_account(f"thr:{thread_id}", final_aid)
+                threads.record_chat_exchange(
+                    thread_id,
+                    user_text=tctx["latest_user_text"],
+                    assistant_text=full,
+                    account_id=final_aid,
+                    response_id=rid,
+                )
                 _record_api_call("/v1/responses", model, True,
-                                 time.monotonic() - t0_stream, account_id=acc_id,
+                                 time.monotonic() - t0_stream, account_id=final_aid,
                                  prompt_preview=prompt)
             except Exception as exc:  # noqa: BLE001
                 log.warning("responses 流式失败: %s", exc)
+                final_aid = used_acc_ref[0] if used_acc_ref else acc_id
+                store.record_api_failure(final_aid, str(exc), force_cooldown=isinstance(exc, MuseAuthError))
                 _record_api_call("/v1/responses", model, False,
-                                 time.monotonic() - t0_stream, account_id=acc_id,
+                                 time.monotonic() - t0_stream, account_id=final_aid,
                                  prompt_preview=prompt, error=str(exc))
                 yield _sse_event("response.failed", {
                     "type": "response.failed",
                     "response": envelope("failed")})
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
-                                 headers=_usage_headers(_SSE_HEADERS))
+                                 headers=_usage_headers({**_SSE_HEADERS, **extra_hdrs}))
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(
+            cookies, prompt, expires, timeout,
+            account_id=acc_id, used_account_ref=used_acc_ref,
+            reference_images=chat_refs or None,
+        ))
 
     t0_resp = time.monotonic()
     try:
         text = await asyncio.to_thread(run)
     except MuseAuthError as exc:
+        final_aid = used_acc_ref[0] if used_acc_ref else acc_id
+        store.record_api_failure(final_aid, str(exc), force_cooldown=True)
         _record_api_call("/v1/responses", model, False,
-                         time.monotonic() - t0_resp, account_id=acc_id,
+                         time.monotonic() - t0_resp, account_id=final_aid,
                          prompt_preview=prompt, error=str(exc))
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
+        final_aid = used_acc_ref[0] if used_acc_ref else acc_id
+        store.record_api_failure(final_aid, str(exc), force_cooldown=False)
         _record_api_call("/v1/responses", model, False,
-                         time.monotonic() - t0_resp, account_id=acc_id,
+                         time.monotonic() - t0_resp, account_id=final_aid,
                          prompt_preview=prompt, error=str(exc))
         raise HTTPException(502, str(exc))
+    final_aid = used_acc_ref[0] if used_acc_ref else acc_id
+    store.record_api_success(final_aid)
+    _set_sticky_account(f"thr:{thread_id}", final_aid)
+    threads.record_chat_exchange(
+        thread_id,
+        user_text=tctx["latest_user_text"],
+        assistant_text=text,
+        account_id=final_aid,
+        response_id=rid,
+    )
     _record_api_call("/v1/responses", model, True,
-                     time.monotonic() - t0_resp, account_id=acc_id,
+                     time.monotonic() - t0_resp, account_id=final_aid,
                      prompt_preview=prompt)
 
     if response is not None:
-        response.headers.update(_usage_headers())
+        response.headers.update(_usage_headers(extra_hdrs))
     return envelope("completed", text)
 
 
 @app.get("/v1/media/{name}")
 def get_media(name: str):
-    if "/" in name or "\\" in name or ".." in name:
-        raise HTTPException(400, "非法文件名")
-    p = os.path.join(CFG.media_dir, name)
-    if not os.path.isfile(p):
+    p = resolve_safe_media_path(CFG.media_dir, name)
+    if not p:
         raise HTTPException(404, "文件不存在")
-    return FileResponse(p)
+    return FileResponse(p, headers={"X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/admin/generation-queue")
@@ -3825,8 +4467,10 @@ async def fetch_account_otp(aid: str, _=Depends(auth)):
         raise HTTPException(400, "该账号未配置有效的收验证码链接")
 
     def _fetch():
-        resp = requests.get(
+        resp = _safe_public_request(
+            "GET",
             url,
+            label="收验证码链接",
             timeout=12,
             headers={"User-Agent": "Mozilla/5.0 MuseHub/1.0"},
         )
@@ -3904,20 +4548,21 @@ def batch_accounts_action(payload: dict = Body(...), _=Depends(auth)):
             proxy_lines = []
         if not proxy_lines:
             raise HTTPException(400, "请至少提供 1 条代理地址（每行一条）")
-        for idx, aid in enumerate(ids):
-            if idx >= len(proxy_lines):
-                break
-            if aid in ACCOUNT_POOL.busy_accounts:
-                skipped_busy.append(aid)
-                continue
-            try:
-                cfg = AccountProxy.model_validate({"server": proxy_lines[idx]}).configuration()
-            except Exception as exc:  # noqa: BLE001
-                raise HTTPException(400, f"第 {idx + 1} 条代理格式有误: {exc}") from None
-            if store.update_account(aid, proxy=cfg, proxy_status={}, note="已批量绑定独立代理"):
-                store.append_event(aid, "proxy", f"已 1对1 绑定独立代理 {cfg['server']}")
-                engine._last_http_renew.pop(aid, None)
-                affected += 1
+        with ACCOUNT_POOL.cond:
+            for idx, aid in enumerate(ids):
+                if idx >= len(proxy_lines):
+                    break
+                if aid in ACCOUNT_POOL.busy_accounts:
+                    skipped_busy.append(aid)
+                    continue
+                try:
+                    cfg = AccountProxy.model_validate({"server": proxy_lines[idx]}).configuration()
+                except Exception as exc:  # noqa: BLE001
+                    raise HTTPException(400, f"第 {idx + 1} 条代理格式有误: {exc}") from None
+                if store.update_account(aid, proxy=cfg, proxy_status={}, note="已批量绑定独立代理"):
+                    store.append_event(aid, "proxy", f"已 1对1 绑定独立代理 {cfg['server']}")
+                    engine._last_http_renew.pop(aid, None)
+                    affected += 1
     elif action == "assign_shared_proxy":
         source_aid = str(payload.get("source_account_id") or "").strip()
         raw_proxy = payload.get("proxy")
@@ -4484,10 +5129,6 @@ def set_active_account(payload: dict = Body(...), _=Depends(auth)):
         raise HTTPException(404, "账号不存在") from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    try:
-        engine.current_acc_id = None
-    except Exception:  # noqa: BLE001
-        pass
     acc = store.get_account(aid) if aid else None
     return {
         "ok": True,
@@ -5059,7 +5700,7 @@ def _run_batch_quota_worker(account_ids: list[str], interval_sec: float = 8.0, n
 
 
 @app.post("/admin/accounts/batch/action")
-def batch_accounts_action(payload: dict = Body(default={}), _=Depends(auth)):
+def batch_accounts_multi_action(payload: dict = Body(default={}), _=Depends(auth)):
     """多选批量操作：仅手工/允许API、启用/禁用、设色标、加/清标签、解除冷却、删除、批量查额度、批量自动登录。"""
     ids = payload.get("account_ids") if isinstance(payload, dict) else []
     action = str((payload or {}).get("action") or "").strip()
@@ -5515,37 +6156,47 @@ def rotate_apikey(_=Depends(auth)):
             "message": "已生成新 Key 并立即生效；旧 Key 已失效，请更新下游项目"}
 
 
+_ENV_FILE_LOCK = threading.Lock()
+
+
 def _persist_env(key: str, value: str):
-    """把配置写回 .env（保留其它行，原子替换）。"""
+    """把配置安全写回 .env（拒绝换行注入、持锁防并发覆盖、原子替换）。"""
+    clean_key = str(key or "").strip()
+    clean_val = str(value or "")
+    if not re.match(r"^[A-Z0-9_]{1,64}$", clean_key):
+        raise ValueError("无效环境变量名")
+    if "\r" in clean_val or "\n" in clean_val or "\x00" in clean_val:
+        raise ValueError("环境变量值不能包含换行或控制字符")
     path = os.path.join(CFG.base_dir, ".env")
-    try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        lines = []
-    found = False
-    for i, ln in enumerate(lines):
-        if ln.strip().startswith(key + "="):
-            lines[i] = f"{key}={value}"
-            found = True
-    if not found:
-        lines.append(f"{key}={value}")
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
+    with _ENV_FILE_LOCK:
         try:
-            os.fchmod(fd, 0o600)
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
         except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines).strip() + "\n")
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
+            lines = []
+        found = False
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith(clean_key + "="):
+                lines[i] = f"{clean_key}={clean_val}"
+                found = True
+        if not found:
+            lines.append(f"{clean_key}={clean_val}")
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".env-", suffix=".tmp", dir=os.path.dirname(path) or ".")
+        try:
             try:
-                os.unlink(tmp)
+                os.fchmod(fd, 0o600)
             except OSError:
                 pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines).strip() + "\n")
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------
@@ -5606,7 +6257,7 @@ def extension_files(_=Depends(auth)):
 @app.get("/admin/api-overview")
 def admin_api_overview(request: Request, _=Depends(auth)):
     """返回 API 网关实时调用指标、模型列表、接入地址与任务队列概览。"""
-    tasks = list(store.tasks.values())
+    tasks = store.tasks_snapshot()
     active_cnt = sum(1 for t in tasks if t.get("status") in ("queued", "processing"))
     queued_cnt = sum(1 for t in tasks if t.get("status") == "queued")
     completed_cnt = sum(1 for t in tasks if t.get("status") == "completed")
@@ -5633,7 +6284,7 @@ def admin_api_overview(request: Request, _=Depends(auth)):
 def admin_tasks(limit: int = 100, _=Depends(auth)):
     from urllib.parse import quote
     raw_tasks = store.list_tasks(max(1, min(limit, 300)))
-    all_vals = list(store.tasks.values())
+    all_vals = store.tasks_snapshot()
     counts = {
         "total": len(all_vals),
         "active": sum(1 for t in all_vals if t.get("status") in ("queued", "processing")),
@@ -5665,7 +6316,7 @@ def admin_tasks(limit: int = 100, _=Depends(auth)):
 
 @app.post("/admin/tasks/{tid}/retry")
 async def retry_task(tid: str, _=Depends(auth)):
-    """按原提示词与类型一键重新排队执行该任务。"""
+    """按原提示词、类型与安全上下文一键重新排队执行该任务。"""
     t = store.get_task(tid)
     if not t:
         raise HTTPException(404, "任务不存在")
@@ -5674,13 +6325,20 @@ async def retry_task(tid: str, _=Depends(auth)):
         raise HTTPException(400, "原任务提示词为空，无法重试")
     kind = t.get("kind") or "image"
     if kind == "video":
-        return await create_video(VideoRequest(prompt=prompt))
+        return await create_video(VideoRequest(
+            prompt=prompt,
+            thread_id=t.get("thread_id") or None,
+            parent_task_id=t.get("parent_task_id") or None,
+            edit_mode=t.get("edit_mode") or "auto",
+        ))
     req = ImageRequest(
         prompt=prompt,
         size=t.get("size"),
+        thread_id=t.get("thread_id") or None,
+        parent_task_id=t.get("parent_task_id") or None,
         response_format=t.get("response_format") or "url",
     )
-    full_prompt = t.get("api_prompt") or build_image_prompt(req, [])
+    full_prompt = build_image_prompt(req, [])
     return _queue_image(req, full_prompt, [])
 
 
@@ -5705,7 +6363,7 @@ def admin_media(_=Depends(auth)):
     d = CFG.media_dir
     # 通过任务表反查每个媒体文件对应的提示词与生成账号
     meta_by_file: dict[str, dict] = {}
-    for t in store.tasks.values():
+    for t in store.tasks_snapshot():
         res = t.get("result")
         fname = res.get("filename") if isinstance(res, dict) else None
         if fname:
@@ -5759,7 +6417,7 @@ def admin_media(_=Depends(auth)):
 
 @app.post("/admin/media/download-zip")
 def download_media_zip(payload: dict = Body(default={}), _=Depends(auth)):
-    """批量将选中的媒体文件打包为 ZIP 下载（无损存储、零重压缩开销）。"""
+    """批量将选中的媒体文件流式打包为 ZIP 下载（落盘临时文件 + 上限控制，防内存 OOM）。"""
     names = payload.get("names") or []
     if isinstance(names, str):
         names = [names]
@@ -5768,24 +6426,43 @@ def download_media_zip(payload: dict = Body(default={}), _=Depends(auth)):
     if len(names) > 100:
         raise HTTPException(400, "单次打包最多支持 100 个文件")
 
-    buf = io.BytesIO()
+    max_total_bytes = 512 * 1024 * 1024  # 单次打包上限 512 MiB
+    tmp_fd, tmp_zip = tempfile.mkstemp(prefix="muse-media-", suffix=".zip")
+    os.close(tmp_fd)
     added = 0
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-        for name in names:
-            if not isinstance(name, str) or "/" in name or "\\" in name or ".." in name:
-                continue
-            p = os.path.join(CFG.media_dir, name)
-            if os.path.isfile(p):
-                zf.write(p, arcname=name)
+    total_size = 0
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            seen: set[str] = set()
+            for name in names:
+                fn = safe_media_filename(name)
+                if not fn or fn in seen:
+                    continue
+                p = resolve_safe_media_path(CFG.media_dir, fn)
+                if not p:
+                    continue
+                sz = os.path.getsize(p)
+                if total_size + sz > max_total_bytes:
+                    raise HTTPException(413, "选中文件总大小超过 512 MiB 上限，请分批打包下载")
+                zf.write(p, arcname=fn)
+                seen.add(fn)
                 added += 1
-    if not added:
-        raise HTTPException(404, "未找到可打包的媒体文件")
-    buf.seek(0)
+                total_size += sz
+        if not added:
+            raise HTTPException(404, "未找到可打包的媒体文件")
+    except Exception:
+        try:
+            os.remove(tmp_zip)
+        except OSError:
+            pass
+        raise
+
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    return StreamingResponse(
-        buf,
+    return FileResponse(
+        tmp_zip,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="muse-media-{stamp}.zip"'},
+        filename=f"muse-media-{stamp}.zip",
+        background=BackgroundTask(lambda path=tmp_zip: os.path.exists(path) and os.remove(path)),
     )
 
 
@@ -5812,6 +6489,293 @@ def delete_media(payload: dict = Body(default={}), _=Depends(auth)):
             except OSError as e:
                 errors.append(f"{name}: {str(e)}")
     return {"removed": removed, "errors": errors}
+
+
+@app.post("/admin/media/{name}/extract-frame")
+async def admin_extract_video_frame(name: str, payload: dict = Body(default={}), _=Depends(auth)):
+    """离线抽取视频首帧/中帧/尾帧或指定秒数帧为纯净无元数据 PNG（零上游请求）。"""
+    position = str((payload or {}).get("position") or "last").strip().lower()
+    try:
+        info = await asyncio.to_thread(extract_video_frame, CFG.media_dir, CFG.data_dir, name, position)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, str(exc)) from exc
+    return {
+        "ok": True,
+        "filename": info["filename"],
+        "url": media_url(info["filename"]),
+        "media_ref": f"media://{info['filename']}",
+        "size": info["size"],
+        "position": info["position"],
+        "source_video": info["source_video"],
+    }
+
+
+@app.post("/admin/media/concat")
+async def admin_concat_videos(payload: dict = Body(default={}), _=Depends(auth)):
+    """离线无缝拼接多段视频为完整成片（全程本地处理，零上游风控请求）。"""
+    names = (payload or {}).get("names") or (payload or {}).get("filenames") or []
+    if not isinstance(names, list) or len(names) < 2:
+        raise HTTPException(400, "请至少提供 2 段视频文件名")
+    if len(names) > 20:
+        raise HTTPException(400, "单次最多拼接 20 段视频")
+    try:
+        info = await asyncio.to_thread(concat_video_clips, CFG.media_dir, CFG.data_dir, names)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, str(exc)) from exc
+    return {
+        "ok": True,
+        "filename": info["filename"],
+        "url": media_url(info["filename"]),
+        "media_ref": f"media://{info['filename']}",
+        "size": info["size"],
+        "clips": info["clips"],
+    }
+
+
+@app.post("/admin/media/upload")
+async def admin_upload_media(file: UploadFile = File(...), _=Depends(auth)):
+    """上传本地图片或视频到媒体库（校验真实魔数 + 后台线程剥离元数据 + 原子落盘）。"""
+    allowed_mimes = {
+        "image/png", "image/jpeg", "image/webp", "image/gif",
+        "video/mp4", "video/webm", "video/quicktime",
+    }
+    content = await file.read(MAX_REFERENCE_IMAGE_BYTES + 1)
+    if not content:
+        raise HTTPException(400, "上传文件为空")
+    if len(content) > MAX_REFERENCE_IMAGE_BYTES:
+        raise HTTPException(400, f"单个文件不能超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MiB")
+
+    sniffed = engine._sniff_mime(content)
+    if sniffed not in allowed_mimes:
+        raise HTTPException(400, f"文件内容校验未通过，仅支持真实图片或视频（检测到：{sniffed or '未知格式'}）")
+
+    def _clean_and_save() -> tuple[str, str, int]:
+        os.makedirs(CFG.media_dir, exist_ok=True)
+        kind_val = "video" if sniffed.startswith("video/") else "image"
+        raw_ext = REFERENCE_MIME_EXT.get(sniffed, ".mp4" if kind_val == "video" else ".png")
+        tmp_fd, tmp_in = tempfile.mkstemp(prefix=".up-in-", suffix=raw_ext, dir=CFG.media_dir)
+        os.close(tmp_fd)
+        try:
+            with open(tmp_in, "wb") as f:
+                f.write(content)
+            cleaned_bytes, final_mime = strip_media_metadata_bytes(tmp_in, CFG.data_dir, force_reencode_image=True)
+            final_ext = REFERENCE_MIME_EXT.get(final_mime, raw_ext)
+            fname = f"upload_{int(time.time())}_{uuid.uuid4().hex[:6]}{final_ext}"
+            out_path = os.path.join(CFG.media_dir, fname)
+            out_fd, tmp_out = tempfile.mkstemp(prefix=".up-out-", suffix=final_ext, dir=CFG.media_dir)
+            os.close(out_fd)
+            try:
+                with open(tmp_out, "wb") as f:
+                    f.write(cleaned_bytes)
+                os.replace(tmp_out, out_path)
+            finally:
+                if os.path.exists(tmp_out):
+                    try:
+                        os.remove(tmp_out)
+                    except OSError:
+                        pass
+            return fname, kind_val, len(cleaned_bytes)
+        finally:
+            if os.path.exists(tmp_in):
+                try:
+                    os.remove(tmp_in)
+                except OSError:
+                    pass
+
+    fname, kind, final_size = await asyncio.to_thread(_clean_and_save)
+    return {
+        "ok": True,
+        "filename": fname,
+        "url": media_url(fname),
+        "media_ref": f"media://{fname}",
+        "kind": kind,
+        "size": final_size,
+    }
+
+
+@app.get("/admin/accounts/health-summary")
+def admin_accounts_health_summary(_=Depends(auth)):
+    """汇总账号池健康度、代理出口 IP 去重与异常告警，用于 API 网关健康看板与画布选号。"""
+    accs = store.list_accounts()
+    ip_groups: dict[str, list[str]] = {}
+    proxy_groups: dict[str, list[str]] = {}
+    ready_api: list[dict[str, Any]] = []
+    cooldown_cnt = 0
+    region_mismatch_cnt = 0
+    for a in accs:
+        aid = a["id"]
+        label = a.get("email") or a.get("label") or aid
+        iso = a.get("isolation") or {}
+        exit_ip = (iso.get("exit_ip") or "").strip()
+        if exit_ip:
+            ip_groups.setdefault(exit_ip, []).append(label)
+        srv = ((a.get("proxy") or {}).get("server") or "").strip().lower()
+        if srv:
+            proxy_groups.setdefault(srv, []).append(label)
+        if iso.get("region_mismatch"):
+            region_mismatch_cnt += 1
+        if a.get("cooldown_remaining_sec", 0) > 0:
+            cooldown_cnt += 1
+        if a.get("enabled", True) and a.get("has_cookies") and a.get("allow_api", True) and a.get("ok") is not False:
+            ready_api.append({
+                "id": aid,
+                "label": label,
+                "remark": a.get("remark") or "",
+                "region": a.get("region_hint") or iso.get("exit_country") or "",
+                "hourly_calls": a.get("hourly_calls", 0),
+                "isolation": iso.get("label") or "",
+            })
+    shared_ips = [{"ip": ip, "count": len(names), "accounts": names[:6]} for ip, names in ip_groups.items() if len(names) > 1]
+    shared_proxies = [{"server": srv, "count": len(names)} for srv, names in proxy_groups.items() if len(names) > 1]
+    return {
+        "total": len(accs),
+        "ready_api_count": len(ready_api),
+        "ready_api_accounts": ready_api[:80],
+        "cooldown_count": cooldown_cnt,
+        "region_mismatch_count": region_mismatch_cnt,
+        "distinct_exit_ips": len(ip_groups),
+        "shared_ip_groups": sorted(shared_ips, key=lambda x: x["count"], reverse=True)[:10],
+        "shared_proxy_groups": sorted(shared_proxies, key=lambda x: x["count"], reverse=True)[:10],
+    }
+
+
+@app.get("/admin/canvases")
+def admin_list_canvases(_=Depends(auth)):
+    return {"canvases": canvases.list_canvases()}
+
+
+@app.post("/admin/canvases")
+def admin_create_canvas(payload: dict = Body(default={}), _=Depends(auth)):
+    title = str((payload or {}).get("title") or "").strip() or "新创意画布"
+    return canvases.create(title)
+
+
+@app.get("/admin/canvases/{cid}")
+def admin_get_canvas(cid: str, _=Depends(auth)):
+    board = canvases.get(cid)
+    if not board:
+        raise HTTPException(404, "画布不存在")
+    return board
+
+
+@app.put("/admin/canvases/{cid}")
+def admin_save_canvas(cid: str, payload: dict = Body(default={}), _=Depends(auth)):
+    try:
+        return canvases.save(cid, payload or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.delete("/admin/canvases/{cid}")
+def admin_delete_canvas(cid: str, _=Depends(auth)):
+    if not canvases.delete(cid):
+        raise HTTPException(404, "画布不存在")
+    return {"ok": True, "deleted": cid}
+
+
+@app.post("/admin/canvas/enhance-prompt")
+async def admin_canvas_enhance_prompt(payload: dict = Body(default={}), _=Depends(auth)):
+    """调用账号池将简短创意扩写为画面细节更丰富的生图/运镜提示词（严格对齐用户所选比例与时长）。"""
+    raw = str((payload or {}).get("prompt") or "").strip()
+    kind = str((payload or {}).get("kind") or "image").strip().lower()
+    edit_mode = str((payload or {}).get("edit_mode") or "").strip().lower()
+    aspect_ratio = str((payload or {}).get("aspect_ratio") or "").strip()
+    duration = payload.get("duration")
+    has_ref = bool((payload or {}).get("has_ref"))
+    if not raw:
+        raise HTTPException(400, "请先输入简短想法再扩写")
+
+    constraints = []
+    if aspect_ratio:
+        orient = "竖屏构图" if aspect_ratio in ("9:16", "3:4") else ("横屏宽画幅" if aspect_ratio in ("16:9", "4:3") else "方形构图")
+        constraints.append(f"画幅必须严格匹配 {aspect_ratio}（{orient}），不得写相反方向的构图")
+    if kind == "video" and duration:
+        try:
+            dur_n = int(float(duration))
+            if dur_n > 0:
+                constraints.append(f"节奏适配约 {dur_n} 秒单镜头，不要虚构小数或冲突秒数")
+        except Exception:
+            pass
+    if has_ref:
+        constraints.append("当前已引用参考素材，需忠实保持参考主体特征与风格连贯")
+    constraint_txt = ("；" + "；".join(constraints)) if constraints else ""
+
+    if kind == "video":
+        if edit_mode == "extend_last_frame":
+            guide = f"请将下面这句续拍想法润色成一段 80~140 字的电影级视频续拍提示词，明确画面承接动作、镜头运动、光影氛围和细节质感{constraint_txt}，只输出最终提示词本身，不要任何解释："
+        elif edit_mode == "video_edit":
+            guide = f"请将下面这句视频修改想法润色成一段 70~130 字的精准视频编辑提示词，强调保留原视频主体连贯性并细化要修改的视觉细节{constraint_txt}，只输出最终提示词本身，不要任何解释："
+        else:
+            guide = f"请将下面这句视频创意扩写成一段 80~150 字的电影级文生视频提示词，包含主体动作、镜头运镜、光影色调与环境氛围{constraint_txt}，只输出最终提示词本身，不要任何解释："
+    else:
+        guide = f"请将下面这句画面想法扩写成一段 70~140 字的高质感生图提示词，包含主体细节、构图视角、光影材质与色彩风格{constraint_txt}，只输出最终提示词本身，不要任何解释："
+    full_prompt = f"{guide}\n{raw}"
+
+    browser_excluded = _browser_mutex_excluded_ids()
+    excluded = browser_excluded | ACCOUNT_POOL.busy_snapshot()
+    locked_id = store.active_account_id()
+    acc = store.pick_account(
+        preferred_id=(locked_id if locked_id and locked_id not in excluded else None),
+        rotate=not bool(locked_id and locked_id not in excluded),
+        exclude_ids=excluded,
+        record_use=False,
+        for_api=True,
+    )
+    if not acc:
+        acc = store.pick_account(
+            preferred_id=(locked_id if locked_id and locked_id not in browser_excluded else None),
+            rotate=not bool(locked_id and locked_id not in browser_excluded),
+            exclude_ids=browser_excluded,
+            record_use=False,
+            for_api=True,
+        )
+    if not acc:
+        raise HTTPException(400, "暂无可用于扩写提示词的空闲 API 账号")
+    await asyncio.to_thread(_apply_human_pace, acc["id"])
+    used_ref = [acc["id"]]
+    try:
+        out = await asyncio.to_thread(
+            lambda: "".join(safe_chat_stream(
+                acc["cookies"], full_prompt, acc.get("cookies_exp"),
+                45, account_id=acc["id"], used_account_ref=used_ref,
+            ))
+        )
+    except Exception as exc:  # noqa: BLE001
+        final_aid = used_ref[0] if used_ref else acc["id"]
+        store.record_api_failure(final_aid, str(exc), force_cooldown=isinstance(exc, MuseAuthError))
+        raise HTTPException(502, f"扩写失败: {exc}") from exc
+    final_aid = used_ref[0] if used_ref else acc["id"]
+    store.record_api_success(final_aid)
+    cleaned = out.strip().strip('"').strip("'").strip("`")
+    return {"ok": True, "prompt": cleaned or raw}
+
+
+@app.get("/admin/threads")
+def admin_list_threads(kind: str | None = None, limit: int = 50, _=Depends(auth)):
+    return {"threads": threads.list_threads(limit=max(1, min(200, limit)), kind=kind)}
+
+
+@app.get("/admin/threads/{tid}")
+def admin_get_thread(tid: str, _=Depends(auth)):
+    th = threads.get(tid)
+    if not th:
+        raise HTTPException(404, "创作会话不存在")
+    return th
+
+
+@app.delete("/admin/threads/{tid}")
+def admin_delete_thread(tid: str, _=Depends(auth)):
+    if not threads.delete(tid):
+        raise HTTPException(404, "创作会话不存在")
+    return {"ok": True, "deleted": tid}
 
 
 @app.delete("/admin/media/{name}")
@@ -6143,7 +7107,9 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
         headers["Authorization"] = f"Bearer {remote_key}"
 
     try:
-        r_pull = requests.get(f"{remote_url}/admin/sync/export", headers=headers, timeout=15)
+        r_pull = requests.get(f"{remote_url}/admin/sync/export", headers=headers, timeout=15, allow_redirects=False)
+        if r_pull.status_code in (301, 302, 303, 307, 308):
+            raise HTTPException(400, "远程节点返回重定向，已出于密钥安全拦截（请填写最终直连地址）")
         if r_pull.status_code == 401:
             raise HTTPException(400, "远程节点密钥验证失败 (401)")
         r_pull.raise_for_status()
@@ -6177,7 +7143,10 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
                 "include_proxy": include_proxy,
             },
             timeout=15,
+            allow_redirects=False,
         )
+        if r_push.status_code in (301, 302, 303, 307, 308):
+            raise HTTPException(400, "远程同步接口返回重定向，已出于安全拦截")
         r_push.raise_for_status()
         push_data = r_push.json()
     except Exception as exc:  # noqa: BLE001
@@ -6831,6 +7800,7 @@ TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "browser_profiles.py", "browser_fingerprint.py",
     "card_parser.py", "vault_crypto.py", "cdp.py", "config.py", "proxy.py",
     "muse_protocol.py", "desktop_workspace.py",
+    "media_continuity.py", "thread_store.py", "canvas_store.py",
     "generation_timing.py", "thumbnails.py", "README.md", "version.json",
     "requirements.txt", "Dockerfile", "docker-compose.yml", ".env.example",
     ".gitignore", "LICENSE", "start.sh", "deploy-all.sh",
@@ -6886,14 +7856,14 @@ def _git(args: list[str], timeout: int = 30):
 
 
 def _ensure_git_repo(token: str = ""):
-    """确保 BASE_DIR 已初始化为绑定当前配置仓库的 Git 仓库。"""
+    """确保 BASE_DIR 已初始化为绑定当前配置仓库的 Git 仓库（绝不将明文 Token 写入 .git/config）。"""
     git_dir = os.path.join(BASE_DIR, ".git")
-    remote_url = f"https://x-access-token:{token}@github.com/{REPO_SLUG}.git" if token else f"{REPO_URL}.git"
+    clean_url = f"{REPO_URL}.git"
     if not os.path.isdir(git_dir):
         _git(["init", "-b", "main"])
-        _git(["remote", "add", "origin", remote_url])
+        _git(["remote", "add", "origin", clean_url])
     else:
-        _git(["remote", "set-url", "origin", remote_url])
+        _git(["remote", "set-url", "origin", clean_url])
     owner = REPO_SLUG.split("/", 1)[0]
     _git(["config", "user.name", owner])
     _git(["config", "user.email", f"{owner}@users.noreply.github.com"])
@@ -6976,7 +7946,7 @@ def _upgrade_from_github_sync() -> dict:
     """Explicit upgrades pin one verified remote commit and preserve deployment data."""
     if MANAGED_DEPLOYMENT:
         raise HTTPException(409, "此实例通过镜像部署，请从配置的仓库分支构建并更新容器")
-    if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.tasks.values()):
+    if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.tasks_snapshot()):
         raise HTTPException(409, "仍有任务排队或运行，请等待任务完成后更新")
     import requests
     import tarfile
@@ -7072,9 +8042,15 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
             if c_res.returncode != 0:
                 raise HTTPException(500, f"Git commit 失败: {c_res.stderr or c_res.stdout}")
             committed = True
-        p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
+        push_args = ["push", "origin", "HEAD:main"]
+        if token:
+            b64_auth = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+            push_args = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {b64_auth}", *push_args]
+        p_res = _git(push_args, timeout=60)
         if p_res.returncode != 0:
             err = (p_res.stderr or p_res.stdout or "").strip()
+            if token:
+                err = err.replace(token, "***")
             raise HTTPException(500, f"Git push 失败: {err[:300]}")
         _UPDATE_CACHE["ts"] = 0.0
         status = _check_update_sync(force=True)
@@ -7114,7 +8090,7 @@ async def _daily_patrol_loop():
 
 @app.on_event("startup")
 async def _startup():
-    for task in list(store.tasks.values()):
+    for task in store.tasks_snapshot():
         if task.get("kind") in ("image", "video") and task.get("status") in ("queued", "processing"):
             store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交")
     if _seed_overload_from_tasks(store.list_tasks(200)):
@@ -7131,7 +8107,7 @@ async def _startup():
         new_key = "m2a_" + secrets.token_hex(24)
         CFG.api_key = new_key
         _persist_env("MUSE2API_KEY", new_key)
-        log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
+        log.info("🔑 未检测到 MUSE2API_KEY，已自动生成并写入 .env（掩码: %s…%s）", new_key[:8], new_key[-4:])
     asyncio.create_task(_keepalive_loop())
     asyncio.create_task(_daily_patrol_loop())
     asyncio.create_task(_periodic_sync_loop())
