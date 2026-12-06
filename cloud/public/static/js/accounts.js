@@ -1918,13 +1918,14 @@ const Accounts = {
       const p = a.proxy || {};
       const srv = (p.server || '').trim();
       if (!srv) continue;
-      const key = `${srv.toLowerCase()}|${p.username || ''}`;
+      const key = `${srv.toLowerCase()}|${p.username || ''}|${p.use_front_proxy ? '1' : '0'}`;
       if (!map.has(key)) {
         const ps = a.proxy_status || {};
         map.set(key, {
           server: srv,
           username: p.username || '',
           has_password: Boolean(p.has_password),
+          use_front_proxy: Boolean(p.use_front_proxy),
           source_account_id: a.id,
           count: 1,
           exit_country: ps.exit_country || '',
@@ -2065,6 +2066,7 @@ const Accounts = {
             srvEl.value = btn.dataset.srv || '';
             usrEl.value = btn.dataset.usr || '';
             pwdEl.value = '';
+            if (frontEl) frontEl.checked = btn.dataset.front === '1';
             pwdEl.placeholder = btn.dataset.haspw === '1' ? '••••••（将自动继承已保存密码）' : '';
             lastTestedStatus = null;
             ov.querySelectorAll('.sp-preset-btn').forEach(b => {
@@ -2331,8 +2333,8 @@ const Accounts = {
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${presets.map(pr => `
               <button type="button" class="btn-ghost btn-xs px-reuse-btn"
-                data-src="${esc(pr.source_account_id)}" data-srv="${esc(pr.server)}" data-usr="${esc(pr.username)}" data-haspw="${pr.has_password ? '1' : '0'}">
-                🌐 ${esc(pr.server)}${pr.exit_country ? ` [${esc(pr.exit_country)}]` : ''} · ${pr.count}号在用
+                data-src="${esc(pr.source_account_id)}" data-srv="${esc(pr.server)}" data-usr="${esc(pr.username)}" data-haspw="${pr.has_password ? '1' : '0'}" data-front="${pr.use_front_proxy ? '1' : '0'}">
+                🌐 ${esc(pr.server)}${pr.use_front_proxy ? ' [二级中转]' : ''}${pr.exit_country ? ` [${esc(pr.exit_country)}]` : ''} · ${pr.count}号在用
               </button>`).join('')}
           </div>
         </div>`
@@ -2342,22 +2344,28 @@ const Accounts = {
       wide: true,
       body: `
         <div class="hint mb-3">
-          支持 HTTP 与 SOCKS5 / SOCKS5h（支持直接粘贴含账密的完整代理链接）。该账号的独立 Chrome 窗口、自动登录、会话检测与 API 请求均强制走此节点，失败绝不回退直连。
+          支持 HTTP 与 SOCKS5 / SOCKS5h（支持直接粘贴含账密的完整代理链接）。用户名/密码支持 <code>{account}</code> 动态会话模板（例如 Resin 代理填 <code>user-session-{account}</code>，自动按账号 ID 绑定独立粘性出口 IP）。失败绝不回退直连。
         </div>
         ${presetHtml}
         <div class="form-group mb-3">
           <label>代理地址（可直接粘贴完整 URL）</label>
-          <input type="text" id="pxServer" value="${esc(cur.server || '')}" placeholder="socks5://user:pass@127.0.0.1:7890 或 http://host:8080">
+          <input type="text" id="pxServer" value="${esc(cur.server || '')}" placeholder="socks5://user-session-{account}:pass@host:1080 或 http://host:8080">
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label>用户名（可选）</label>
+            <label>用户名（可选，支持 {account} 模板）</label>
             <input type="text" id="pxUser" value="${esc(cur.username || '')}" autocomplete="off">
           </div>
           <div class="form-group">
             <label>密码（留空且地址/用户名不变时保留原密码）</label>
             <input type="password" id="pxPass" placeholder="${cur.has_password ? '••••••（已保存）' : ''}" autocomplete="new-password">
           </div>
+        </div>
+        <div class="form-group mt-2">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0">
+            <input type="checkbox" id="pxUseFront" style="width:auto" ${cur.use_front_proxy ? 'checked' : ''}>
+            <span>经「设置 → 全局前置中转代理」二级链式转发（前置 → 本落地代理）</span>
+          </label>
         </div>
         <div id="pxResult" class="mt-3 hint">${ps.checked_at ? `上次检测：${ps.proxy_reachable ? '✓ 已连通' : '✗ 未通过'}${ps.exit_ip ? ' · 出口 IP ' + esc(ps.exit_ip) : ''} · ${esc(ps.message || '')}` : '当前尚未测试连通性'}</div>`,
       footer: `
@@ -2370,6 +2378,7 @@ const Accounts = {
         const srvEl = ov.querySelector('#pxServer');
         const usrEl = ov.querySelector('#pxUser');
         const pwdEl = ov.querySelector('#pxPass');
+        const frontEl = ov.querySelector('#pxUseFront');
         const clearReuse = () => {
           reuseSourceId = '';
           ov.querySelectorAll('.px-reuse-btn').forEach(b => {
@@ -2380,6 +2389,7 @@ const Accounts = {
         srvEl.addEventListener('input', clearReuse);
         usrEl.addEventListener('input', clearReuse);
         pwdEl.addEventListener('input', clearReuse);
+        if (frontEl) frontEl.addEventListener('change', clearReuse);
 
         ov.querySelectorAll('.px-reuse-btn').forEach(btn => {
           btn.onclick = () => {
@@ -2387,6 +2397,7 @@ const Accounts = {
             srvEl.value = btn.dataset.srv || '';
             usrEl.value = btn.dataset.usr || '';
             pwdEl.value = '';
+            if (frontEl) frontEl.checked = btn.dataset.front === '1';
             pwdEl.placeholder = btn.dataset.haspw === '1' ? '••••••（将自动继承已保存密码）' : '';
             ov.querySelectorAll('.px-reuse-btn').forEach(b => {
               const on = b === btn;
@@ -2400,8 +2411,9 @@ const Accounts = {
           const server = srvEl.value.trim();
           const username = usrEl.value.trim();
           const password = pwdEl.value;
+          const use_front_proxy = Boolean(frontEl && frontEl.checked);
           if (!server) return null;
-          const obj = { server };
+          const obj = { server, use_front_proxy };
           if (username) obj.username = username;
           if (password !== '') obj.password = password;
           return obj;
@@ -2438,7 +2450,7 @@ const Accounts = {
               method: 'POST',
               body: p ? JSON.stringify({ proxy: p }) : undefined,
             });
-            resBox.innerHTML = `${r.proxy_reachable ? '✓ 代理可达' : '✗ 代理不可达'}${r.exit_ip ? ` · 出口 IP: <b>${esc(r.exit_ip)}</b>` : ''}${r.exit_country ? ` <span class="badge ${r.region_match === false ? 'warn' : 'ok'}">${esc(r.exit_country)}</span>` : ''}${r.session_ok !== null && r.session_ok !== undefined ? ` · 会话: ${r.session_ok ? '有效' : '失败'}` : ''}<br>${esc(r.message || '')}`;
+            resBox.innerHTML = `${r.proxy_reachable ? '✓ 代理可达' : '✗ 代理不可达'}${r.via_front_proxy ? ' <span class="badge">经前置中转</span>' : ''}${r.exit_ip ? ` · 出口 IP: <b>${esc(r.exit_ip)}</b>` : ''}${r.exit_country ? ` <span class="badge ${r.region_match === false ? 'warn' : 'ok'}">${esc(r.exit_country)}</span>` : ''}${r.session_ok !== null && r.session_ok !== undefined ? ` · 会话: ${r.session_ok ? '有效' : '失败'}` : ''}<br>${esc(r.message || '')}`;
             toast(r.ok ? '✓ 代理检测通过' : '代理检测未通过', r.ok ? 'ok' : 'warn');
             if (r.tested_saved_proxy) reloadActiveViews();
           } catch (e) {

@@ -15,6 +15,7 @@ CF_PROJECT="${MUSE_CF_PAGES_PROJECT:-${_cf_proj_from_env:-muse-hub-cloud}}"
 
 echo "==> [1/4] 同步前端静态资源到 cloud/public/"
 cp -f "$ROOT/web/index.html" "$ROOT/cloud/public/index.html"
+cp -f "$ROOT/web/workspace.html" "$ROOT/cloud/public/workspace.html"
 cp -f "$ROOT/web/manifest.json" "$ROOT/cloud/public/manifest.json"
 mkdir -p "$ROOT/cloud/public/static/css" "$ROOT/cloud/public/static/js"
 cp -f "$ROOT/web/icon.svg" "$ROOT/cloud/public/static/icon.svg"
@@ -28,8 +29,8 @@ if [ -n "$VPS_HOST" ]; then
   echo "==> [3/4] 同步核心代码到远程服务器 ($VPS_HOST:$VPS_DIR) 并重启 muse-hub.service"
   COPYFILE_DISABLE=1 tar -C "$ROOT" -czf - \
     app.py store.py engine.py browser_profiles.py browser_fingerprint.py \
-    card_parser.py vault_crypto.py config.py cdp.py proxy.py thumbnails.py \
-    generation_timing.py version.json web \
+    card_parser.py vault_crypto.py config.py cdp.py proxy.py muse_protocol.py desktop_workspace.py thumbnails.py \
+    generation_timing.py requirements.txt version.json web \
     | ssh -o BatchMode=yes "$VPS_HOST" "tar -C $VPS_DIR -xzf - && find $VPS_DIR -name '._*' -delete && systemctl restart muse-hub && sleep 2 && systemctl is-active muse-hub nginx"
 else
   echo "==> [3/4] 未配置 MUSE_VPS_HOST，跳过远程 Linux 服务器同步"

@@ -186,11 +186,13 @@ def build_stealth_script(fp: dict[str, Any], badge_info: dict[str, Any] | None =
     """生成通过 CDP Page.addScriptToEvaluateOnNewDocument 注入的独立指纹与防串号脚本。"""
     cfg = {
         "seed": int(fp.get("seed") or 1337),
+        "fpId": str(fp.get("fp_id") or ""),
         "platform": str(fp.get("platform") or "MacIntel"),
         "cores": int(fp.get("hardware_concurrency") or 8),
         "memory": int(fp.get("device_memory") or 8),
         "screenW": int(fp.get("screen_width") or 1440),
         "screenH": int(fp.get("screen_height") or 900),
+        "timezone": str(fp.get("timezone") or "America/Los_Angeles"),
         "locale": str(fp.get("locale") or "en-US"),
         "languages": [p.split(";")[0].strip() for p in str(fp.get("accept_language") or "en-US,en").split(",") if p.strip()],
         "webglVendor": str(fp.get("webgl_vendor") or "Google Inc. (Apple)"),
@@ -226,6 +228,52 @@ def build_stealth_script(fp: dict[str, Any], badge_info: dict[str, Any] | None =
     defineProp(Screen.prototype, 'height', () => CFG.screenH);
     defineProp(Screen.prototype, 'availWidth', () => CFG.screenW);
     defineProp(Screen.prototype, 'availHeight', () => Math.max(600, CFG.screenH - 36));
+  }}
+
+  // 2b. 时区隔离（保证独立 Chrome 与桌面 WKWebView 返回完全一致的 IANA 时区与 UTC 偏移）
+  if (CFG.timezone) {{
+    try {{
+      const origDTF = Intl.DateTimeFormat;
+      const origResolved = origDTF.prototype.resolvedOptions;
+      const calcOffsetMin = (dateObj) => {{
+        try {{
+          const parts = new origDTF('en-US', {{ timeZone: CFG.timezone, timeZoneName: 'shortOffset' }}).formatToParts(dateObj);
+          const tzPart = parts.find(p => p.type === 'timeZoneName');
+          const txt = tzPart ? tzPart.value : '';
+          if (txt === 'GMT' || txt === 'UTC') return 0;
+          const m = txt.match(/GMT([+-])(\\d{{1,2}})(?::?(\\d{{2}}))?/);
+          if (m) {{
+            const sign = m[1] === '+' ? -1 : 1;
+            return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3] || '0', 10));
+          }}
+        }} catch (e) {{}}
+        return null;
+      }};
+      origDTF.prototype.resolvedOptions = function() {{
+        const opts = origResolved.apply(this, arguments);
+        if (opts && !this.__explicitTZ) {{
+          try {{ opts.timeZone = CFG.timezone; }} catch (e) {{}}
+        }}
+        return opts;
+      }};
+      const WrappedDTF = function(locales, options) {{
+        const explicit = Boolean(options && options.timeZone);
+        const merged = explicit ? options : Object.assign({{}}, options || {{}}, {{ timeZone: CFG.timezone }});
+        const inst = new origDTF(locales || CFG.locale, merged);
+        if (explicit) {{
+          try {{ Object.defineProperty(inst, '__explicitTZ', {{ value: true }}); }} catch (e) {{}}
+        }}
+        return inst;
+      }};
+      WrappedDTF.prototype = origDTF.prototype;
+      WrappedDTF.supportedLocalesOf = origDTF.supportedLocalesOf;
+      Intl.DateTimeFormat = WrappedDTF;
+      const origGetTzOffset = Date.prototype.getTimezoneOffset;
+      Date.prototype.getTimezoneOffset = function() {{
+        const v = calcOffsetMin(this);
+        return v !== null ? v : origGetTzOffset.apply(this, arguments);
+      }};
+    }} catch (e) {{}}
   }}
 
   // 3. WebGL 渲染器/厂商确定性伪装
@@ -316,8 +364,8 @@ def build_stealth_script(fp: dict[str, Any], badge_info: dict[str, Any] | None =
     if (OrigPC) {{
       const isPrivateIce = (candStr) => {{
         if (!candStr || typeof candStr !== 'string') return false;
-        return /\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|fe80:[0-9a-f:]+)\b/i.test(candStr)
-          || /\btyp\s+host\b/i.test(candStr);
+        return /\\b(?:10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+|fe80:[0-9a-f:]+)\\b/i.test(candStr)
+          || /\\btyp\\s+host\\b/i.test(candStr);
       }};
       const WrappedPC = function(config, constraints) {{
         const safeCfg = config && typeof config === 'object'
@@ -334,6 +382,22 @@ def build_stealth_script(fp: dict[str, Any], badge_info: dict[str, Any] | None =
           }}
           return origAddListener(type, listener, opts);
         }};
+        try {{
+          const desc = Object.getOwnPropertyDescriptor(OrigPC.prototype, 'onicecandidate');
+          if (desc && desc.set) {{
+            Object.defineProperty(pc, 'onicecandidate', {{
+              configurable: true,
+              get: () => desc.get ? desc.get.call(pc) : null,
+              set: (fn) => {{
+                if (typeof fn !== 'function') return desc.set.call(pc, fn);
+                return desc.set.call(pc, function(ev) {{
+                  if (ev && ev.candidate && isPrivateIce(ev.candidate.candidate)) return;
+                  return fn.call(this, ev);
+                }});
+              }},
+            }});
+          }}
+        }} catch (e) {{}}
         return pc;
       }};
       WrappedPC.prototype = OrigPC.prototype;

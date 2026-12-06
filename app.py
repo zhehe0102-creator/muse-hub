@@ -64,7 +64,16 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
 from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import normalize_server, request_proxy_context, split_proxy_url
+from muse_protocol import (
+    NATIVE_PROTOCOL_AVAILABLE,
+    MuseNativeFallback,
+    MuseProtocolAuthError,
+    chat_stream_native,
+    extract_meta_cookies_from_text,
+    fetch_meta_email_http,
+    fetch_muse_quota_http,
+)
+from proxy import expand_proxy_template, normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 from vault_crypto import decrypt_vault, encrypt_vault
@@ -162,9 +171,23 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
+def _resolve_effective_proxy(account: dict | None, raw_proxy: dict | None = None) -> dict | None:
+    """展开账号代理中的 {account} 动态会话模板，并在启用时挂接全局前置中转代理链。"""
+    acc = account or {}
+    base = raw_proxy if raw_proxy is not None else acc.get("proxy")
+    if not base or not base.get("server"):
+        return None
+    return expand_proxy_template(
+        base,
+        account_id=str(acc.get("id") or ""),
+        email=str(acc.get("email") or ""),
+        front_proxy=store.get_front_proxy(),
+    )
+
+
 store = Store(CFG)
 engine = MuseEngine(CFG)
-engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
+engine.proxy_resolver = lambda aid: _resolve_effective_proxy(store.get_account(aid))
 engine.fingerprint_resolver = lambda aid: store.ensure_account_fingerprint(aid)
 profiles = BrowserProfileManager(CFG, store)
 profiles.on_account_changed = lambda: _schedule_auto_sync()
@@ -237,13 +260,20 @@ _LAST_API_DISPATCH_LOCK = threading.Lock()
 
 
 def _browser_mutex_excluded_ids() -> set[str]:
-    """当开启窗口互斥保护时，正在打开独立 Chrome 窗口的账号不参与自动 API 调度。"""
+    """当开启窗口互斥保护时，正在打开独立 Chrome 窗口或桌面多号工作台的账号不参与自动 API 调度。"""
     if not store.get_antiban_config().get("browser_mutex", True):
         return set()
+    excluded: set[str] = set()
     try:
-        return set(profiles.list_open_browsers().keys())
+        excluded |= set(profiles.list_open_browsers().keys())
     except Exception:  # noqa: BLE001
-        return set()
+        pass
+    try:
+        from desktop_workspace import active_webview_account_ids
+        excluded |= active_webview_account_ids()
+    except Exception:  # noqa: BLE001
+        pass
+    return excluded
 
 
 def _apply_human_pace(aid: str | None):
@@ -397,9 +427,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def _bind_account_proxy(account: dict):
-    """Pin the selected account's route for the whole operation, including retries."""
+    """Pin the selected account's resolved route (template + optional front chain) for the whole operation."""
     if hasattr(engine, "_ensure_local"):
-        engine._ensure_local().proxy_snapshot = copy.deepcopy(account.get("proxy")) or None
+        engine._ensure_local().proxy_snapshot = copy.deepcopy(_resolve_effective_proxy(account)) or None
 
 
 def _clear_account_proxy():
@@ -414,7 +444,7 @@ def _account_proxy(account: dict):
         local = engine._ensure_local()
         if hasattr(local, "proxy_snapshot"):
             return local.proxy_snapshot
-    return account.get("proxy")
+    return _resolve_effective_proxy(account)
 
 
 @contextmanager
@@ -977,6 +1007,36 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             cur_exp = refreshed.get("cookies_exp")
                     if stop_event.is_set():
                         return
+
+                    # 优先走 Muse 原生 Noise_XX + Protobuf 直连通道（0 浏览器启动，低延迟低内存）；
+                    # 遇 CVM / 握手异常 / 首字前断开则无感回退至现有无头 Chromium CDP 引擎。
+                    used_native = False
+                    ab_cfg = store.get_antiban_config()
+                    if NATIVE_PROTOCOL_AVAILABLE and ab_cfg.get("native_protocol_chat", True):
+                        eff_proxy = _account_proxy(store.get_account(cur_id) or {}) if cur_id else None
+                        try:
+                            for chunk in chat_stream_native(
+                                cur_cookies, prompt, proxy=eff_proxy,
+                                timeout=timeout, stop_event=stop_event,
+                            ):
+                                used_native = True
+                                yielded = True
+                                if not _put_safe(("data", chunk)):
+                                    return
+                                if stop_event.is_set():
+                                    return
+                            if used_native or stop_event.is_set():
+                                if cur_id and used_native:
+                                    store.mark(cur_id, True, "")
+                                    _maybe_piggyback_quota(cur_id, http_only=True)
+                                return
+                        except MuseProtocolAuthError as exc:
+                            raise MuseAuthError(str(exc)) from exc
+                        except MuseNativeFallback as fb:
+                            if yielded:
+                                return
+                            log.info("【原生协议降级】账号 %s 切回 CDP 浏览器通道: %s", cur_id, fb)
+
                     engine.start()
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
@@ -1124,6 +1184,7 @@ class AccountProxy(BaseModel):
     server: str
     username: str = ""
     password: SecretStr | None = None
+    use_front_proxy: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -1166,7 +1227,10 @@ class AccountProxy(BaseModel):
                 raise HTTPException(400, "Enter the proxy password when changing its server or username")
             else:
                 password = ""
-        return {"server": self.server, "username": self.username, "password": password}
+        cfg = {"server": self.server, "username": self.username, "password": password}
+        if self.use_front_proxy:
+            cfg["use_front_proxy"] = True
+        return cfg
 
 
 class AccountRequest(BaseModel):
@@ -1175,6 +1239,7 @@ class AccountRequest(BaseModel):
     color: str = ""
     cookies: dict[str, str] = Field(default_factory=dict)
     cookie_header: str | None = None
+    meta_cookies: dict[str, str] = Field(default_factory=dict)
     batch: str | None = None          # 多行文本，每行一个账号
     expires: dict[str, int] = Field(default_factory=dict)   # cookie 名 -> 过期时间戳
     proxy: AccountProxy | None = None
@@ -1741,6 +1806,11 @@ def parse_any_format(text: str) -> tuple[dict[str, str], dict[str, int]]:
                 cookies: dict[str, str] = {}
                 exps: dict[str, int] = {}
                 for it in items:
+                    if isinstance(it, dict):
+                        dom = str(it.get("domain") or "").lower().lstrip(".")
+                        if dom and (dom == "meta.com" or dom.endswith(".meta.com")
+                                    or dom == "facebook.com" or dom.endswith(".facebook.com")):
+                            continue
                     c, e = _cookie_pairs_from_obj(it)
                     cookies.update(c)
                     exps.update(e)
@@ -1755,6 +1825,10 @@ def parse_any_format(text: str) -> tuple[dict[str, str], dict[str, int]]:
                 continue
             parts = line.split("\t")
             if len(parts) >= 7:
+                dom = parts[0].lower().lstrip(".")
+                if dom and (dom == "meta.com" or dom.endswith(".meta.com")
+                            or dom == "facebook.com" or dom.endswith(".facebook.com")):
+                    continue
                 name, value = parts[5].strip(), parts[6].strip()
                 if name:
                     cookies[name] = value
@@ -3205,7 +3279,17 @@ def import_accounts(payload: dict = Body(...), _=Depends(auth)):
     else:
         cookies, exps = parse_any_format(text)
         if cookies:
-            entries.append(((payload.get("label") or "").strip(), cookies, exps, {}))
+            extra_meta: dict[str, Any] = {}
+            meta_ck = extract_meta_cookies_from_text(text)
+            if meta_ck or cookies.get("hatch_sess"):
+                try:
+                    det_email = fetch_meta_email_http(meta_ck, muse_cookies=cookies, timeout=7.0)
+                    if det_email:
+                        extra_meta["email"] = det_email
+                except Exception:  # noqa: BLE001
+                    pass
+            lbl = (payload.get("label") or "").strip() or extra_meta.get("email") or ""
+            entries.append((lbl, cookies, exps, extra_meta))
     if not entries:
         raise HTTPException(400, "没解析出任何 cookie，请检查粘贴的内容")
     return _import_entries(entries, skip_existing=skip_existing)
@@ -3377,6 +3461,7 @@ async def admin_status(request: Request, sync: bool = False, _=Depends(auth)):
             if not n.startswith(".") and os.path.isfile(os.path.join(CFG.media_dir, n))
         ) if os.path.isdir(CFG.media_dir) else 0,
         "browser_running": bool(engine.proc and engine.proc.poll() is None),
+        "native_protocol_available": NATIVE_PROTOCOL_AVAILABLE,
         "essential_cookies": list(ESSENTIAL_COOKIES),
         "base_url": f"{base}/v1" if base else "",
         "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
@@ -3418,13 +3503,44 @@ def add_account(req: AccountRequest, _=Depends(auth)):
                           "expires_at": acc.get("expires_at")})
 
     cookies = dict(req.cookies)
+    meta_ck = dict(req.meta_cookies or {})
     if req.cookie_header:
         cookies.update(parse_cookie_text(req.cookie_header))
+        extracted_meta = extract_meta_cookies_from_text(req.cookie_header)
+        if extracted_meta:
+            meta_ck.update(extracted_meta)
+    # 若直接把 c_user/xs 混进了 cookies dict，分离到 meta_ck 供邮箱识别，不把 .meta.com 敏感 Cookie 留在 muse.ai 会话里
+    if cookies.get("c_user") and cookies.get("xs"):
+        has_muse_ck = any(k in cookies for k in ESSENTIAL_COOKIES) or any(k.startswith("hatch_") for k in cookies)
+        for mk in ("c_user", "xs", "datr", "sb", "fr"):
+            if cookies.get(mk):
+                if mk not in meta_ck:
+                    meta_ck[mk] = cookies[mk]
+                if has_muse_ck:
+                    cookies.pop(mk, None)
+
+    detected_email = None
     if cookies:
         acc = store.add_account(cookies, req.label, cookies_exp=req.expires,
                                 remark=req.remark, color=req.color)
         seen.append(cookies)
+        if proxy:
+            store.update_account(acc["id"], proxy=proxy)
+        # 仅在账号尚未记录邮箱且携带 .meta.com 或 hatch_sess 登录态时尝试轻量自动识别真实邮箱
+        if not (acc.get("email") or "").strip() and (meta_ck or cookies.get("hatch_sess")):
+            try:
+                eff_p = _resolve_effective_proxy(store.get_account(acc["id"]))
+                detected_email = fetch_meta_email_http(meta_ck, muse_cookies=cookies, proxy=eff_p, timeout=7.0)
+                if detected_email:
+                    upd = {"email": detected_email}
+                    # 若用户未手动起标签，用真实邮箱作显示标签
+                    if not (req.label or "").strip():
+                        upd["label"] = detected_email
+                    acc = store.update_account(acc["id"], **upd) or acc
+            except Exception as exc:  # noqa: BLE001
+                log.debug("自动识别账号邮箱跳过: %s", type(exc).__name__)
         added.append({"id": acc["id"], "label": acc["label"],
+                      "email": acc.get("email") or "",
                       "cookie_count": len(cookies),
                       "expires_at": acc.get("expires_at")})
 
@@ -3433,12 +3549,14 @@ def add_account(req: AccountRequest, _=Depends(auth)):
 
     if proxy:
         for account in added:
-            store.update_account(account["id"], proxy=proxy)
+            if not (store.get_account(account["id"]) or {}).get("proxy"):
+                store.update_account(account["id"], proxy=proxy)
 
     # 只要有一个账号把核心 cookie 凑齐就算通过（批量时按整体判断）
     missing = [n for n in ESSENTIAL_COOKIES
                if not any(n in c for c in seen)]
     return {"added": added, "count": len(added),
+            "detected_email": detected_email,
             "essential_missing": missing,
             "warning": (f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"
                         if missing else "")}
@@ -3964,13 +4082,15 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
     import ipaddress
     import requests
     with _account_operation(aid) as acc:
-        proxy = req.proxy.configuration(acc.get("proxy")) if req is not None else _account_proxy(acc)
-        if not proxy:
+        raw_proxy = req.proxy.configuration(acc.get("proxy")) if req is not None else (acc.get("proxy") or None)
+        if not raw_proxy or not raw_proxy.get("server"):
             raise HTTPException(400, "请输入代理链接或先保存该账号的代理")
-        identity = _proxy_test_identity(proxy, acc.get("cookies"))
+        proxy = _resolve_effective_proxy(acc, raw_proxy=raw_proxy)
+        identity = _proxy_test_identity(raw_proxy, acc.get("cookies"))
         result = {"ok": False, "proxy_configured": True, "proxy_reachable": False,
                   "exit_ip": None, "exit_country": None, "region_match": None,
-                  "session_ok": None, "workspace_status": None}
+                  "session_ok": None, "workspace_status": None,
+                  "via_front_proxy": bool(proxy and proxy.get("upstream_chain"))}
         try:
             # 优先探测出口 IP 与国家代码，失败再回退 api.ipify.org
             with request_proxy_context(proxy) as proxy_options, requests.Session() as session:
@@ -4038,15 +4158,97 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
         tested_saved = False
         with ACCOUNT_POOL.cond:
             current = store.get_account(aid)
-            if current and identity == _proxy_test_identity(proxy, current.get("cookies")):
+            if current and identity == _proxy_test_identity(raw_proxy, current.get("cookies")):
                 # Unsaved routes stay only in memory; saving the exact configuration may adopt this proof.
                 _PROXY_TEST_RECEIPTS[aid] = {"identity": identity, "at": time.monotonic(),
                                            "result": dict(recorded)}
-                tested_saved = proxy == _account_proxy(current)
+                tested_saved = (raw_proxy == (current.get("proxy") or {}))
                 if tested_saved:
                     store.update_account(aid, proxy_status=dict(recorded))
         result["tested_saved_proxy"] = tested_saved
         return result
+
+
+@app.get("/admin/proxy/front")
+def get_front_proxy_config(_=Depends(auth)):
+    """获取全局前置中转代理配置（脱敏，不返回明文密码）。"""
+    return store.public_front_proxy()
+
+
+@app.put("/admin/proxy/front")
+def update_front_proxy_config(payload: dict = Body(...), _=Depends(auth)):
+    """保存全局前置中转代理（前置 → 落地二级链式代理）。"""
+    prev = store.get_front_proxy()
+    enabled = bool(payload.get("enabled", True))
+    server_raw = str(payload.get("server") or "").strip()
+    if not server_raw:
+        res = store.set_front_proxy(None)
+        return {"ok": True, "config": res, "message": "已清空并关闭全局前置中转代理"}
+    try:
+        proxy_model = AccountProxy.model_validate({
+            "server": server_raw,
+            "username": payload.get("username", ""),
+            "password": payload.get("password") if payload.get("password") not in (None, "") else None,
+        })
+        cfg = proxy_model.configuration(prev if prev.get("server") else None)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"前置代理格式有误: {exc}") from None
+    cfg["enabled"] = enabled
+    res = store.set_front_proxy(cfg)
+    return {"ok": True, "config": res, "message": "全局前置中转代理已保存"}
+
+
+@app.post("/admin/proxy/front/test")
+def test_front_proxy_config(payload: dict = Body(default={}), _=Depends(auth)):
+    """测试全局前置中转代理的连通性与出口 IP。"""
+    import ipaddress
+    import requests
+
+    prev = store.get_front_proxy()
+    server_raw = str(payload.get("server") or prev.get("server") or "").strip()
+    if not server_raw:
+        raise HTTPException(400, "请先填写全局前置代理地址")
+    try:
+        proxy_model = AccountProxy.model_validate({
+            "server": server_raw,
+            "username": payload.get("username", prev.get("username", "")),
+            "password": payload.get("password") if payload.get("password") not in (None, "") else None,
+        })
+        cfg = proxy_model.configuration(prev if prev.get("server") else None)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"前置代理格式有误: {exc}") from None
+
+    try:
+        with request_proxy_context(cfg) as proxy_options, requests.Session() as session:
+            session.trust_env = False
+            ip_val = None
+            country_val = None
+            try:
+                geo = session.get("https://ipwho.is/", timeout=(5, 8), allow_redirects=False, **proxy_options)
+                if geo.status_code == 200:
+                    gj = geo.json()
+                    if gj.get("ip"):
+                        ip_val = str(ipaddress.ip_address(gj["ip"]))
+                        country_val = (gj.get("country_code") or "").strip().upper() or None
+            except Exception:  # noqa: BLE001
+                pass
+            if not ip_val:
+                r = session.get("https://api.ipify.org?format=json", timeout=(5, 10), allow_redirects=False, **proxy_options)
+                if r.status_code != 200:
+                    raise MuseProxyError("前置代理出口检测未成功")
+                ip_val = str(ipaddress.ip_address(r.json()["ip"]))
+        return {
+            "ok": True,
+            "exit_ip": ip_val,
+            "exit_country": country_val,
+            "message": f"前置中转连通正常（出口 IP: {ip_val}{f' / {country_val}' if country_val else ''}）",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"前置中转连接失败: {type(exc).__name__}"}
 
 
 @app.post("/admin/proxy/test")
@@ -4059,17 +4261,23 @@ def test_standalone_proxy(payload: dict = Body(...), _=Depends(auth)):
     raw_proxy = payload.get("proxy")
     if source_aid:
         src = store.get_account(source_aid)
-        proxy = (src or {}).get("proxy") or {}
-        if not proxy.get("server"):
+        raw_p = (src or {}).get("proxy") or {}
+        if not raw_p.get("server"):
             raise HTTPException(400, "所选来源账号尚未配置独立代理")
+        proxy = _resolve_effective_proxy(src, raw_proxy=raw_p)
     elif isinstance(raw_proxy, str) and raw_proxy.strip():
         try:
-            proxy = AccountProxy.model_validate({"server": raw_proxy.strip()}).configuration()
+            parsed_p = AccountProxy.model_validate({
+                "server": raw_proxy.strip(),
+                "use_front_proxy": bool(payload.get("use_front_proxy")),
+            }).configuration()
+            proxy = expand_proxy_template(parsed_p, account_id="test", front_proxy=store.get_front_proxy())
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, f"代理格式有误: {exc}") from None
     elif isinstance(raw_proxy, dict) and str(raw_proxy.get("server") or "").strip():
         try:
-            proxy = AccountProxy.model_validate(raw_proxy).configuration()
+            parsed_p = AccountProxy.model_validate(raw_proxy).configuration()
+            proxy = expand_proxy_template(parsed_p, account_id="test", front_proxy=store.get_front_proxy())
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, f"代理格式有误: {exc}") from None
     else:
@@ -4654,9 +4862,9 @@ def open_best_account_browser(_=Depends(auth)):
 
 
 # ------------------------- 云端/后台无头全自动登录 & 批量操作 & 告警巡检 -------------------------
-def _maybe_piggyback_quota(aid: str, min_interval_sec: int = 300):
-    """低风控「搭便车」近实时额度刷新：API 生成刚完成、无头页面仍在当前账号时，
-    若距上次查额度超过 min_interval_sec（默认 5 分钟），顺手点一下 Settings 读取最新额度（0 额外启动/登录）。"""
+def _maybe_piggyback_quota(aid: str, min_interval_sec: int = 300, http_only: bool = False):
+    """低风控「搭便车」近实时额度刷新：优先走纯 HTTP Server Action（~200ms），
+    若未命中且允许页面模式，再顺手点一下当前页面 Settings 读取最新额度。"""
     try:
         acc = store.get_account(aid)
         if not acc:
@@ -4665,7 +4873,15 @@ def _maybe_piggyback_quota(aid: str, min_interval_sec: int = 300):
         last_chk = int(q_old.get("checked_at") or 0)
         if last_chk and (time.time() - last_chk) < min_interval_sec:
             return
-        q_new = engine.quota_on_current_page()
+        q_new = None
+        try:
+            q_new = fetch_muse_quota_http(acc.get("cookies") or {}, proxy=_account_proxy(acc))
+        except MuseProtocolAuthError:
+            return
+        except Exception:  # noqa: BLE001
+            q_new = None
+        if not (isinstance(q_new, dict) and q_new.get("found")) and not http_only:
+            q_new = engine.quota_on_current_page()
         if isinstance(q_new, dict) and q_new.get("found"):
             q_new["checked_at"] = int(time.time())
             store.update_account(aid, quota=q_new)
@@ -4675,14 +4891,31 @@ def _maybe_piggyback_quota(aid: str, min_interval_sec: int = 300):
 
 
 def _refresh_quota_after_login(aid: str):
-    """自动登录成功后顺手低频查一次初始额度，方便智能路由立即可用。"""
+    """自动登录成功后顺手查一次初始额度：先纯 HTTP（不占 GEN_LOCK），未命中再按统一锁序降级 CDP。"""
     try:
+        q = None
+        with _account_operation(aid) as acc:
+            cookies = acc.get("cookies") or {}
+            if not cookies:
+                return
+            try:
+                q = fetch_muse_quota_http(cookies, proxy=_account_proxy(acc))
+            except MuseProtocolAuthError:
+                return
+            except Exception:  # noqa: BLE001
+                q = None
+            if isinstance(q, dict) and q.get("found"):
+                q["checked_at"] = int(time.time())
+                store.update_account(aid, quota=q)
+                _schedule_auto_sync()
+                return
+        # 必须先释放 _account_operation 再按统一锁序 GEN_LOCK -> _account_operation 降级，避免 AB-BA 死锁
         with GEN_LOCK, _account_operation(aid) as acc:
             cookies = acc.get("cookies") or {}
             if not cookies:
                 return
             engine.start()
-            q = engine.quota(cookies, acc.get("cookies_exp"), account_id=aid)
+            q = engine.quota(cookies, acc.get("cookies_exp"), account_id=aid, prefer_http=False)
             if isinstance(q, dict) and q.get("found"):
                 q["checked_at"] = int(time.time())
                 store.update_account(aid, quota=q)
@@ -4772,16 +5005,30 @@ def _run_batch_quota_worker(account_ids: list[str], interval_sec: float = 8.0, n
                         _BATCH_QUOTA_STATE.update(done=idx + 1, message=f"[{idx + 1}/{len(account_ids)}] 跳过正在使用独立窗口的 {lbl}")
                     continue
                 try:
-                    with GEN_LOCK, _account_operation(aid) as locked_acc:
+                    q = None
+                    with _account_operation(aid) as locked_acc:
                         refreshed = _renew_and_persist(aid, wake_vm=False, force=True)
                         ck = (refreshed or locked_acc).get("cookies") or {}
-                        ce = (refreshed or locked_acc).get("cookies_exp") or {}
-                        engine.start()
-                        q = engine.quota(ck, ce, account_id=aid)
+                        try:
+                            q = fetch_muse_quota_http(ck, proxy=_account_proxy(locked_acc))
+                        except MuseProtocolAuthError as exc:
+                            raise MuseAuthError(str(exc)) from exc
+                        except Exception:  # noqa: BLE001
+                            q = None
                         if isinstance(q, dict) and q.get("found"):
                             q["checked_at"] = int(time.time())
                             store.update_account(aid, quota=q, ok=True)
-                        ok_cnt += 1
+                    if not (isinstance(q, dict) and q.get("found")):
+                        # 严格遵循全局锁序 GEN_LOCK -> _account_operation 防止死锁
+                        with GEN_LOCK, _account_operation(aid) as locked_acc:
+                            ck = locked_acc.get("cookies") or {}
+                            ce = locked_acc.get("cookies_exp") or {}
+                            engine.start()
+                            q = engine.quota(ck, ce, account_id=aid, prefer_http=False)
+                            if isinstance(q, dict) and q.get("found"):
+                                q["checked_at"] = int(time.time())
+                                store.update_account(aid, quota=q, ok=True)
+                    ok_cnt += 1
                 except MuseAuthError as exc:
                     store.mark(aid, False, str(exc))
                     fail_cnt += 1
@@ -5189,9 +5436,26 @@ async def query_quota(aid: str, _=Depends(auth)):
         raise HTTPException(400, "该账号尚未登录（无 Cookie），请先点击「去登录」")
 
     def _probe():
+        # 第一步：不占 GEN_LOCK，纯 HTTP Next.js Server Action 查额度（~200ms）
+        q = None
+        with _account_operation(aid) as locked_acc:
+            try:
+                q = fetch_muse_quota_http(locked_acc["cookies"], proxy=_account_proxy(locked_acc))
+            except MuseProtocolAuthError as exc:
+                raise MuseAuthError(str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001
+                log.debug("单号纯 HTTP 查额度回退 CDP (%s): %s", aid, type(exc).__name__)
+                q = None
+            if isinstance(q, dict) and q.get("found"):
+                q["checked_at"] = int(time.time())
+                store.update_account(aid, quota=q)
+                _schedule_auto_sync()
+                return q
+        # 第二步：HTTP 未命中，先退出账号租约再按统一锁序 GEN_LOCK -> _account_operation 降级 CDP（杜绝 AB-BA 死锁）
         with GEN_LOCK, _account_operation(aid) as locked_acc:
             engine.start()
-            q = engine.quota(locked_acc["cookies"], locked_acc.get("cookies_exp"), account_id=aid)
+            q = engine.quota(locked_acc["cookies"], locked_acc.get("cookies_exp"),
+                             account_id=aid, prefer_http=False)
             if not q.get("found"):
                 raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
             q["checked_at"] = int(time.time())
@@ -5804,7 +6068,16 @@ def merge_sync_snapshot_endpoint(payload: dict = Body(...), _=Depends(auth)):
     deleted = payload.get("deleted")
     if not isinstance(accounts, list):
         raise HTTPException(400, "accounts 必须是列表")
-    res = store.merge_sync_snapshot(accounts, deleted if isinstance(deleted, dict) else None)
+    local_cfg = store.get_setting("remote_sync", {}) or {}
+    # 双方均同意才同步代理：本机关闭 include_proxy 时永远拒绝远端覆盖本机代理
+    local_allow = bool(local_cfg.get("include_proxy", False))
+    req_inc = payload.get("include_proxy")
+    include_proxy = local_allow and (bool(req_inc) if req_inc is not None else True)
+    res = store.merge_sync_snapshot(
+        accounts,
+        deleted if isinstance(deleted, dict) else None,
+        include_proxy=include_proxy,
+    )
     snap = store.export_sync_snapshot()
     return {"ok": True, "summary": res, "snapshot": snap}
 
@@ -5816,6 +6089,7 @@ def get_sync_config(_=Depends(auth)):
         "remote_url": cfg.get("remote_url") or "",
         "has_key": bool(cfg.get("remote_key")),
         "auto_sync": bool(cfg.get("auto_sync")),
+        "include_proxy": bool(cfg.get("include_proxy", False)),
         "last_sync_at": cfg.get("last_sync_at"),
         "last_result": cfg.get("last_result") or "",
     }
@@ -5831,10 +6105,12 @@ def put_sync_config(payload: dict = Body(...), _=Depends(auth)):
     else:
         resolved_key = str(remote_key).strip()
     auto_sync = bool(payload["auto_sync"]) if "auto_sync" in payload else bool(prev.get("auto_sync"))
+    include_proxy = bool(payload["include_proxy"]) if "include_proxy" in payload else bool(prev.get("include_proxy", False))
     new_cfg = {
         "remote_url": remote_url,
         "remote_key": resolved_key,
         "auto_sync": auto_sync,
+        "include_proxy": include_proxy,
         "last_sync_at": prev.get("last_sync_at"),
         "last_result": prev.get("last_result") or "",
     }
@@ -5846,6 +6122,7 @@ def put_sync_config(payload: dict = Body(...), _=Depends(auth)):
         "remote_url": remote_url,
         "has_key": bool(resolved_key),
         "auto_sync": auto_sync,
+        "include_proxy": include_proxy,
     }
 
 
@@ -5856,6 +6133,7 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
     cfg = store.get_setting("remote_sync", {}) or {}
     remote_url = str(payload.get("remote_url") or cfg.get("remote_url") or "").strip().rstrip("/")
     remote_key = str(payload.get("remote_key") or cfg.get("remote_key") or "").strip()
+    include_proxy = bool(payload["include_proxy"]) if "include_proxy" in payload else bool(cfg.get("include_proxy", False))
     if not remote_url:
         raise HTTPException(400, "请先填写远程 Muse Hub 地址（例如 https://your-host:18620）")
     _validate_remote_sync_url(remote_url, allow_insecure_http=bool(payload.get("allow_insecure_http")))
@@ -5878,14 +6156,26 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
     local_summary = store.merge_sync_snapshot(
         remote_snap.get("accounts") or [],
         remote_snap.get("deleted") if isinstance(remote_snap.get("deleted"), dict) else None,
+        include_proxy=include_proxy,
     )
     merged_snap = store.export_sync_snapshot()
+    push_accounts = merged_snap["accounts"]
+    if not include_proxy:
+        # 剥离本机代理再推送，确保不把 Mac 的 127.0.0.1 代理覆盖到远端 VPS
+        push_accounts = [
+            {k: v for k, v in a.items() if k not in ("proxy", "proxy_status")}
+            for a in push_accounts
+        ]
 
     try:
         r_push = requests.post(
             f"{remote_url}/admin/sync/merge",
             headers=headers,
-            json={"accounts": merged_snap["accounts"], "deleted": merged_snap["deleted"]},
+            json={
+                "accounts": push_accounts,
+                "deleted": merged_snap["deleted"],
+                "include_proxy": include_proxy,
+            },
             timeout=15,
         )
         r_push.raise_for_status()
@@ -5902,6 +6192,7 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
     msg = (
         f"同步成功 · 本地(+{local_summary['added']}/更新{local_summary['updated']})"
         f" · 远端(+{remote_summary.get('added', 0)}/更新{remote_summary.get('updated', 0)})"
+        + ("" if include_proxy else " · 已保留各端本机代理")
     )
     # 定时空同步不再每 45 秒重写 settings.json，仅在有实际变更、手动触发或间隔超 10 分钟时落盘
     prev_sync_at = int(cfg.get("last_sync_at") or 0)
@@ -5910,6 +6201,7 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
             "remote_url": remote_url,
             "remote_key": remote_key,
             "auto_sync": bool(cfg.get("auto_sync")),
+            "include_proxy": include_proxy,
             "last_sync_at": now_ts,
             "last_result": msg,
         })
@@ -5998,19 +6290,26 @@ def _probe_account_sync(aid: str, check_quota: bool = False, wake_vm: bool | Non
                 else f"保活状态异常 ({res.get('status') or 'unknown'})",
             )
             quota = acc.get("quota")
-            if check_quota and GEN_LOCK.acquire(blocking=False):
+            if check_quota:
                 try:
-                    engine.start()
-                    quota = engine.quota(res["cookies"], res["cookies_exp"],
-                                         account_id=aid)
-                    if not quota.get("found"):
-                        raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
-                    quota["checked_at"] = int(time.time())
-                    store.update_account(aid, quota=quota)
+                    http_q = fetch_muse_quota_http(res["cookies"], proxy=_account_proxy(acc))
+                    if isinstance(http_q, dict) and http_q.get("found"):
+                        http_q["checked_at"] = int(time.time())
+                        quota = http_q
+                        store.update_account(aid, quota=quota)
+                    elif GEN_LOCK.acquire(blocking=False):
+                        try:
+                            engine.start()
+                            quota = engine.quota(res["cookies"], res["cookies_exp"],
+                                                 account_id=aid, prefer_http=False)
+                            if not quota.get("found"):
+                                raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
+                            quota["checked_at"] = int(time.time())
+                            store.update_account(aid, quota=quota)
+                        finally:
+                            GEN_LOCK.release()
                 except Exception as qe:  # noqa: BLE001
                     log.warning("读取账号 %s 额度失败: %s", aid, qe)
-                finally:
-                    GEN_LOCK.release()
             updated = store.get_account(aid) or {}
             return {
                 "ok": True,
@@ -6048,12 +6347,22 @@ async def run_keepalive_all(force: bool = False) -> dict:
         try:
             include_disabled = getattr(CFG, "keepalive_disabled_accounts", False)
             conservative = getattr(CFG, "conservative_mode", False)
+            ab_cfg = store.get_antiban_config()
+            same_proxy_limit = bool(ab_cfg.get("same_proxy_one_per_cycle", True)) and not force
+            interval_min = int(ab_cfg.get("keepalive_interval_min", 15))
             interval_sec = 12 * 3600 if conservative else 6 * 3600
             expiry_window = 24 * 3600 if conservative else 36 * 3600
             accounts = [
                 a for a in store.list_accounts()
                 if (include_disabled or a.get("enabled", True)) and not a.get("pending") and a.get("cookie_count")
             ]
+            # 紧急程度排序：异常/未检 > 最临期 > 最久未保活，保证同代理防限流时优先续期最紧急的号
+            accounts.sort(key=lambda a: (
+                0 if a.get("ok") is not True else 1,
+                int(a.get("expires_at") or (now + 9999999)),
+                int(a.get("last_keepalive") or 0),
+            ))
+            seen_proxy_keys: set[str] = set()
             for a in accounts:
                 aid = a["id"]
                 label = a.get("label", aid)
@@ -6071,6 +6380,23 @@ async def run_keepalive_all(force: bool = False) -> dict:
                     skipped.append({"id": aid, "label": label, "reason": "会话充足且近期已保活"})
                     continue
 
+                # 若账号正忙或打开了独立窗口，跳过且不消耗该代理本轮的同代理防限流名额
+                if aid in ACCOUNT_POOL.busy_snapshot() or aid in profiles.list_open_browsers():
+                    skipped.append({"id": aid, "label": label, "reason": "账号正在使用中，跳过本轮保活"})
+                    continue
+
+                if same_proxy_limit:
+                    p_info = a.get("proxy") if isinstance(a.get("proxy"), dict) else {}
+                    p_srv = str(p_info.get("server") or "").strip().lower()
+                    # 带 {account} 模板的代理每个账号都有独立会话出口，不视为同代理冲突
+                    p_usr = str(p_info.get("username") or "")
+                    has_dyn_tpl = "{account" in p_usr or "{email_user}" in p_usr
+                    proxy_key = "direct" if not p_srv else (f"tpl:{aid}" if has_dyn_tpl else f"{p_srv}|{p_usr}")
+                    if proxy_key in seen_proxy_keys:
+                        skipped.append({"id": aid, "label": label, "reason": "同代理防限流：本轮该代理已执行保活，顺延下轮"})
+                        continue
+                    seen_proxy_keys.add(proxy_key)
+
                 log.info("【自动保活】正在为账号 %s (%s) 执行轻量续期...", label, aid)
                 res = await asyncio.to_thread(_probe_account_sync, aid, False)
                 results.append(res)
@@ -6083,9 +6409,11 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 "refreshed": results,
                 "skipped_count": len(skipped),
                 "skipped": skipped,
+                "same_proxy_one_per_cycle": same_proxy_limit,
             }
             KEEPALIVE_STATE["last_result"] = summary
-            KEEPALIVE_STATE["next_run"] = now + 900
+            KEEPALIVE_STATE["interval_min"] = interval_min
+            KEEPALIVE_STATE["next_run"] = (now + interval_min * 60) if interval_min > 0 else None
             return summary
         finally:
             KEEPALIVE_STATE["running"] = False
@@ -6416,9 +6744,11 @@ async def trigger_auto_relogin(payload: dict = Body(default={}), _=Depends(auth)
 
 
 async def _keepalive_loop():
-    """后台常驻守护任务：保守模式下仅在临期时轻量保活且不预热无头浏览器；若启用自动续登则对临期号错峰重登。"""
+    """后台常驻守护任务：支持自定义保活频控（0=仅手动，1~120 分钟）、同代理防限流与临期自动无头续登。"""
     conservative = getattr(CFG, "conservative_mode", False)
-    log.info("【自动保活守护进程】已启动（保守模式=%s，检测周期: 15 分钟）", conservative)
+    init_interval = int(store.get_antiban_config().get("keepalive_interval_min", 15))
+    log.info("【自动保活守护进程】已启动（保守模式=%s，保活周期: %s）",
+             conservative, "仅手动" if init_interval == 0 else f"{init_interval} 分钟")
     await asyncio.sleep(1)
     if not conservative:
         try:
@@ -6429,22 +6759,45 @@ async def _keepalive_loop():
             await asyncio.to_thread(_warmup_browser_sync)
         except Exception as e:  # noqa: BLE001
             log.warning("【浏览器预热】异常: %s", e)
+    last_relogin_check = 0.0
     while True:
+        ab_cfg = store.get_antiban_config()
+        interval_min = max(0, min(120, int(ab_cfg.get("keepalive_interval_min", 15))))
+        KEEPALIVE_STATE["interval_min"] = interval_min
         if not conservative:
             try:
                 await asyncio.to_thread(_check_update_sync, True)
             except Exception:
                 pass
-        try:
-            await run_keepalive_all(force=False)
-        except Exception as e:  # noqa: BLE001
-            log.error("【自动保活守护进程】轮询异常: %s", e)
-        try:
-            if store.get_auto_relogin_config().get("enabled"):
-                await run_auto_relogin_sweep(force_aid=None, ignore_enabled=False)
-        except Exception as e:  # noqa: BLE001
-            log.error("【临期自动续登守护】异常: %s", e)
-        await asyncio.sleep(900)
+        if interval_min > 0:
+            try:
+                await run_keepalive_all(force=False)
+            except Exception as e:  # noqa: BLE001
+                log.error("【自动保活守护进程】轮询异常: %s", e)
+        else:
+            KEEPALIVE_STATE["next_run"] = None
+
+        now_mono = time.monotonic()
+        if (now_mono - last_relogin_check) >= 300.0:
+            last_relogin_check = now_mono
+            try:
+                if store.get_auto_relogin_config().get("enabled"):
+                    await run_auto_relogin_sweep(force_aid=None, ignore_enabled=False)
+            except Exception as e:  # noqa: BLE001
+                log.error("【临期自动续登守护】异常: %s", e)
+
+        # 分段等待（每 15 秒检查一次保活间隔是否被用户动态调整，修改后立即生效）
+        sleep_total = (interval_min * 60) if interval_min > 0 else 60
+        if interval_min > 0:
+            KEEPALIVE_STATE["next_run"] = int(time.time()) + sleep_total
+        slept = 0
+        while slept < sleep_total:
+            step = min(15, sleep_total - slept)
+            await asyncio.sleep(step)
+            slept += step
+            cur_min = max(0, min(120, int(store.get_antiban_config().get("keepalive_interval_min", 15))))
+            if cur_min != interval_min:
+                break
 
 
 @app.post("/admin/accounts/keepalive")
@@ -6477,6 +6830,7 @@ MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "browser_profiles.py", "browser_fingerprint.py",
     "card_parser.py", "vault_crypto.py", "cdp.py", "config.py", "proxy.py",
+    "muse_protocol.py", "desktop_workspace.py",
     "generation_timing.py", "thumbnails.py", "README.md", "version.json",
     "requirements.txt", "Dockerfile", "docker-compose.yml", ".env.example",
     ".gitignore", "LICENSE", "start.sh", "deploy-all.sh",
@@ -6783,8 +7137,23 @@ async def _startup():
     asyncio.create_task(_periodic_sync_loop())
 
 
+from desktop_workspace import close_all_webview_relays, register_workspace_routes
+
+register_workspace_routes(
+    app,
+    cfg=CFG,
+    store=store,
+    auth=auth,
+    static_dir=STATIC_DIR,
+    resolve_effective_proxy=_resolve_effective_proxy,
+    schedule_auto_sync=_schedule_auto_sync,
+    profiles=profiles,
+)
+
+
 @app.on_event("shutdown")
 def _shutdown():
     store.flush_pending_settings()
+    close_all_webview_relays()
     profiles.close_all()
     engine.stop()

@@ -18,11 +18,12 @@ const Settings = {
       const openCount = Object.keys(st.open_browsers || {}).length;
       $('settingsStatus').innerHTML = `
         账号 ${s.total || 0} 个（可用 ${s.healthy || 0} · 待登录 ${s.pending || 0} · 异常 ${s.error || 0} · 禁用 ${s.disabled || 0}）<br>
-        独立 Chrome 窗口：${openCount} 个运行中 · API 生成浏览器：${st.browser_running ? '运行中' : '空闲'}<br>
+        独立 Chrome 窗口：${openCount} 个运行中 · API 生成浏览器：${st.browser_running ? '运行中' : '空闲'} · 原生 Noise 直连：${st.native_protocol_available ? '已就绪（优先免浏览器对话/纯 HTTP 查额度）' : '未启用（回退浏览器模式）'}<br>
         运行策略：${st.conservative_mode ? '低风控保守模式（默认不预热无头、后台不盲目唤醒 VM）' : '常规保活模式'}<br>
         媒体文件：${st.media_count || 0} 个`;
 
       await this.loadNetworkAndSync();
+      await this.loadFrontProxy();
       await this.loadSubkeys();
       await this.loadSnapshots();
       await this.loadAlertsConfig();
@@ -357,6 +358,7 @@ const Settings = {
         $('inSyncKey').placeholder = syncCfg.has_key ? '••••••（已保存，留空不改）' : 'm2a_...';
       }
       if ($('chkAutoSync')) $('chkAutoSync').checked = Boolean(syncCfg.auto_sync);
+      if ($('chkSyncIncludeProxy')) $('chkSyncIncludeProxy').checked = Boolean(syncCfg.include_proxy);
       if ($('syncStatusText')) {
         $('syncStatusText').textContent = syncCfg.last_sync_at
           ? `上次同步：${fmtTime(syncCfg.last_sync_at)} · ${syncCfg.last_result || '成功'}`
@@ -419,14 +421,86 @@ const Settings = {
     }
   },
 
+  async loadFrontProxy() {
+    try {
+      const fp = await api('/admin/proxy/front');
+      if ($('fpEnabled')) $('fpEnabled').checked = Boolean(fp.enabled);
+      if ($('fpServer')) $('fpServer').value = fp.server || '';
+      if ($('fpUser')) $('fpUser').value = fp.username || '';
+      if ($('fpPass')) {
+        $('fpPass').value = '';
+        $('fpPass').placeholder = fp.has_password ? '••••••（已保存，留空不改）' : '';
+      }
+      if ($('fpStatusText')) {
+        $('fpStatusText').textContent = fp.server
+          ? `当前前置中转：${fp.server}（${fp.enabled ? '已启用，供勾选二级中转的账号使用' : '已保存但未启用'}）`
+          : '尚未配置全局前置中转代理';
+      }
+    } catch (e) { /* 云端纯静态节点忽略 */ }
+  },
+
+  async saveFrontProxy() {
+    const server = ($('fpServer')?.value || '').trim();
+    const username = ($('fpUser')?.value || '').trim();
+    const password = $('fpPass')?.value ?? '';
+    const enabled = Boolean($('fpEnabled')?.checked);
+    const payload = { enabled, server, username };
+    if (password !== '') payload.password = password;
+    try {
+      const r = await api('/admin/proxy/front', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      toast('✓ ' + (r.message || '全局前置代理已保存'), 'ok');
+      await this.loadFrontProxy();
+    } catch (e) {
+      toast('保存失败：' + e.message, 'bad');
+    }
+  },
+
+  async clearFrontProxy() {
+    try {
+      await api('/admin/proxy/front', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: false, server: '' }),
+      });
+      toast('✓ 已清空全局前置中转代理', 'ok');
+      await this.loadFrontProxy();
+    } catch (e) {
+      toast('清空失败：' + e.message, 'bad');
+    }
+  },
+
+  async testFrontProxy() {
+    const server = ($('fpServer')?.value || '').trim();
+    const username = ($('fpUser')?.value || '').trim();
+    const password = $('fpPass')?.value ?? '';
+    const stEl = $('fpStatusText');
+    if (stEl) stEl.textContent = '正在测试全局前置代理连通性…';
+    try {
+      const payload = { server, username };
+      if (password !== '') payload.password = password;
+      const r = await api('/admin/proxy/front/test', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (stEl) stEl.textContent = r.message || (r.ok ? '前置连通正常' : '前置连接失败');
+      toast(r.ok ? ('✓ ' + (r.message || '前置连通正常')) : (r.message || '前置连接失败'), r.ok ? 'ok' : 'warn');
+    } catch (e) {
+      if (stEl) stEl.textContent = '测试出错：' + e.message;
+      toast('测试失败：' + e.message, 'bad');
+    }
+  },
+
   async saveSyncConfig() {
     const remote_url = $('inSyncUrl').value.trim();
     const remote_key = $('inSyncKey').value.trim();
     const auto_sync = $('chkAutoSync') ? $('chkAutoSync').checked : false;
+    const include_proxy = $('chkSyncIncludeProxy') ? $('chkSyncIncludeProxy').checked : false;
     try {
       await api('/admin/sync/config', {
         method: 'PUT',
-        body: JSON.stringify({ remote_url, remote_key, auto_sync }),
+        body: JSON.stringify({ remote_url, remote_key, auto_sync, include_proxy }),
       });
       toast('✓ 远程同步配置已保存', 'ok');
       await this.loadNetworkAndSync();
@@ -438,11 +512,12 @@ const Settings = {
   async syncRemote() {
     const remote_url = $('inSyncUrl') ? $('inSyncUrl').value.trim() : '';
     const remote_key = $('inSyncKey') ? $('inSyncKey').value.trim() : '';
+    const include_proxy = $('chkSyncIncludeProxy') ? $('chkSyncIncludeProxy').checked : false;
     toast('正在与远程节点双向合并账号数据…');
     try {
       const r = await api('/admin/sync/remote', {
         method: 'POST',
-        body: JSON.stringify({ remote_url, remote_key }),
+        body: JSON.stringify({ remote_url, remote_key, include_proxy }),
       });
       toast('✓ ' + (r.message || '同步完成'), 'ok');
       await this.loadNetworkAndSync();

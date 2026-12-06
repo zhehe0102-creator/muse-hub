@@ -26,6 +26,11 @@
       <span class="brand-text">Muse Hub</span>
     </div>
 
+    <button class="side-nav-item" id="navOpenWorkspace" title="打开多号实时工作台（内嵌 Muse 网页秒切）" onclick="if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.museDesktop){window.webkit.messageHandlers.museDesktop.postMessage({action:'enterWorkspace'});}else{window.open('/workspace-sidebar','_blank');}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+      <span class="nav-label">工作台</span>
+    </button>
+
     <button class="side-nav-item active" data-page="accounts" title="账号库">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       <span class="nav-label">账号库</span>
@@ -248,6 +253,8 @@
           <label class="ab-check"><input type="checkbox" id="abPreflightIp" checked><span><b>开窗同 IP 预检</b>（多开同出口/直连窗口前弹出防关联警告）</span></label>
           <label class="ab-check"><input type="checkbox" id="abMacosNotify" checked><span><b>macOS 原生桌面通知</b>（出片完成或触发熔断冷却时弹窗提醒）</span></label>
           <label class="ab-check"><input type="checkbox" id="abSmartQuota" checked><span><b>智能额度感知路由</b>（优先消耗快重置的免费周额度，保护不过期额外额度）</span></label>
+          <label class="ab-check"><input type="checkbox" id="abSameProxyOne" checked><span><b>同代理防限流保活</b>（每轮自动保活同一代理最多放行 1 个账号，降低连坐风险）</span></label>
+          <label class="ab-check"><input type="checkbox" id="abNativeChat" checked><span><b>Muse 原生协议直连对话</b>（Noise 加密直连免开浏览器，遇 CVM/异常自动回退）</span></label>
         </div>
         <div class="form-row mt-2">
           <div class="form-group">
@@ -273,6 +280,10 @@
           <div class="form-group">
             <label>会话亲和加速（秒，0=关）</label>
             <input type="number" id="abStickyTtl" min="0" max="3600" value="600">
+          </div>
+          <div class="form-group">
+            <label>自动保活周期（分，0=仅手动）</label>
+            <input type="number" id="abKeepaliveMin" min="0" max="120" value="15">
           </div>
         </div>
       </div>
@@ -802,7 +813,46 @@
             <span>每次新增、编辑或删除账号后，后台自动双向同步到远程节点</span>
           </label>
         </div>
+        <div class="form-group mt-2">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0">
+            <input type="checkbox" id="chkSyncIncludeProxy" style="width:auto" onchange="Settings.saveSyncConfig()">
+            <span>同步时覆盖账号代理配置（跨 Mac 与云端 VPS 建议保持关闭，保留各端本机代理）</span>
+          </label>
+        </div>
         <div id="syncStatusText" class="hint mt-2">尚未配置远程双向同步</div>
+      </div>
+
+      <!-- 全局前置中转代理（二级链式：前置 → 落地） -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🌐 全局前置中转代理（二级链式：前置 → 落地）</div>
+          <div class="flex gap-2" style="flex-wrap:wrap">
+            <button type="button" class="btn-ghost btn-sm" onclick="Settings.testFrontProxy()">测试前置连通</button>
+            <button type="button" class="btn-ghost btn-sm" onclick="Settings.clearFrontProxy()">清空前置</button>
+            <button type="button" class="btn-primary btn-sm" onclick="Settings.saveFrontProxy()">保存前置代理</button>
+          </div>
+        </div>
+        <div class="hint mb-3">
+          当账号落地住宅代理在国内网络或部分机房无法直连时，可在此配置本机 Clash/机场或海外跳板机作为<b>前置中转</b>；在账号代理弹窗勾选「经全局前置线路二级中转」后，流量将严格按 <code>本机 → 前置中转 → 账号落地代理 → Muse</code> 两跳转发，任一环节失败绝不退回直连。
+        </div>
+        <div class="ab-toggle-row mb-2">
+          <label class="ab-check"><input type="checkbox" id="fpEnabled"><span><b>启用全局前置中转</b>（仅对勾选了二级中转的账号生效）</span></label>
+        </div>
+        <div class="form-row">
+          <div class="form-group" style="flex:2">
+            <label>前置代理地址（支持 http:// 或 socks5://，可直接粘贴含账密链接）</label>
+            <input type="text" id="fpServer" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891">
+          </div>
+          <div class="form-group" style="flex:1">
+            <label>用户名（可选）</label>
+            <input type="text" id="fpUser" autocomplete="off">
+          </div>
+          <div class="form-group" style="flex:1">
+            <label>密码（留空保留原密码）</label>
+            <input type="password" id="fpPass" autocomplete="new-password">
+          </div>
+        </div>
+        <div id="fpStatusText" class="hint mt-2">尚未配置全局前置中转代理</div>
       </div>
 
       <!-- 定时错峰巡检与手机告警推送 -->

@@ -1,9 +1,11 @@
-"""Per-account HTTP proxies and a loopback authentication relay for Chromium."""
+"""Per-account HTTP/SOCKS5 proxies, `{account}` session templates, upstream front-proxy chaining,
+and a loopback authentication relay for Chromium & native protocol sockets."""
 from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
 import ipaddress
+import re
 import select
 import socket
 import socketserver
@@ -47,14 +49,192 @@ def split_proxy_url(value: dict) -> dict:
 
 
 def public_proxy(proxy: dict | None) -> dict | None:
-    if not proxy:
+    if not proxy or not proxy.get("server"):
         return None
-    return {"server": proxy["server"], "username": proxy.get("username", ""),
-            "has_password": bool(proxy.get("password"))}
+    out = {
+        "server": proxy["server"],
+        "username": proxy.get("username", ""),
+        "has_password": bool(proxy.get("password")),
+    }
+    if proxy.get("use_front_proxy"):
+        out["use_front_proxy"] = True
+    return out
+
+
+def _sanitize_account_token(raw: str) -> str:
+    """将账号 ID/邮箱前缀清洗为仅含字母、数字、下划线和短横线的代理会话标识。"""
+    tok = re.sub(r"[^A-Za-z0-9_-]", "", str(raw or "").strip())
+    return (tok[:48] if tok else "default")
+
+
+def expand_proxy_template(
+    proxy: dict | None,
+    account_id: str = "",
+    email: str = "",
+    front_proxy: dict | None = None,
+) -> dict | None:
+    """展开 Resin 等动态会话代理模板中的 `{account}` / `{account_id}` 占位符，并按需挂接全局前置中转链。
+
+    不会修改入参 dict；若 proxy 为空则返回 None。
+    """
+    if not proxy or not proxy.get("server"):
+        return None
+    out = dict(proxy)
+    # 优先使用稳定唯一的 account_id，其次回退到邮箱前缀
+    base_token = _sanitize_account_token(account_id or (email.split("@", 1)[0] if email else ""))
+    email_token = _sanitize_account_token(email.split("@", 1)[0] if email else account_id)
+
+    for key in ("username", "password"):
+        val = out.get(key)
+        if isinstance(val, str) and "{" in val:
+            out[key] = (
+                val.replace("{account}", base_token)
+                   .replace("{account_id}", base_token)
+                   .replace("{email_user}", email_token)
+            )
+    # 若已附带上游前置代理链且账号启用了 use_front_proxy，则固化到 resolved dict 中
+    if front_proxy and front_proxy.get("enabled") and front_proxy.get("server") and out.get("use_front_proxy"):
+        fp_clean = {
+            "server": normalize_server(front_proxy["server"]),
+            "username": str(front_proxy.get("username") or ""),
+            "password": str(front_proxy.get("password") or ""),
+        }
+        # 避免前置与落地指向同一地址形成自环
+        if fp_clean["server"] != out.get("server"):
+            out["upstream_chain"] = fp_clean
+    elif "upstream_chain" in out and not out.get("use_front_proxy"):
+        out.pop("upstream_chain", None)
+    return out
+
+
+def _proxy_spec(proxy: dict) -> tuple[str, str, int, bytes, bytes, bytes | None]:
+    """解析单个代理配置为 (scheme, host, port, user_bytes, pass_bytes, basic_auth_header)。"""
+    parsed = urlsplit(normalize_server(proxy["server"]))
+    scheme = parsed.scheme
+    host = parsed.hostname or ""
+    port = int(parsed.port or (1080 if scheme in ("socks5", "socks5h") else 80))
+    username = str(proxy.get("username") or "").encode("latin-1")
+    password = str(proxy.get("password") or "").encode("latin-1")
+    if scheme in ("socks5", "socks5h") and (len(username) > 255 or len(password) > 255):
+        raise ValueError("SOCKS5 credentials must not exceed 255 bytes")
+    auth_hdr = None
+    if username or password:
+        auth_hdr = b"Basic " + base64.b64encode(username + b":" + password)
+    return scheme, host, port, username, password, auth_hdr
+
+
+def _read_exact(sock: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise OSError("Proxy closed the connection unexpectedly")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _read_http_header_block(sock: socket.socket, max_bytes: int = 32768) -> bytes:
+    head = bytearray()
+    while not head.endswith(b"\r\n\r\n"):
+        b = sock.recv(1)
+        if not b:
+            raise OSError("HTTP proxy closed the connection during CONNECT")
+        head.extend(b)
+        if len(head) > max_bytes:
+            raise OSError("HTTP proxy response header too large")
+    return bytes(head)
+
+
+def _socks5_handshake(sock: socket.socket, username: bytes, password: bytes, target_host: str, target_port: int):
+    """在已建立的 TCP/隧道 socket 上执行标准 SOCKS5 握手并 CONNECT 到目标主机端口。"""
+    method = 2 if (username or password) else 0
+    sock.sendall(bytes((5, 1, method)))
+    if _read_exact(sock, 2) != bytes((5, method)):
+        raise OSError("SOCKS5 authentication method rejected")
+    if method == 2:
+        sock.sendall(bytes((1, len(username))) + username + bytes((len(password),)) + password)
+        if _read_exact(sock, 2) != bytes((1, 0)):
+            raise OSError("SOCKS5 authentication failed")
+    try:
+        address = ipaddress.ip_address(target_host)
+    except ValueError:
+        domain = target_host.encode("idna")
+        if not 1 <= len(domain) <= 255:
+            raise OSError("SOCKS5 hostname is invalid")
+        destination = bytes((3, len(domain))) + domain
+    else:
+        destination = bytes((1 if address.version == 4 else 4,)) + address.packed
+    sock.sendall(bytes((5, 1, 0)) + destination + int(target_port).to_bytes(2, "big"))
+    reply = _read_exact(sock, 4)
+    if reply[:3] != bytes((5, 0, 0)):
+        raise OSError(f"SOCKS5 connection rejected (code={reply[1]})")
+    length = {1: 4, 4: 16}.get(reply[3])
+    if reply[3] == 3:
+        length = _read_exact(sock, 1)[0]
+    if length is None:
+        raise OSError("SOCKS5 response is invalid")
+    _read_exact(sock, length + 2)
+
+
+def _http_connect_handshake(sock: socket.socket, auth_hdr: bytes | None, target_host: str, target_port: int):
+    """在已建立的 TCP/隧道 socket 上发送 HTTP CONNECT 隧道握手。"""
+    host_str = f"[{target_host}]" if ":" in target_host else target_host
+    authority = f"{host_str}:{int(target_port)}".encode("ascii")
+    lines = [
+        b"CONNECT " + authority + b" HTTP/1.1",
+        b"Host: " + authority,
+        b"Proxy-Connection: keep-alive",
+    ]
+    if auth_hdr:
+        lines.append(b"Proxy-Authorization: " + auth_hdr)
+    sock.sendall(b"\r\n".join(lines) + b"\r\n\r\n")
+    resp = _read_http_header_block(sock)
+    status_line = resp.split(b"\r\n", 1)[0]
+    parts = status_line.split(b" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit() or not (200 <= int(parts[1]) < 300):
+        code = parts[1].decode("ascii", "replace") if len(parts) >= 2 else "unknown"
+        raise OSError(f"HTTP proxy CONNECT rejected (status={code})")
+
+
+def _open_chained_transport(landing_proxy: dict, timeout: float = 15.0) -> socket.socket:
+    """连接到落地代理的 TCP 端点；若配置了 upstream_chain（全局前置代理），则先经前置代理打通隧道再连落地代理，绝不回退直连。"""
+    _, land_host, land_port, _, _, _ = _proxy_spec(landing_proxy)
+    upstream_chain = landing_proxy.get("upstream_chain")
+    if not isinstance(upstream_chain, dict) or not upstream_chain.get("server"):
+        return socket.create_connection((land_host, land_port), timeout=timeout)
+
+    up_scheme, up_host, up_port, up_user, up_pass, up_auth = _proxy_spec(upstream_chain)
+    sock = socket.create_connection((up_host, up_port), timeout=timeout)
+    try:
+        if up_scheme in ("socks5", "socks5h"):
+            _socks5_handshake(sock, up_user, up_pass, land_host, land_port)
+        else:
+            _http_connect_handshake(sock, up_auth, land_host, land_port)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def connect_via_proxy(target_host: str, target_port: int, proxy: dict | None, timeout: float = 15.0) -> socket.socket:
+    """建立到 (target_host, target_port) 的原始 TCP 隧道（支持直连、HTTP 代理、SOCKS5 代理、以及 前置→落地 二级链式代理）。"""
+    if not proxy or not proxy.get("server"):
+        return socket.create_connection((target_host, int(target_port)), timeout=timeout)
+    scheme, _, _, username, password, auth_hdr = _proxy_spec(proxy)
+    sock = _open_chained_transport(proxy, timeout=timeout)
+    try:
+        if scheme in ("socks5", "socks5h"):
+            _socks5_handshake(sock, username, password, target_host, int(target_port))
+        else:
+            _http_connect_handshake(sock, auth_hdr, target_host, int(target_port))
+        return sock
+    except Exception:
+        sock.close()
+        raise
 
 
 def request_proxies(proxy: dict | None) -> dict:
-    if not proxy:
+    if not proxy or not proxy.get("server"):
         return {}
     parsed = urlsplit(proxy["server"])
     auth = ""
@@ -66,8 +246,14 @@ def request_proxies(proxy: dict | None) -> dict:
 
 @contextmanager
 def request_proxy_context(proxy: dict | None):
-    """requests uses its native HTTP path or a short-lived local SOCKS adapter."""
-    if proxy and urlsplit(proxy["server"]).scheme in ("socks5", "socks5h"):
+    """requests uses its native HTTP path, or a short-lived local relay for SOCKS5 / two-hop upstream chains."""
+    needs_relay = bool(
+        proxy and proxy.get("server") and (
+            urlsplit(proxy["server"]).scheme in ("socks5", "socks5h")
+            or isinstance(proxy.get("upstream_chain"), dict) and proxy["upstream_chain"].get("server")
+        )
+    )
+    if needs_relay:
         relay = HTTPProxyRelay(proxy)
         try:
             yield {"proxies": {"http": relay.url, "https": relay.url}}
@@ -131,7 +317,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     headers.append(b"Connection: close")
                     upstream.sendall(b"\r\n".join([request_line, *headers]) + b"\r\n\r\n")
             else:
-                upstream = socket.create_connection(relay.address, timeout=15)
+                upstream = relay.open_landing_socket(timeout=15)
                 if not relay.track(upstream):
                     return
                 if relay.authorization:
@@ -139,15 +325,38 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                 if method != b"CONNECT":
                     headers.append(b"Connection: close")
                 upstream.sendall(b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n")
-            client.settimeout(30)
-            upstream.settimeout(30)
-            while not relay.closed:
-                readable, _, _ = select.select([client, upstream], [], [], 1)
+            client.settimeout(120)
+            upstream.settimeout(120)
+            active = [client, upstream]
+            while not relay.closed and len(active) == 2:
+                readable, _, _ = select.select(active, [], [], 1)
                 for source in readable:
+                    peer = upstream if source is client else client
                     data = source.recv(65536)
                     if not data:
-                        return
-                    (upstream if source is client else client).sendall(data)
+                        # 半关闭优雅转发 FIN，避免未发完的数据被直接 RST (errno 104)
+                        try:
+                            peer.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                        active.remove(source)
+                        break
+                    peer.sendall(data)
+            # 若一侧已半关闭，短时间内排空另一侧残余在途响应
+            if not relay.closed and len(active) == 1:
+                rem_sock = active[0]
+                peer = upstream if rem_sock is client else client
+                rem_sock.settimeout(2)
+                for _ in range(16):
+                    if relay.closed:
+                        break
+                    r, _, _ = select.select([rem_sock], [], [], 0.25)
+                    if not r:
+                        break
+                    chunk = rem_sock.recv(65536)
+                    if not chunk:
+                        break
+                    peer.sendall(chunk)
         except (OSError, ValueError, UnicodeError):
             # A failed proxy must never trigger a direct connection.
             try:
@@ -162,19 +371,19 @@ class _RelayHandler(socketserver.BaseRequestHandler):
 
 
 class HTTPProxyRelay:
-    """Forward Chrome's requests to one authenticated HTTP proxy, never direct."""
+    """Forward Chrome/requests traffic to one authenticated HTTP/SOCKS5 proxy (with optional upstream chain), never direct."""
     def __init__(self, proxy: dict):
-        parsed = urlsplit(normalize_server(proxy["server"]))
-        self.address = (parsed.hostname, parsed.port)
-        self.scheme = parsed.scheme
-        self.username = proxy.get("username", "").encode("latin-1")
-        self.password = proxy.get("password", "").encode("latin-1")
-        if self.scheme in ("socks5", "socks5h") and (len(self.username) > 255 or len(self.password) > 255):
-            raise ValueError("SOCKS5 credentials must not exceed 255 bytes")
-        self.authorization = None
-        if proxy.get("username") or proxy.get("password"):
-            credentials = (proxy.get("username", "") + ":" + proxy.get("password", "")).encode("latin-1")
-            self.authorization = b"Basic " + base64.b64encode(credentials)
+        self._proxy = dict(proxy)
+        scheme, host, port, username, password, auth_hdr = _proxy_spec(self._proxy)
+        self.address = (host, port)
+        self.scheme = scheme
+        self.username = username
+        self.password = password
+        self.authorization = auth_hdr
+        # 若配置了前置中转链，立即校验其格式避免运行期才抛错
+        up = self._proxy.get("upstream_chain")
+        if isinstance(up, dict) and up.get("server"):
+            _proxy_spec(up)
         self.closed = False
         self._sockets = set()
         self._lock = threading.Lock()
@@ -187,45 +396,15 @@ class HTTPProxyRelay:
 
     @staticmethod
     def _read_exact(sock, size):
-        data = bytearray()
-        while len(data) < size:
-            chunk = sock.recv(size - len(data))
-            if not chunk:
-                raise OSError("SOCKS5 proxy closed the connection")
-            data.extend(chunk)
-        return bytes(data)
+        return _read_exact(sock, size)
+
+    def open_landing_socket(self, timeout: float = 15.0) -> socket.socket:
+        return _open_chained_transport(self._proxy, timeout=timeout)
 
     def connect_socks(self, host, port):
-        sock = socket.create_connection(self.address, timeout=15)
+        sock = self.open_landing_socket(timeout=15.0)
         try:
-            method = 2 if self.username or self.password else 0
-            sock.sendall(bytes((5, 1, method)))
-            if self._read_exact(sock, 2) != bytes((5, method)):
-                raise OSError("SOCKS5 authentication method rejected")
-            if method == 2:
-                sock.sendall(bytes((1, len(self.username))) + self.username
-                             + bytes((len(self.password),)) + self.password)
-                if self._read_exact(sock, 2) != bytes((1, 0)):
-                    raise OSError("SOCKS5 authentication failed")
-            try:
-                address = ipaddress.ip_address(host)
-            except ValueError:
-                domain = host.encode("idna")
-                if not 1 <= len(domain) <= 255:
-                    raise OSError("SOCKS5 hostname is invalid")
-                destination = bytes((3, len(domain))) + domain
-            else:
-                destination = bytes((1 if address.version == 4 else 4,)) + address.packed
-            sock.sendall(bytes((5, 1, 0)) + destination + int(port).to_bytes(2, "big"))
-            reply = self._read_exact(sock, 4)
-            if reply[:3] != bytes((5, 0, 0)):
-                raise OSError("SOCKS5 connection rejected")
-            length = {1: 4, 4: 16}.get(reply[3])
-            if reply[3] == 3:
-                length = self._read_exact(sock, 1)[0]
-            if length is None:
-                raise OSError("SOCKS5 response is invalid")
-            self._read_exact(sock, length + 2)
+            _socks5_handshake(sock, self.username, self.password, host, int(port))
             return sock
         except Exception:
             sock.close()

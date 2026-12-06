@@ -1115,8 +1115,26 @@ class MuseEngine:
             time.sleep(0.1)  # Let the UI finish closing before the next interaction.
 
     def quota(self, cookies: dict, expires: dict | None = None,
-              account_id: str | None = None) -> dict:
-        """Read one account's quota in a fresh, disposable browser context."""
+              account_id: str | None = None, prefer_http: bool = True) -> dict:
+        """Read one account's quota: prefer pure-HTTP Next.js Server Action, fallback to disposable CDP context."""
+        if prefer_http:
+            try:
+                from muse_protocol import MuseProtocolAuthError, fetch_muse_quota_http
+                local = self._ensure_local()
+                resolver = getattr(self, "proxy_resolver", None)
+                proxy = copy.deepcopy(
+                    local.proxy_snapshot if hasattr(local, "proxy_snapshot")
+                    else resolver(account_id) if resolver and account_id else None
+                )
+                http_q = fetch_muse_quota_http(cookies, proxy=proxy)
+                if isinstance(http_q, dict) and http_q.get("found"):
+                    return http_q
+            except Exception as exc:  # noqa: BLE001
+                from muse_protocol import MuseProtocolAuthError
+                if isinstance(exc, MuseProtocolAuthError):
+                    raise MuseAuthError(str(exc)) from exc
+                log.debug("纯 HTTP 查额度未命中 (%s)，回退 CDP 浏览器面板: %s", account_id, type(exc).__name__)
+
         # Muse's Settings menu can remain in a half-closed React state after a read.
         # A disposable context is slower, but prevents consecutive reads from
         # inheriting stale UI and keeps account cookies strictly isolated.

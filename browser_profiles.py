@@ -25,7 +25,7 @@ from browser_fingerprint import (
 from card_parser import extract_otp_codes, generate_totp
 from cdp import CDP
 from engine import MuseAuthError, MuseEngine, MuseGenerationError, MuseSessionUnavailable
-from proxy import HTTPProxyRelay, request_proxy_context
+from proxy import HTTPProxyRelay, expand_proxy_template, request_proxy_context
 
 log = logging.getLogger("muse2api.profiles")
 
@@ -511,6 +511,13 @@ class BrowserProfileManager:
                 }
             return out
 
+    def _resolve_proxy(self, proxy: dict | None, account_id: str = "", email: str = "") -> dict | None:
+        if not proxy or not proxy.get("server"):
+            return None
+        fp_getter = getattr(self.store, "get_front_proxy", None)
+        front_proxy = fp_getter() if callable(fp_getter) else None
+        return expand_proxy_template(proxy, account_id=account_id, email=email, front_proxy=front_proxy)
+
     def _spawn_visible_chrome(self, profile_dir: str, start_url: str,
                               proxy: dict | None = None,
                               fingerprint: dict | None = None,
@@ -685,10 +692,11 @@ class BrowserProfileManager:
                 region=sess.region_hint, color=sess.color, has_proxy=bool(sess.proxy),
             )
             # 先在 about:blank 完成指纹与防关联脚本注入，再跳转到 muse.ai
+            resolved_proxy = self._resolve_proxy(sess.proxy, account_id=sess.account_id, email=sess.email)
             proc, cdp_port, relay, log_fp = self._spawn_visible_chrome(
                 sess.profile_dir,
                 start_url="about:blank",
-                proxy=sess.proxy,
+                proxy=resolved_proxy,
                 fingerprint=fp,
                 log_name="quick-login.log",
             )
@@ -1019,7 +1027,7 @@ class BrowserProfileManager:
         profile_dir = self.store.account_profile_dir(aid)
         cookies = acc.get("cookies") or {}
         cookies_exp = acc.get("cookies_exp") or {}
-        proxy = acc.get("proxy") or None
+        proxy = self._resolve_proxy(acc.get("proxy") or None, account_id=aid, email=acc.get("email") or "")
         fp = self.store.ensure_account_fingerprint(aid)
         badge = _build_badge_info(
             acc.get("label") or "", acc.get("email") or "", fp,
@@ -1651,7 +1659,7 @@ class BrowserProfileManager:
         totp_secret = (acc.get("totp_secret") or "").strip()
         verify_url = (acc.get("verify_url") or "").strip()
         eff_mode = self._resolve_auto_login_mode(acc, mode)
-        proxy = acc.get("proxy") or None
+        proxy = self._resolve_proxy(acc.get("proxy") or None, account_id=aid, email=acc.get("email") or "")
         fp = self.store.ensure_account_fingerprint(aid)
         profile_dir = self.store.account_profile_dir(aid)
 

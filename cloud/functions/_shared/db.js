@@ -430,12 +430,13 @@ export async function exportSyncSnapshot(db) {
   };
 }
 
-export async function mergeSyncSnapshot(db, remoteAccounts, remoteDeleted) {
+export async function mergeSyncSnapshot(db, remoteAccounts, remoteDeleted, { includeProxy = false } = {}) {
   const metaKeys = [
     "label", "remark", "color", "enabled", "starred", "allow_api", "first_login_at", "tags",
     "email", "login_type", "password", "totp_secret", "totp_url", "verify_url",
-    "region_hint", "login_notes", "proxy", "proxy_status", "fingerprint", "invite",
+    "region_hint", "login_notes", "fingerprint", "invite",
     "cooldown_until", "cooldown_reason", "fail_streak", "events",
+    ...(includeProxy ? ["proxy", "proxy_status"] : []),
   ];
   const quotaTs = (acc) => {
     const q = acc && acc.quota && typeof acc.quota === "object" ? acc.quota : null;
@@ -506,6 +507,10 @@ export async function mergeSyncSnapshot(db, remoteAccounts, remoteDeleted) {
     const local = findMatch(rAcc);
     if (!local) {
       if (!rAcc.id) rAcc.id = newAccountId();
+      if (!includeProxy) {
+        delete rAcc.proxy;
+        delete rAcc.proxy_status;
+      }
       rAcc.cookies = rAcc.cookies || {};
       rAcc.cookies_exp = rAcc.cookies_exp || {};
       rAcc.updated_at = rTs || now;

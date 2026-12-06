@@ -30,6 +30,9 @@ echo "正在编译 ${APP_NAME}.app ..."
   -framework AppKit \
   -framework WebKit \
   -framework CoreImage \
+  -framework Network \
+  -framework CryptoKit \
+  "${ROOT_DIR}/desktop/MuseWorkspaceController.swift" \
   "${ROOT_DIR}/desktop/MuseHubApp.swift" \
   -o "${MACOS_DIR}/MuseHub"
 

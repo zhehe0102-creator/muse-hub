@@ -570,7 +570,10 @@ export async function onRequest(context) {
   if (method === "POST" && path === "/sync/merge") {
     const body = await readJsonBody(request);
     if (!Array.isArray(body.accounts)) return errResp("accounts 必须是列表", 400);
-    const summary = await mergeSyncSnapshot(db, body.accounts, body.deleted || {});
+    const localCfg = (await getSetting(db, "remote_sync", {})) || {};
+    const localAllow = Boolean(localCfg.include_proxy);
+    const includeProxy = localAllow && (body.include_proxy !== undefined ? Boolean(body.include_proxy) : true);
+    const summary = await mergeSyncSnapshot(db, body.accounts, body.deleted || {}, { includeProxy });
     const snapshot = await exportSyncSnapshot(db);
     return jsonResp({ ok: true, summary, snapshot });
   }
@@ -581,6 +584,7 @@ export async function onRequest(context) {
       remote_url: cfg.remote_url || "",
       has_key: Boolean(cfg.remote_key),
       auto_sync: Boolean(cfg.auto_sync),
+      include_proxy: Boolean(cfg.include_proxy),
       last_sync_at: cfg.last_sync_at || null,
       last_result: cfg.last_result || "",
     });
@@ -596,14 +600,16 @@ export async function onRequest(context) {
         ? remoteUrl === prev.remote_url ? prev.remote_key || "" : ""
         : String(keyIn).trim();
     const autoSync = "auto_sync" in body ? Boolean(body.auto_sync) : Boolean(prev.auto_sync);
+    const includeProxy = "include_proxy" in body ? Boolean(body.include_proxy) : Boolean(prev.include_proxy);
     await setSetting(db, "remote_sync", {
       remote_url: remoteUrl,
       remote_key: resolvedKey,
       auto_sync: autoSync,
+      include_proxy: includeProxy,
       last_sync_at: prev.last_sync_at || null,
       last_result: prev.last_result || "",
     });
-    return jsonResp({ ok: true, remote_url: remoteUrl, has_key: Boolean(resolvedKey), auto_sync: autoSync });
+    return jsonResp({ ok: true, remote_url: remoteUrl, has_key: Boolean(resolvedKey), auto_sync: autoSync, include_proxy: includeProxy });
   }
 
   if (method === "POST" && path === "/sync/remote") {
@@ -611,6 +617,7 @@ export async function onRequest(context) {
     const cfg = (await getSetting(db, "remote_sync", {})) || {};
     const remoteUrl = String(body.remote_url || cfg.remote_url || "").trim().replace(/\/+$/, "");
     const remoteKey = String(body.remote_key || cfg.remote_key || "").trim();
+    const includeProxy = "include_proxy" in body ? Boolean(body.include_proxy) : Boolean(cfg.include_proxy);
     if (!remoteUrl) return errResp("请先填写远程 Muse Hub 节点地址", 400);
 
     const headers = { "Content-Type": "application/json" };
@@ -626,15 +633,23 @@ export async function onRequest(context) {
       return errResp(`连接远程节点失败: ${e.message}`, 502);
     }
 
-    const localSummary = await mergeSyncSnapshot(db, remoteSnap.accounts || [], remoteSnap.deleted || {});
+    const localSummary = await mergeSyncSnapshot(db, remoteSnap.accounts || [], remoteSnap.deleted || {}, { includeProxy });
     const mergedSnap = await exportSyncSnapshot(db);
+    const pushAccounts = includeProxy
+      ? mergedSnap.accounts
+      : mergedSnap.accounts.map((a) => {
+          const cp = { ...a };
+          delete cp.proxy;
+          delete cp.proxy_status;
+          return cp;
+        });
 
     let pushData = {};
     try {
       const r2 = await fetch(`${remoteUrl}/admin/sync/merge`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ accounts: mergedSnap.accounts, deleted: mergedSnap.deleted }),
+        body: JSON.stringify({ accounts: pushAccounts, deleted: mergedSnap.deleted, include_proxy: includeProxy }),
       });
       if (!r2.ok) return errResp(`回推远端失败 (HTTP ${r2.status})`, 502);
       pushData = await r2.json();
@@ -644,11 +659,12 @@ export async function onRequest(context) {
 
     const nowTs = Math.floor(Date.now() / 1000);
     const rs = pushData.summary || {};
-    const msg = `同步成功 · 云端(+${localSummary.added}/更新${localSummary.updated}) · 远端(+${rs.added || 0}/更新${rs.updated || 0})`;
+    const msg = `同步成功 · 云端(+${localSummary.added}/更新${localSummary.updated}) · 远端(+${rs.added || 0}/更新${rs.updated || 0})${includeProxy ? "" : " · 已保留各端本机代理"}`;
     await setSetting(db, "remote_sync", {
       remote_url: remoteUrl,
       remote_key: remoteKey,
       auto_sync: Boolean(cfg.auto_sync),
+      include_proxy: includeProxy,
       last_sync_at: nowTs,
       last_result: msg,
     });

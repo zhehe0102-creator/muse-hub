@@ -94,9 +94,12 @@ final class AppConfig {
     }
 }
 
-final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSMenuDelegate {
+final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, NSMenuDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var workspaceController: MuseWorkspaceController!
+    private var activeAppMode: String = "workspace" // "workspace"（截图同款独立多号工作台）| "admin"（原完整管理台）
+    private var hasLoadedAdminView: Bool = false
     private var splashView: NSView?
     private var splashLabel: NSTextField?
     private var statusItem: NSStatusItem!
@@ -158,6 +161,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        workspaceController?.closeAllSessions()
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
@@ -206,6 +210,11 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         // 显示与缩放菜单
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
+        let wsItem = viewMenu.addItem(withTitle: "打开：Muse 多号实时工作台", action: #selector(enterWorkspaceMode), keyEquivalent: "M")
+        wsItem.keyEquivalentModifierMask = [.command, .shift]
+        let admItem = viewMenu.addItem(withTitle: "打开：完整管理后台", action: #selector(enterAdminMode), keyEquivalent: "A")
+        admItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "放大界面", action: #selector(zoomIn), keyEquivalent: "+")
         viewMenu.addItem(withTitle: "缩小界面", action: #selector(zoomOut), keyEquivalent: "-")
         viewMenu.addItem(withTitle: "恢复默认缩放", action: #selector(zoomReset), keyEquivalent: "0")
@@ -331,6 +340,8 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         statusMenu.addItem(.separator())
 
         statusMenu.addItem(withTitle: "显示主窗口", action: #selector(showMainWindow), keyEquivalent: "")
+        statusMenu.addItem(withTitle: "✨ Muse 多号实时工作台", action: #selector(enterWorkspaceMode), keyEquivalent: "")
+        statusMenu.addItem(withTitle: "⚙️ 完整管理后台", action: #selector(enterAdminMode), keyEquivalent: "")
         statusMenu.addItem(withTitle: "⚡ 一键打开最佳可用号", action: #selector(openBestBrowserFromMenu), keyEquivalent: "")
         statusMenu.addItem(withTitle: "📋 从剪贴板一键入库账号", action: #selector(importFromClipboard), keyEquivalent: "")
         statusMenu.addItem(withTitle: "🔑 一键复制管理密钥", action: #selector(copyAPIKeyFromMenu), keyEquivalent: "")
@@ -390,12 +401,37 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        config.userContentController.add(self, name: "museDesktop")
         webView = WKWebView(frame: rect, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.autoresizingMask = [.width, .height]
         webView.setValue(false, forKey: "drawsBackground")
+        webView.isHidden = (activeAppMode != "admin")
         rootView.addSubview(webView)
+
+        // 独立「Muse 多号实时工作台」模块（1:1 截图布局 + 右侧真实隔离多号 WKWebView 池）
+        workspaceController = MuseWorkspaceController(frame: rect, scriptHandler: self)
+        workspaceController.hostWindow = window
+        workspaceController.containerView.isHidden = (activeAppMode != "workspace")
+        workspaceController.onTitleChange = { [weak self] newTitle in
+            DispatchQueue.main.async {
+                if self?.activeAppMode == "workspace" {
+                    self?.window.title = newTitle
+                }
+            }
+        }
+        workspaceController.onRequestAdmin = { [weak self] in
+            DispatchQueue.main.async {
+                self?.enterAdminMode()
+            }
+        }
+        workspaceController.onSidebarReady = { [weak self] in
+            DispatchQueue.main.async {
+                self?.hideSplash()
+            }
+        }
+        rootView.addSubview(workspaceController.containerView)
 
         // 优雅原生启动加载层（避免首屏冷启动白屏闪烁）
         let splash = NSVisualEffectView(frame: rect)
@@ -501,12 +537,113 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
     }
 
-    private func loadTargetURL() {
+    private func ensureAdminLoadedIfNeeded(forceReload: Bool = false) {
+        if hasLoadedAdminView && !forceReload { return }
         let base = AppConfig.activeBaseURL()
         let key = AppConfig.activeAPIKey()
         injectAPIKeyScript(key)
-        guard let url = URL(string: "\(base)/admin") else { return }
-        webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        if let url = URL(string: "\(base)/admin") {
+            hasLoadedAdminView = true
+            webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+    }
+
+    private func loadTargetURL() {
+        hasLoadedAdminView = false
+        // 性能优化：启动处于工作台模式时仅加载轻量的工作台侧栏，管理台按需懒加载（冷启动提速 2~3x）
+        workspaceController.loadSidebar()
+        if activeAppMode == "admin" {
+            ensureAdminLoadedIfNeeded(forceReload: true)
+        }
+        applyActiveAppMode(animated: false)
+    }
+
+    private func applyActiveAppMode(animated: Bool = true) {
+        let isWs = (activeAppMode == "workspace")
+        if !isWs {
+            ensureAdminLoadedIfNeeded(forceReload: false)
+        }
+        let targetView: NSView = isWs ? workspaceController.containerView : webView
+        let wasHidden = targetView.isHidden
+        workspaceController.containerView.isHidden = !isWs
+        webView.isHidden = isWs
+        if animated && wasHidden {
+            targetView.wantsLayer = true
+            if let layer = targetView.layer {
+                let anim = CABasicAnimation(keyPath: "opacity")
+                anim.fromValue = 0.85
+                anim.toValue = 1.0
+                anim.duration = 0.16
+                anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(anim, forKey: "modeFade")
+            }
+        }
+        if isWs {
+            workspaceController.notifySidebarMode("muse")
+            workspaceController.refreshSidebarList()
+            if let t = workspaceController.activeDisplayTitle, !t.isEmpty {
+                window.title = "Muse · \(t)"
+            } else {
+                window.title = "Muse · 多号实时工作台"
+            }
+        } else {
+            window.title = (AppConfig.connectionMode == "remote" && !AppConfig.remoteURL.isEmpty)
+                ? "Muse Hub · 云端互通 (\(AppConfig.activeBaseURL()))"
+                : "Muse Hub · 多账号管理与 API 网关"
+            webView.evaluateJavaScript("if(typeof reloadActiveViews==='function'){reloadActiveViews();}", completionHandler: nil)
+        }
+    }
+
+    @objc private func enterWorkspaceMode() {
+        showMainWindow()
+        activeAppMode = "workspace"
+        applyActiveAppMode()
+    }
+
+    @objc private func enterAdminMode() {
+        showMainWindow()
+        activeAppMode = "admin"
+        applyActiveAppMode()
+    }
+
+    // MARK: - WKScriptMessageHandler（前端工作台 & 管理台与原生多号 WKWebView 池桥接）
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "museDesktop",
+              let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+        switch action {
+        case "enterWorkspace":
+            enterWorkspaceMode()
+        case "showAdmin":
+            enterAdminMode()
+        case "selectAccount":
+            let aid = (body["account_id"] as? String) ?? ""
+            let title = (body["title"] as? String) ?? aid
+            if !aid.isEmpty {
+                activeAppMode = "workspace"
+                workspaceController.containerView.isHidden = false
+                webView.isHidden = true
+                workspaceController.selectAccount(accountId: aid, title: title)
+            }
+        case "reloadAccount":
+            if let aid = body["account_id"] as? String, !aid.isEmpty {
+                workspaceController.reloadAccount(accountId: aid)
+            }
+        case "resetAccountSession":
+            if let aid = body["account_id"] as? String, !aid.isEmpty {
+                workspaceController.resetAccountSession(accountId: aid)
+            }
+        case "closeAccountSession":
+            if let aid = body["account_id"] as? String, !aid.isEmpty {
+                workspaceController.closeAccountSession(accountId: aid, wipeDataStore: true)
+            }
+        case "updateTitle":
+            if let t = body["title"] as? String, !t.isEmpty, activeAppMode == "workspace" {
+                window.title = "Muse · \(t)"
+            }
+        default:
+            break
+        }
     }
 
     private func ensureLocalServiceRunning(completion: @escaping (Bool) -> Void) {
@@ -576,7 +713,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func focusQuickAdd() {
-        showMainWindow()
+        enterAdminMode()
         webView.evaluateJavaScript("if(typeof goPage==='function'){goPage('accounts');} setTimeout(function(){var el=document.getElementById('quickAddInput');if(el){el.focus();el.scrollIntoView({behavior:'smooth',block:'center'});}},80);", completionHandler: nil)
     }
 
@@ -713,19 +850,32 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func zoomIn() {
-        webView.pageZoom = min(1.8, webView.pageZoom + 0.1)
+        if activeAppMode == "workspace" {
+            workspaceController.zoomActiveWebView(delta: 0.1)
+        } else {
+            webView.pageZoom = min(1.8, webView.pageZoom + 0.1)
+        }
     }
 
     @objc private func zoomOut() {
-        webView.pageZoom = max(0.7, webView.pageZoom - 0.1)
+        if activeAppMode == "workspace" {
+            workspaceController.zoomActiveWebView(delta: -0.1)
+        } else {
+            webView.pageZoom = max(0.7, webView.pageZoom - 0.1)
+        }
     }
 
     @objc private func zoomReset() {
-        webView.pageZoom = 1.0
+        if activeAppMode == "workspace" {
+            workspaceController.zoomActiveWebView(delta: nil)
+        } else {
+            webView.pageZoom = 1.0
+        }
     }
 
     @objc private func switchToLocalMode() {
         AppConfig.connectionMode = "local"
+        workspaceController.closeAllSessions()
         showMainWindow()
         loadInitialPage()
         refreshOpenBrowsersAsync()
@@ -742,6 +892,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         if AppConfig.remoteAPIKey.isEmpty {
             AppConfig.remoteAPIKey = AppConfig.localAPIKey()
         }
+        workspaceController.closeAllSessions()
         showMainWindow()
         loadInitialPage()
         refreshOpenBrowsersAsync()
@@ -1019,8 +1170,13 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-let delegate = MuseHubDelegate()
-app.delegate = delegate
-app.run()
+@main
+struct MuseHubMain {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let delegate = MuseHubDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

@@ -34,6 +34,11 @@ const I18N_EN = {
   '账号标签（可留空）': 'Account label (optional)',
   '例如 muse-main': 'e.g. muse-main',
   '读取并导入': 'Read and import',
+  '同时读取 Meta 账号中心以自动识别真实邮箱（可选权限）':
+    'Also read Meta Accounts Center to auto-detect real email (optional permission)',
+  '已开启 Meta 邮箱自动识别权限': 'Meta email auto-detection permission granted',
+  '未授予 .meta.com 权限，将仅导入 muse.ai Cookie':
+    '.meta.com permission not granted; will only import muse.ai cookies',
   // popup.js 日志 / 状态
   '请先填服务地址': 'Please enter the service URL first',
   '请先填 API Key': 'Please enter the API Key first',
@@ -57,6 +62,7 @@ const I18N_EN = {
   '未知': 'unknown',
   '✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n':
     '✓ Imported successfully\nAccount label: {label}\nAccount ID: {id}\nCookie count: {count}\nValid until: {expires}\n',
+  '自动识别邮箱：{email}\n': 'Detected email: {email}\n',
   '\n注意：{warning}': '\nNote: {warning}',
   '出错了：{msg}\n\n常见原因：\n· 服务地址填错或服务没启动\n· 这个地址不是 https（或证书不被信任）\n· 浏览器拦截了跨域请求':
     'Something went wrong: {msg}\n\nCommon causes:\n· The service URL is wrong or the service is not running\n· The URL is not https (or the certificate is not trusted)\n· The browser blocked the cross-origin request',
@@ -175,7 +181,18 @@ async function grabCookies() {
     out[c.name] = c.value;
     if (c.expirationDate) exp[c.name] = Math.floor(c.expirationDate);
   }
-  return { cookies: out, expires: exp, windowKind };
+  // 若已授权 .meta.com 可选权限，顺带读取 Meta 账号中心会话 Cookie 供服务端自动识别真实邮箱
+  const metaCookies = Object.create(null);
+  try {
+    const hasMetaPerm = await chrome.permissions.contains({ origins: ['https://*.meta.com/*'] });
+    if (hasMetaPerm) {
+      const mAll = await chrome.cookies.getAll({ url: 'https://accountscenter.meta.com/', storeId: store.id });
+      for (const c of mAll) {
+        if (!Object.prototype.hasOwnProperty.call(metaCookies, c.name)) metaCookies[c.name] = c.value;
+      }
+    }
+  } catch (e) { /* 忽略可选权限未授予 */ }
+  return { cookies: out, expires: exp, metaCookies, windowKind };
 }
 
 async function run() {
@@ -190,7 +207,7 @@ async function run() {
   log(t('正在读取 muse.ai 的 Cookie…'));
 
   try {
-    const { cookies, expires, windowKind } = await grabCookies();
+    const { cookies, expires, metaCookies, windowKind } = await grabCookies();
     const names = Object.keys(cookies);
     if (!names.length) {
       return log(t('没读到 muse.ai 的 Cookie。\n请先在这个浏览器里打开并登录 '
@@ -212,7 +229,12 @@ async function run() {
         'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + key,
       },
-      body: JSON.stringify({ label, cookies, expires }),
+      body: JSON.stringify({
+        label,
+        cookies,
+        expires,
+        ...(Object.keys(metaCookies || {}).length ? { meta_cookies: metaCookies } : {}),
+      }),
     });
 
     const text = await r.text();
@@ -236,6 +258,7 @@ async function run() {
           count: a.cookie_count || names.length,
           expires: a.expires_at ? new Date(a.expires_at * 1000).toLocaleString() : t('未知'),
         })
+        + ((data.detected_email || a.email) ? t('自动识别邮箱：{email}\n', { email: data.detected_email || a.email }) : '')
         + t('\nCookie 来源：当前{window}窗口。导入仅保存登录态，请到管理页测试账号。', { window: windowKind })
         + (data.warning ? t('\n注意：{warning}', { warning: t(data.warning) }) : ''), 'ok');
   } catch (e) {
@@ -248,7 +271,33 @@ async function run() {
   }
 }
 
+async function initMetaToggle() {
+  const chk = $('chkMetaEmail');
+  if (!chk || !chrome.permissions) return;
+  try {
+    chk.checked = await chrome.permissions.contains({ origins: ['https://*.meta.com/*'] });
+  } catch (e) {
+    chk.checked = false;
+  }
+  chk.addEventListener('change', async () => {
+    if (chk.checked) {
+      try {
+        const ok = await chrome.permissions.request({ origins: ['https://*.meta.com/*'] });
+        chk.checked = Boolean(ok);
+        log(t(ok ? '已开启 Meta 邮箱自动识别权限' : '未授予 .meta.com 权限，将仅导入 muse.ai Cookie'), ok ? 'ok' : 'warn');
+      } catch (e) {
+        chk.checked = false;
+      }
+    } else {
+      try {
+        await chrome.permissions.remove({ origins: ['https://*.meta.com/*'] });
+      } catch (e) { /* 忽略 */ }
+    }
+  });
+}
+
 applyLang();
 $('langSel').addEventListener('change', (e) => setLang(e.target.value));
 $('go').addEventListener('click', run);
 loadCfg();
+initMetaToggle();

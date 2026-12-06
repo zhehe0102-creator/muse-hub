@@ -190,12 +190,15 @@ const Dashboard = {
     if ($('abPreflightIp')) $('abPreflightIp').checked = ab.preflight_ip_check !== false;
     if ($('abMacosNotify')) $('abMacosNotify').checked = ab.macos_notifications !== false;
     if ($('abSmartQuota')) $('abSmartQuota').checked = ab.smart_quota_routing !== false;
+    if ($('abSameProxyOne')) $('abSameProxyOne').checked = ab.same_proxy_one_per_cycle !== false;
+    if ($('abNativeChat')) $('abNativeChat').checked = ab.native_protocol_chat !== false;
     if ($('abDelayMin')) $('abDelayMin').value = ab.human_delay_min ?? 3;
     if ($('abDelayMax')) $('abDelayMax').value = ab.human_delay_max ?? 6;
     if ($('abMaxHour')) $('abMaxHour').value = ab.max_calls_per_hour ?? 30;
     if ($('abCdThreshold')) $('abCdThreshold').value = ab.cooldown_threshold ?? 2;
     if ($('abCdMins')) $('abCdMins').value = ab.cooldown_minutes ?? 30;
     if ($('abStickyTtl')) $('abStickyTtl').value = ab.sticky_session_ttl ?? 600;
+    if ($('abKeepaliveMin')) $('abKeepaliveMin').value = ab.keepalive_interval_min ?? 15;
   },
 
   async saveAntibanConfig() {
@@ -205,12 +208,15 @@ const Dashboard = {
       preflight_ip_check: Boolean($('abPreflightIp')?.checked),
       macos_notifications: Boolean($('abMacosNotify')?.checked),
       smart_quota_routing: Boolean($('abSmartQuota')?.checked),
+      same_proxy_one_per_cycle: Boolean($('abSameProxyOne')?.checked),
+      native_protocol_chat: Boolean($('abNativeChat')?.checked),
       human_delay_min: Number($('abDelayMin')?.value ?? 3),
       human_delay_max: Number($('abDelayMax')?.value ?? 6),
       max_calls_per_hour: Number($('abMaxHour')?.value ?? 30),
       cooldown_threshold: Number($('abCdThreshold')?.value ?? 2),
       cooldown_minutes: Number($('abCdMins')?.value ?? 30),
       sticky_session_ttl: Number($('abStickyTtl')?.value ?? 600),
+      keepalive_interval_min: Number($('abKeepaliveMin')?.value ?? 15),
     };
     try {
       const r = await api('/admin/antiban/config', {

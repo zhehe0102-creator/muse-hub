@@ -97,6 +97,9 @@ DEFAULT_ANTIBAN_CONFIG: dict = {
     "macos_notifications": True,  # 关键事件（出片完成/熔断冷却/会话临期）弹 macOS 原生通知
     "smart_quota_routing": True,  # 智能额度感知路由（优先消耗快重置的免费周额度）
     "sticky_session_ttl": 600,    # 会话亲和加速时长（秒，0=关闭，同一会话优先复用已唤醒账号）
+    "keepalive_interval_min": 15, # 后台保活周期（分钟，0=仅手动，范围 0~120）
+    "same_proxy_one_per_cycle": True, # 同代理防限流：每轮自动保活同代理最多放行 1 个账号
+    "native_protocol_chat": True, # 对话优先走 Muse 原生 Noise 加密直连通道，失败自动回退浏览器
 }
 
 DEFAULT_ALERTS_CONFIG: dict = {
@@ -347,7 +350,11 @@ class Store:
     def set_antiban_config(self, updates: dict) -> dict:
         with _LOCK:
             cfg = self.get_antiban_config()
-            for k in ("browser_mutex", "skip_warmup_api", "preflight_ip_check", "macos_notifications", "smart_quota_routing"):
+            for k in (
+                "browser_mutex", "skip_warmup_api", "preflight_ip_check",
+                "macos_notifications", "smart_quota_routing",
+                "same_proxy_one_per_cycle", "native_protocol_chat",
+            ):
                 if k in updates and updates[k] is not None:
                     cfg[k] = _to_bool(updates[k])
             if "human_delay_min" in updates and updates["human_delay_min"] is not None:
@@ -362,11 +369,51 @@ class Store:
                 cfg["cooldown_minutes"] = max(1, min(720, int(updates["cooldown_minutes"])))
             if "sticky_session_ttl" in updates and updates["sticky_session_ttl"] is not None:
                 cfg["sticky_session_ttl"] = max(0, min(3600, int(updates["sticky_session_ttl"])))
+            if "keepalive_interval_min" in updates and updates["keepalive_interval_min"] is not None:
+                cfg["keepalive_interval_min"] = max(0, min(120, int(updates["keepalive_interval_min"])))
             self.settings["antiban"] = cfg
             path = getattr(self.cfg, "settings_file", "")
             if path:
                 _write(path, self.settings)
             return cfg
+
+    # ---------- 全局前置中转代理（二级链式代理：前置 → 落地） ----------
+    def get_front_proxy(self) -> dict:
+        raw = self.settings.get("front_proxy")
+        if not isinstance(raw, dict):
+            return {"enabled": False, "server": "", "username": "", "password": ""}
+        return {
+            "enabled": bool(raw.get("enabled")),
+            "server": str(raw.get("server") or ""),
+            "username": str(raw.get("username") or ""),
+            "password": str(raw.get("password") or ""),
+        }
+
+    def public_front_proxy(self) -> dict:
+        fp = self.get_front_proxy()
+        return {
+            "enabled": bool(fp.get("enabled")),
+            "server": fp.get("server") or "",
+            "username": fp.get("username") or "",
+            "has_password": bool(fp.get("password")),
+        }
+
+    def set_front_proxy(self, cfg: dict | None) -> dict:
+        with _LOCK:
+            if not cfg or not cfg.get("server"):
+                cleaned = {"enabled": False, "server": "", "username": "", "password": ""}
+            else:
+                cleaned = {
+                    "enabled": bool(cfg.get("enabled", True)),
+                    "server": str(cfg["server"]),
+                    "username": str(cfg.get("username") or ""),
+                    "password": str(cfg.get("password") or ""),
+                }
+            self.settings["front_proxy"] = cleaned
+            path = getattr(self.cfg, "settings_file", "")
+            if path:
+                _write(path, self.settings)
+            return self.public_front_proxy()
 
     # ---------- 告警推送与每日错峰巡检配置 ----------
     def get_alerts_config(self) -> dict:
@@ -1333,14 +1380,18 @@ class Store:
             }
 
     def merge_sync_snapshot(self, remote_accounts: list[dict],
-                            remote_deleted: dict | None = None) -> dict:
-        """按 id / email / hatch_sess 与 updated_at 双向合并远程快照（quota 按 checked_at 独立取最新，幂等不虚推时间戳）。"""
+                            remote_deleted: dict | None = None,
+                            include_proxy: bool = False) -> dict:
+        """按 id / email / hatch_sess 与 updated_at 双向合并远程快照（quota 按 checked_at 独立取最新，幂等不虚推时间戳）。
+
+        include_proxy=False（默认）时保留本机代理配置，避免 Mac/VPS 跨端同步时互相覆盖本地代理。
+        """
         meta_keys = (
             "label", "remark", "color", "enabled", "starred", "allow_api", "first_login_at", "tags",
             "email", "login_type", "password", "totp_secret", "totp_url", "verify_url",
-            "region_hint", "login_notes", "proxy", "proxy_status", "fingerprint", "invite",
+            "region_hint", "login_notes", "fingerprint", "invite",
             "cooldown_until", "cooldown_reason", "fail_streak", "events",
-        )
+        ) + (("proxy", "proxy_status") if include_proxy else ())
 
         def _quota_ts(acc: dict) -> int:
             q = acc.get("quota")
@@ -1415,6 +1466,9 @@ class Store:
                 if local is None:
                     if not r_acc.get("id"):
                         r_acc["id"] = uuid.uuid4().hex[:12]
+                    if not include_proxy:
+                        r_acc.pop("proxy", None)
+                        r_acc.pop("proxy_status", None)
                     r_acc.setdefault("cookies", {})
                     r_acc.setdefault("cookies_exp", {})
                     r_acc["updated_at"] = r_ts or int(time.time())
