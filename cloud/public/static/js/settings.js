@@ -121,7 +121,7 @@ const Settings = {
                 创建：${fmtTime(k.created_at)} · 已调用 ${k.use_count || 0} 次 · 最近使用：${k.last_used ? ago(k.last_used) : '从未'}
               </div>
             </div>
-            <button type="button" class="btn-danger btn-xs" onclick="Settings.deleteSubkey('${esc(k.id)}', '${esc(k.name)}')">吊销</button>
+            <button type="button" class="btn-danger btn-xs" onclick="Settings.deleteSubkey(${escJsAttr(k.id)}, ${escJsAttr(k.name)})">吊销</button>
           </div>
         </div>`).join('');
     } catch (e) {
@@ -202,7 +202,7 @@ const Settings = {
               <div class="mono" style="font-weight:700;font-size:12.5px">${esc(s.name)}</div>
               <div class="text-muted" style="font-size:11px;margin-top:2px">${s.count} 个账号 · ${esc(fmtBytes(s.bytes))} · ${fmtTime(s.mtime)}</div>
             </div>
-            <button type="button" class="btn-ghost btn-xs" onclick="Settings.restoreSnapshot('${esc(s.name)}')">回滚合并此快照</button>
+            <button type="button" class="btn-ghost btn-xs" onclick="Settings.restoreSnapshot(${escJsAttr(s.name)})">回滚合并此快照</button>
           </div>
         </div>`).join('');
     } catch (e) {
@@ -336,8 +336,8 @@ const Settings = {
                 <div class="mono" style="font-size:12px;word-break:break-all">${esc(u.url)}</div>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <button type="button" class="btn-ghost btn-xs" onclick="Accounts.copyText('${esc(u.url)}','网页地址已复制')">复制网址</button>
-                ${State.key ? `<button type="button" class="btn-primary btn-xs" onclick="Accounts.copyText('${esc(quickUrl)}','免输密钥直达链接已复制')">复制直达链接</button>` : ''}
+                <button type="button" class="btn-ghost btn-xs" onclick="Accounts.copyText(${escJsAttr(u.url)},'网页地址已复制')">复制网址</button>
+                ${State.key ? `<button type="button" class="btn-primary btn-xs" onclick="Accounts.copyText(${escJsAttr(quickUrl)},'免输密钥直达链接已复制')">复制直达链接</button>` : ''}
               </div>
             </div>
           </div>`;

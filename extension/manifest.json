@@ -11,9 +11,7 @@
   ],
   "host_permissions": [
     "https://muse.ai/*",
-    "https://*.muse.ai/*",
-    "http://*/*",
-    "https://*/*"
+    "https://*.muse.ai/*"
   ],
   "action": {
     "default_title": "__MSG_extName__",

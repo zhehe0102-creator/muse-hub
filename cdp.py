@@ -16,7 +16,10 @@ class CDPError(RuntimeError):
 
 class CDP:
     def __init__(self, ws_url: str, timeout: float = 90.0, max_size: int = 256 << 20):
-        self.ws = websocket.create_connection(ws_url, timeout=timeout, max_size=max_size)
+        # 省略 Origin 头以兼容移除 --remote-allow-origins=* 后的 Chrome CDP 安全校验，同时阻止网页跨域连接
+        self.ws = websocket.create_connection(
+            ws_url, timeout=timeout, max_size=max_size, suppress_origin=True
+        )
         self.timeout = timeout
         self._id = 0
         self._lock = threading.Lock()
@@ -25,19 +28,31 @@ class CDP:
         with self._lock:
             self._id += 1
             mid = self._id
-            self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-            deadline = time.time() + (timeout or self.timeout)
-            while time.time() < deadline:
+            eff_timeout = float(timeout) if timeout is not None else float(self.timeout)
+            deadline = time.time() + max(0.05, eff_timeout)
+            try:
+                self.ws.settimeout(min(max(0.05, eff_timeout), float(self.timeout)))
+                self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+                while True:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    self.ws.settimeout(max(0.05, min(remaining, float(self.timeout))))
+                    try:
+                        msg = json.loads(self.ws.recv())
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if msg.get("id") == mid:
+                        if "error" in msg:
+                            raise CDPError(f"{method}: {msg['error']}")
+                        return msg
+            finally:
                 try:
-                    msg = json.loads(self.ws.recv())
-                except websocket.WebSocketTimeoutException:
-                    continue
+                    self.ws.settimeout(self.timeout)
                 except Exception:  # noqa: BLE001
-                    continue
-                if msg.get("id") == mid:
-                    if "error" in msg:
-                        raise CDPError(f"{method}: {msg['error']}")
-                    return msg
+                    pass
             raise TimeoutError(f"CDP {method} 超时")
 
     def js(self, expr: str, await_promise: bool = False, timeout: float | None = None):

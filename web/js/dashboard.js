@@ -13,12 +13,14 @@ const Dashboard = {
 
   async load(silent = false, forceSync = false) {
     try {
-      const [statusRes, overviewRes] = await Promise.allSettled([
+      const [statusRes, overviewRes, lifecycleRes] = await Promise.allSettled([
         api(forceSync ? '/admin/status?sync=1' : '/admin/status'),
         api('/admin/api-overview'),
+        api('/admin/cookies/lifecycle?compact=1'),
       ]);
       if (statusRes.status === 'rejected') throw statusRes.reason;
       const d = statusRes.value;
+      State.lastStatusRefreshAt = Date.now();
       State.accounts = d.accounts || [];
       State.stats = d.stats || {};
       State.activeId = d.active_account_id || (State.accounts.find(a => a.active) || {}).id || null;
@@ -27,12 +29,14 @@ const Dashboard = {
       State.legacySources = d.legacy_sources || [];
       State.conservativeMode = Boolean(d.conservative_mode);
       this.overview = overviewRes.status === 'fulfilled' ? overviewRes.value : null;
+      this.cookieLifecycle = lifecycleRes.status === 'fulfilled' ? lifecycleRes.value : null;
 
       this.renderStats(d);
       this.renderPills(d);
       this.renderGatewayConnect();
       this.renderRecentCalls();
       this.renderAntibanConfig();
+      this.renderCookieLifecycle();
       this.renderActiveSelect();
       this.renderQuotaCards();
       this.updateNavBadge();
@@ -104,7 +108,7 @@ const Dashboard = {
     const chipsBox = $('gwModelChips');
     if (chipsBox) {
       chipsBox.innerHTML = '<span class="text-muted" style="font-size:11.5px">可用模型（点击复制）：</span>' +
-        models.map(m => `<button type="button" class="badge info" style="cursor:pointer;border:none" onclick="Accounts.copyText('${esc(m.id)}','模型名 ${esc(m.id)} 已复制')">${esc(m.id)}</button>`).join('');
+        models.map(m => `<button type="button" class="badge info" style="cursor:pointer;border:none" onclick="Accounts.copyText(${escJsAttr(m.id)},${escJsAttr('模型名 ' + m.id + ' 已复制')})">${esc(m.id)}</button>`).join('');
     }
     this.renderSnippet();
   },
@@ -626,13 +630,13 @@ const Dashboard = {
 
         <div class="acc-card-actions">
           ${a.pending
-            ? `<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick('${esc(a.id)}')">去登录</button>`
-            : `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser('${esc(a.id)}')">${isOpen ? '切到窗口' : '打开独立浏览器'}</button>`}
-          ${!a.pending && a.enabled && a.allow_api !== false ? `<button class="btn-ghost btn-xs" onclick="Dashboard.switchAccount('${isActive ? '' : esc(a.id)}')">${isActive ? '取消主号' : '设为API主号'}</button>` : ''}
-          ${hasCred ? `<button class="btn-ghost btn-xs" onclick="Accounts.openCredentials('${esc(a.id)}')">凭证</button>` : ''}
-          ${!a.pending ? `<button class="btn-ghost btn-xs" onclick="Accounts.quota('${esc(a.id)}')">查额度</button>` : ''}
-          <button class="btn-ghost btn-xs" onclick="Accounts.openEnvironment('${esc(a.id)}')">环境</button>
-          <button class="btn-ghost btn-xs" onclick="Accounts.openProxy('${esc(a.id)}')">代理</button>
+            ? `<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick(${escJsAttr(a.id)})">去登录</button>`
+            : `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser(${escJsAttr(a.id)})">${isOpen ? '切到窗口' : '打开独立浏览器'}</button>`}
+          ${!a.pending && a.enabled && a.allow_api !== false ? `<button class="btn-ghost btn-xs" onclick="Dashboard.switchAccount(${escJsAttr(isActive ? '' : a.id)})">${isActive ? '取消主号' : '设为API主号'}</button>` : ''}
+          ${hasCred ? `<button class="btn-ghost btn-xs" onclick="Accounts.openCredentials(${escJsAttr(a.id)})">凭证</button>` : ''}
+          ${!a.pending ? `<button class="btn-ghost btn-xs" onclick="Accounts.quota(${escJsAttr(a.id)})">查额度</button>` : ''}
+          <button class="btn-ghost btn-xs" onclick="Accounts.openEnvironment(${escJsAttr(a.id)})">环境</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.openProxy(${escJsAttr(a.id)})">代理</button>
         </div>
       </div>`;
     }).join('') + '</div>';
@@ -699,6 +703,239 @@ const Dashboard = {
       this.load();
     } catch (e) {
       toast('检测失败：' + e.message, 'bad');
+    }
+  },
+
+  /* ===== Cookie 生命周期看板与临期自动无头续登 ===== */
+  async loadCookieLifecycle() {
+    try {
+      this.cookieLifecycle = await api('/admin/cookies/lifecycle');
+      this.renderCookieLifecycle();
+    } catch (e) {
+      toast('加载 Cookie 生命周期看板失败：' + e.message, 'bad');
+    }
+  },
+
+  _fmtDurationLeft(sec) {
+    if (sec == null) return '未知';
+    if (sec <= 0) {
+      const overH = Math.abs(sec) / 3600;
+      return overH >= 24 ? `已过期 ${(overH / 24).toFixed(1)} 天` : `已过期 ${Math.max(1, Math.floor(overH))} 小时`;
+    }
+    const h = sec / 3600;
+    if (h >= 24) {
+      const d = h / 24;
+      return `剩 ${d >= 10 ? Math.round(d) : d.toFixed(1)} 天`;
+    }
+    if (h >= 1) return `剩 ${h.toFixed(1)} 小时`;
+    return `剩 ${Math.max(1, Math.floor(sec / 60))} 分钟`;
+  },
+
+  renderCookieLifecycle() {
+    const body = $('cookieLifecycleBody');
+    const sumEl = $('cookieLifecycleSummary');
+    if (!body || !sumEl) return;
+    const data = this.cookieLifecycle;
+    if (!data) {
+      sumEl.textContent = '当前节点暂不支持 Cookie 生命周期看板';
+      body.innerHTML = '<tr><td colspan="6" class="empty">暂无数据</td></tr>';
+      return;
+    }
+
+    const cfg = data.config || {};
+    if ($('arEnabled')) $('arEnabled').checked = Boolean(cfg.enabled);
+    if ($('arOnAuthErr')) $('arOnAuthErr').checked = cfg.on_auth_error !== false;
+    if ($('arLeadHours')) $('arLeadHours').value = cfg.lead_hours ?? 6;
+    if ($('arCooldownHours')) $('arCooldownHours').value = cfg.cooldown_hours ?? 4;
+    if ($('arMaxFails')) $('arMaxFails').value = cfg.max_consecutive_fails ?? 3;
+    if ($('arIntervalSec')) $('arIntervalSec').value = cfg.interval_sec ?? 30;
+    if ($('arMaxPerCycle')) $('arMaxPerCycle').value = cfg.max_per_cycle ?? 3;
+
+    const s = data.summary || {};
+    const st = data.state || {};
+    const lastRes = st.last_result;
+    let stateHint = cfg.enabled ? '自动续登守护：已启用（随 15 分钟保活循环触发）' : '自动续登守护：未开启（勾选上方开关并保存即可启用）';
+    if (st.running) {
+      stateHint = `⏳ 正在执行无头自动续登：${st.current_account || '扫描中…'}`;
+    } else if (lastRes && lastRes.checked_at) {
+      stateHint += ` · 最近扫描 ${ago(lastRes.checked_at)}（尝试 ${lastRes.attempted || 0}，成功 ${lastRes.succeeded || 0}，失败 ${lastRes.failed || 0}）`;
+    }
+
+    sumEl.innerHTML = `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <span class="badge bad">🔴 危急/已过期 ${s.critical || 0}</span>
+        <span class="badge warn">🟡 24h 内临期 ${s.warn || 0}</span>
+        <span class="badge ok">🟢 充足 ${s.ok || 0}</span>
+        <span class="badge info">实测 ${s.measured || 0} / 估算 ${s.estimated || 0} / 未知 ${s.unknown || 0}</span>
+        <span class="badge mute">支持无人值守续登 ${s.auto_eligible || 0} 号</span>
+      </div>
+      <div class="text-muted" style="font-size:11.5px;margin-top:6px">${esc(stateHint)}</div>`;
+
+    // compact=1 时复用 State.accounts 构建明细行，避免双份全量账号 JSON 传输
+    const nowSec = data.now || Math.floor(Date.now() / 1000);
+    const leadSec = Math.max(1, Number(cfg.lead_hours ?? 6)) * 3600;
+    const maxFails = Number(cfg.max_consecutive_fails ?? 3);
+    const openMap = State.openBrowsers || {};
+    const rawItems = Array.isArray(data.items)
+      ? data.items
+      : (State.accounts || []).map(a => {
+          const expAt = a.expires_at;
+          const leftSec = expAt ? (Number(expAt) - nowSec) : null;
+          const sessAt = a.session_expires_at;
+          const sessLeft = sessAt ? (Number(sessAt) - nowSec) : null;
+          let tier = 'ok';
+          if (a.pending || !a.cookie_count) tier = 'pending';
+          else if (a.ok === false || (leftSec != null && leftSec <= leadSec)) tier = 'critical';
+          else if (leftSec == null || leftSec <= 24 * 3600) tier = 'warn';
+          const ar = a.auto_relogin || {};
+          return {
+            id: a.id,
+            label: a.label || a.email || a.id,
+            email: a.email || '',
+            enabled: a.enabled !== false,
+            pending: Boolean(a.pending),
+            ok: a.ok,
+            tier,
+            expires_at: expAt,
+            left_sec: leftSec,
+            expiry_source: a.expiry_source || (a.expires_estimated ? 'estimated' : (expAt ? 'measured' : 'unknown')),
+            session_expires_at: sessAt,
+            session_left_sec: sessLeft,
+            last_keepalive: a.last_keepalive,
+            is_open: Boolean(openMap[a.id]),
+            auto_relogin_eligible: Boolean(a.auto_relogin_eligible),
+            auto_relogin_strategy: a.auto_relogin_strategy || 'manual_only',
+            auto_relogin: { ...ar, paused: Number(ar.fail_count || 0) >= maxFails },
+          };
+        }).sort((a, b) => {
+          const enDiff = (a.enabled ? 0 : 1) - (b.enabled ? 0 : 1);
+          if (enDiff) return enDiff;
+          const ord = { critical: 0, warn: 1, ok: 2, pending: 3 };
+          const td = (ord[a.tier] ?? 9) - (ord[b.tier] ?? 9);
+          if (td) return td;
+          return (a.left_sec ?? 9e12) - (b.left_sec ?? 9e12);
+        });
+    const items = rawItems.filter(r => !r.pending);
+    if (!items.length) {
+      body.innerHTML = '<tr><td colspan="6" class="empty">暂无已登录账号</td></tr>';
+      return;
+    }
+
+    const strategyLabels = {
+      password_2fa: '密码 + 2FA',
+      password: '密码登录',
+      verify_url: '接码链接',
+      manual_only: '仅手动',
+    };
+
+    body.innerHTML = items.map(r => {
+      const srcBadge = r.expiry_source === 'measured'
+        ? '<span class="badge ok" style="font-size:10.5px">实测</span>'
+        : (r.expiry_source === 'estimated'
+          ? '<span class="badge warn" style="font-size:10.5px">估算</span>'
+          : '<span class="badge mute" style="font-size:10.5px">未知</span>');
+      const tierCls = r.tier === 'critical' ? 'bad' : (r.tier === 'warn' ? 'warn' : 'ok');
+      const vmlTxt = this._fmtDurationLeft(r.left_sec);
+      const sessTxt = r.session_expires_at ? this._fmtDurationLeft(r.session_left_sec) : '—';
+      const ar = r.auto_relogin || {};
+      const stratTxt = strategyLabels[r.auto_relogin_strategy] || '仅手动';
+      let arStatusHtml = '';
+      if (!r.auto_relogin_eligible) {
+        arStatusHtml = '<span class="badge mute">仅手动</span>';
+      } else if (ar.paused) {
+        arStatusHtml = `<span class="badge bad" title="${esc(ar.last_error || '')}">已暂停（连败 ${ar.fail_count} 次）</span>`;
+      } else if (ar.in_cooldown) {
+        arStatusHtml = `<span class="badge warn" title="${esc(ar.last_error || '')}">冷却中 · ${esc(stratTxt)}</span>`;
+      } else if (ar.last_ok === true) {
+        arStatusHtml = `<span class="badge ok" title="上次续登：${fmtTime(ar.last_success_at)}">${esc(stratTxt)} · 正常</span>`;
+      } else {
+        arStatusHtml = `<span class="badge info">${esc(stratTxt)}</span>`;
+      }
+
+      return `<tr>
+        <td>
+          <div style="font-weight:600" class="mask-sensitive">${esc(r.label)}</div>
+          <div class="text-muted" style="font-size:11px">
+            ${!r.enabled ? '<span class="badge mute">已禁用</span> ' : ''}
+            ${r.ok === false ? '<span class="badge bad">认证失效</span> ' : ''}
+            ${r.is_open ? '<span class="badge ok">窗口打开中</span>' : ''}
+          </div>
+        </td>
+        <td>
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
+            <span class="badge ${tierCls}" title="${r.expires_at ? fmtTime(r.expires_at) : ''}">${esc(vmlTxt)}</span>
+            ${srcBadge}
+          </div>
+          ${r.expires_at ? `<div class="text-muted mono" style="font-size:10.5px;margin-top:2px">${fmtTime(r.expires_at)}</div>` : ''}
+        </td>
+        <td class="mono text-muted" style="font-size:11.5px" title="${r.session_expires_at ? fmtTime(r.session_expires_at) : ''}">${esc(sessTxt)}</td>
+        <td class="text-muted" style="font-size:11.5px" title="${r.last_keepalive ? fmtTime(r.last_keepalive) : ''}">${ago(r.last_keepalive)}</td>
+        <td>
+          <div>${arStatusHtml}</div>
+          ${ar.last_error ? `<div class="text-muted ellip" style="font-size:10.5px;max-width:210px;color:var(--danger)" title="${esc(ar.last_error)}">${esc(ar.last_error)}</div>` : ''}
+        </td>
+        <td>
+          <div class="acts">
+            <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.keepaliveSingle(${escJsAttr(r.id)})">轻量续签</button>
+            ${r.auto_relogin_eligible
+              ? `<button type="button" class="btn-primary btn-xs" ${r.is_open ? 'disabled title="独立窗口打开中，无法后台无头续登"' : ''} onclick="Dashboard.runAutoRelogin(${escJsAttr(r.id)})">无头续登</button>`
+              : `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.reloginQuick(${escJsAttr(r.id)})">手动重登</button>`}
+          </div>
+        </td>
+      </tr>`;
+    }).join('');
+  },
+
+  async saveAutoReloginConfig() {
+    const payload = {
+      enabled: Boolean($('arEnabled')?.checked),
+      on_auth_error: Boolean($('arOnAuthErr')?.checked),
+      lead_hours: Number($('arLeadHours')?.value ?? 6),
+      cooldown_hours: Number($('arCooldownHours')?.value ?? 4),
+      max_consecutive_fails: Number($('arMaxFails')?.value ?? 3),
+      interval_sec: Number($('arIntervalSec')?.value ?? 30),
+      max_per_cycle: Number($('arMaxPerCycle')?.value ?? 3),
+    };
+    try {
+      await api('/admin/cookies/auto-relogin/config', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      toast('✓ 临期自动无头续登策略已保存', 'ok');
+      await this.loadCookieLifecycle();
+    } catch (e) {
+      toast('保存失败：' + e.message, 'bad');
+    }
+  },
+
+  async runAutoRelogin(accountId = '') {
+    toast(accountId ? '正在为该账号执行无头续登，请稍候…' : '正在扫描临期/失效账号并错峰执行无头续登…');
+    try {
+      const r = await api('/admin/cookies/auto-relogin/run', {
+        method: 'POST',
+        body: JSON.stringify(accountId ? { account_id: accountId } : {}),
+      });
+      if (r.busy) return toast(r.message || '已有自动续登任务运行中', 'warn');
+      if (!r.attempted) {
+        const skipMsg = (r.skipped && r.skipped[0] && r.skipped[0].reason) || '当前没有需要续登的临期账号';
+        toast(skipMsg, 'info');
+      } else {
+        toast(`✓ 无头续登完成：成功 ${r.succeeded || 0} / 失败 ${r.failed || 0}`, r.failed ? 'warn' : 'ok');
+      }
+      await this.load(true);
+    } catch (e) {
+      toast('自动续登执行失败：' + e.message, 'bad');
+    }
+  },
+
+  async keepaliveSingle(accountId) {
+    toast('正在执行单号轻量 HTTP 续签…');
+    try {
+      const r = await api(`/admin/accounts/${encodeURIComponent(accountId)}/keepalive`, { method: 'POST' });
+      toast(r.ok ? '✓ 会话轻量续签有效' : ('续签未通过：' + (r.error || '未知')), r.ok ? 'ok' : 'warn');
+      await this.load(true);
+    } catch (e) {
+      toast('续签失败：' + e.message, 'bad');
     }
   },
 };

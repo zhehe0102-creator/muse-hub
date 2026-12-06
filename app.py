@@ -34,6 +34,7 @@ import binascii
 import io
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ import shutil
 import queue
 import threading
 import time
+import urllib.parse
 import uuid
 import zipfile
 
@@ -53,7 +55,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
 
 from browser_profiles import BrowserProfileManager, GuiUnavailableError, has_gui_environment
-from card_parser import generate_totp, normalize_totp_secret, parse_account_cards
+from card_parser import extract_otp_codes, generate_totp, normalize_totp_secret, parse_account_cards
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
@@ -140,8 +142,25 @@ app.add_middleware(CORSMiddleware,
                    allow_origins=["*"],
                    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                    allow_headers=["*"],
-                   expose_headers=["*"],
+                   expose_headers=["X-Muse2api-Usage", "Content-Disposition", "X-Request-Id", "ETag"],
                    max_age=600)
+
+# 开启 GZip 响应压缩（仅压缩 >= 1KB 的非流式文本/JSON，排除 SSE 事件流以保证零缓冲首字延迟）
+try:
+    import inspect as _inspect
+    from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
+    _gzip_params = _inspect.signature(_GZipMiddleware.__init__).parameters
+    if "exclude_content_types" in _gzip_params:
+        app.add_middleware(
+            _GZipMiddleware,
+            minimum_size=1024,
+            compresslevel=6,
+            exclude_content_types=("text/event-stream",),
+        )
+    else:
+        app.add_middleware(_GZipMiddleware, minimum_size=1024, compresslevel=6)
+except Exception:  # noqa: BLE001
+    pass
 
 store = Store(CFG)
 engine = MuseEngine(CFG)
@@ -296,9 +315,14 @@ class AccountPoolManager:
         self.busy_accounts: set[str] = set()
         self.cond = threading.Condition()
 
+    def busy_snapshot(self) -> set[str]:
+        with self.cond:
+            return set(self.busy_accounts)
+
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float | None = 60.0, record_use: bool = True) -> dict:
+                timeout: float | None = 60.0, record_use: bool = True,
+                enforce_api_policy: bool = False) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.cond:
             while True:
@@ -310,6 +334,16 @@ class AccountPoolManager:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                    if enforce_api_policy:
+                        now_ts = int(time.time())
+                        if acc.get("allow_api", True) is False:
+                            raise MuseAuthError(f"指定账号 {account_id} 已设为仅手工自用，禁止 API 调度")
+                        if int(acc.get("cooldown_until") or 0) > now_ts:
+                            raise MuseGenerationError(f"指定账号 {account_id} 正处于风控冷却期")
+                        ab = self.store.get_antiban_config()
+                        max_hr = int(ab.get("max_calls_per_hour") or 0)
+                        if max_hr > 0 and self.store.hourly_call_count(account_id) >= max_hr:
+                            raise MuseGenerationError(f"指定账号 {account_id} 已达单小时调用上限")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
@@ -500,16 +534,44 @@ _AUTH_FAIL_WINDOW = 900.0
 _AUTH_BLOCK_SECONDS = 900.0
 
 
+def _is_trusted_proxy_peer(peer_ip: str) -> bool:
+    if _is_loopback_ip(peer_ip):
+        return True
+    raw = (os.environ.get("MUSE2API_TRUSTED_PROXIES") or "").strip()
+    if not raw or not peer_ip:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    for token in raw.split(","):
+        t = token.strip()
+        if not t:
+            continue
+        try:
+            if "/" in t:
+                if ip_obj in ipaddress.ip_network(t, strict=False):
+                    return True
+            elif ip_obj == ipaddress.ip_address(t):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _client_ip(request: Request | None) -> str:
     if request is None:
         return "local"
-    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    xri = (request.headers.get("x-real-ip") or "").strip()
-    if xri:
-        return xri
-    if xff:
-        return xff
-    return (request.client.host if request.client else "") or "local"
+    peer_ip = (request.client.host if request.client else "") or "local"
+    # 仅当直连对端属于本机反代或 MUSE2API_TRUSTED_PROXIES 白名单时，才采信 XFF/X-Real-IP，防伪造头绕过防爆破
+    if _is_trusted_proxy_peer(peer_ip):
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        xri = (request.headers.get("x-real-ip") or "").strip()
+        if xri:
+            return xri
+        if xff:
+            return xff
+    return peer_ip
 
 
 def _is_loopback_ip(ip: str) -> bool:
@@ -552,9 +614,11 @@ def _clear_auth_failure(ip: str):
 
 def auth(request: Request, authorization: str | None = Header(default=None)):
     """管理后台最高权限鉴权：仅允许主管理密钥（恒定时间比对 + 防爆破限流，拒绝纯 API 子 Key 访问 /admin/*）。"""
-    if not CFG.api_key:
-        return True
     ip = _client_ip(request)
+    if not CFG.api_key:
+        if _is_loopback_ip(ip):
+            return True
+        raise HTTPException(503, "服务未配置 MUSE2API_KEY，已拒绝非本机访问")
     _check_auth_rate_limit(ip)
     if not authorization or not authorization.lower().startswith("bearer "):
         _record_auth_failure(ip)
@@ -570,9 +634,11 @@ def auth(request: Request, authorization: str | None = Header(default=None)):
 
 def api_auth(request: Request, authorization: str | None = Header(default=None)):
     """OpenAI 兼容接口 (/v1/*) 鉴权：同时放行主管理密钥与已签发的专用 API 子 Key（恒定时间比对 + 防爆破限流）。"""
-    if not CFG.api_key:
-        return True
     ip = _client_ip(request)
+    if not CFG.api_key:
+        if _is_loopback_ip(ip):
+            return True
+        raise HTTPException(503, "服务未配置 MUSE2API_KEY，已拒绝非本机访问")
     _check_auth_rate_limit(ip)
     if not authorization or not authorization.lower().startswith("bearer "):
         _record_auth_failure(ip)
@@ -808,11 +874,18 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
                                         **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
         engine._last_http_renew[acc_id] = now
         if res.get("cookies"):
+            res_ok = True if res.get("ok") else None
             store.update_account(acc_id, cookies=res["cookies"],
                                  cookies_exp=res.get("cookies_exp"),
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
-            store.touch_keepalive(acc_id, True, f"会话正常 (VM: {res.get('vm_state') or 'RUNNING'})")
+            store.touch_keepalive(
+                acc_id,
+                res_ok,
+                f"会话正常 (VM: {res.get('vm_state') or 'RUNNING'})"
+                if res_ok
+                else f"会话未确认 (状态: {res.get('status') or 'unknown'})",
+            )
     except MuseAuthError as exc:
         store.mark(acc_id, False, str(exc))
         raise
@@ -837,6 +910,16 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
     q = queue.Queue(maxsize=100)
     stop_event = threading.Event()
 
+    def _put_safe(item) -> bool:
+        """向消费队列投递消息；若客户端已断连（stop_event 置位），立刻放弃并退出，绝不永久阻塞泄漏租约。"""
+        while not stop_event.is_set():
+            try:
+                q.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _note_used(aid: str | None):
         if used_account_ref is not None and aid:
             if used_account_ref:
@@ -855,7 +938,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
             if not slot_acquired:
-                q.put(("error", MuseGenerationError("等待对话并发槽位超时")))
+                _put_safe(("error", MuseGenerationError("等待对话并发槽位超时")))
                 return
             for attempt in range(2):
                 if stop_event.is_set():
@@ -880,8 +963,9 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     _apply_human_pace(cur_id)
                     log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
                 elif cur_id:
-                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
+                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout, enforce_api_policy=True)
                     leased_id = cur_id
+                    store.record_account_use(cur_id)
 
                 yielded = False
                 try:
@@ -899,7 +983,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         account_id=cur_id, stop_event=stop_event
                     ):
                         yielded = True
-                        q.put(("data", chunk))
+                        if not _put_safe(("data", chunk)):
+                            return
                         if stop_event.is_set():
                             return
                     if cur_id:
@@ -923,9 +1008,9 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if yielded:
                         break
             if last_exc is not None:
-                q.put(("error", last_exc))
+                _put_safe(("error", last_exc))
         except Exception as exc:
-            q.put(("error", exc))
+            _put_safe(("error", exc))
         finally:
             try:
                 if leased_id:
@@ -939,7 +1024,10 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 finally:
                     if slot_acquired:
                         GEN_LOCK.release()
-                    q.put(("done", None))
+                    try:
+                        q.put_nowait(("done", None))
+                    except queue.Full:
+                        pass
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -2170,13 +2258,14 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error)
             # Store only media metadata, not large base64 payloads or reference credentials.
+            fin = timing.finish()
             store.update_task(tid, status="completed", progress=100, account=acc_id,
-                              **timing.finish(),
+                              **fin,
                               url=media_url(res["filename"]),
                               result={**{k: res[k] for k in ("filename", "size", "kind")},
                                       "url": media_url(res["filename"])})
             _record_api_call("/v1/images/tasks", req.model or "muse-image", True,
-                             timing.elapsed() if hasattr(timing, "elapsed") else 0.0,
+                             float(fin.get("elapsed") or 0.0),
                              account_id=acc_id, prompt_preview=req.prompt)
             _notify_macos("Muse Hub 生图完成", f"任务已完成：{(req.prompt or '')[:40]}")
         except Exception as exc:  # noqa: BLE001
@@ -2493,11 +2582,8 @@ def _usage_headers(headers: dict | None = None) -> dict:
     return out
 
 
-def _pace_text(text: str, chunk_size: int = 2, delay: float = 0.012):
-    """把大块文本平滑切分为仿原生 LLM 打字机的微流式 Token。
-    若传入文本本身微小（<= 3 字），直接秒级放行，零延迟；
-    若传入文本是大块（如 DOM 批量刷新），按每 chunk_size 字间隔 delay 平滑输出。
-    """
+def _pace_text(text: str, chunk_size: int = 2, delay: float = 0.0):
+    """把大块文本平滑切分为流式输出；默认零人为延迟，避免长回复被人为拉长十几秒。"""
     if not text:
         return
     if len(text) <= 3 or delay <= 0:
@@ -2543,7 +2629,8 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    excluded = _browser_mutex_excluded_ids()
+    browser_excluded = _browser_mutex_excluded_ids()
+    excluded = browser_excluded | ACCOUNT_POOL.busy_snapshot()
     locked_id = store.active_account_id()
     session_key = _derive_chat_session_key(request, req)
     sticky_aid = _get_sticky_account(session_key)
@@ -2553,9 +2640,20 @@ async def chat_completions(req: ChatRequest, response: Response = None, request:
         preferred_id=(locked_id if locked_id and locked_id not in excluded else None),
         rotate=not bool(locked_id and locked_id not in excluded),
         exclude_ids=excluded,
+        record_use=False,
         for_api=True,
         sticky_id=sticky_aid,
     )
+    # 若所有可用号均处于繁忙中，退回仅排除可见窗口号，交由 ACCOUNT_POOL.acquire 正常排队
+    if not acc:
+        acc = store.pick_account(
+            preferred_id=(locked_id if locked_id and locked_id not in browser_excluded else None),
+            rotate=not bool(locked_id and locked_id not in browser_excluded),
+            exclude_ids=browser_excluded,
+            record_use=False,
+            for_api=True,
+            sticky_id=None,
+        )
     if not acc:
         _check_low_pool_alert()
         raise HTTPException(400, "没有可用于 API 的空闲账号（可能正打开独立窗口、处于冷却或设为仅手工自用）")
@@ -2794,14 +2892,24 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    excluded = _browser_mutex_excluded_ids()
+    browser_excluded = _browser_mutex_excluded_ids()
+    excluded = browser_excluded | ACCOUNT_POOL.busy_snapshot()
     locked_id = store.active_account_id()
     acc = store.pick_account(
         preferred_id=(locked_id if locked_id and locked_id not in excluded else None),
         rotate=not bool(locked_id and locked_id not in excluded),
         exclude_ids=excluded,
+        record_use=False,
         for_api=True,
     )
+    if not acc:
+        acc = store.pick_account(
+            preferred_id=(locked_id if locked_id and locked_id not in browser_excluded else None),
+            rotate=not bool(locked_id and locked_id not in browser_excluded),
+            exclude_ids=browser_excluded,
+            record_use=False,
+            for_api=True,
+        )
     if not acc:
         raise HTTPException(400, "没有可用于 API 的空闲账号（可能正打开独立窗口、处于冷却或设为仅手工自用）")
     await asyncio.to_thread(_apply_human_pace, acc["id"])
@@ -3040,7 +3148,14 @@ def _import_entries(entries: list[tuple[str, dict, dict, dict]], skip_existing: 
         if extra.get("enabled") is False:
             upd["enabled"] = False
         if isinstance(extra.get("proxy"), dict) and extra["proxy"].get("server"):
-            upd["proxy"] = extra["proxy"]
+            raw_proxy = dict(extra["proxy"])
+            try:
+                norm_srv = normalize_server(str(raw_proxy["server"]))
+                if norm_srv:
+                    raw_proxy["server"] = norm_srv
+                    upd["proxy"] = raw_proxy
+            except ValueError as exc:
+                log.warning("导入账号 %s 跳过非法代理地址 %r: %s", acc["id"], raw_proxy.get("server"), exc)
         if isinstance(extra.get("quota"), dict) and extra["quota"].get("found"):
             upd["quota"] = extra["quota"]
         if isinstance(extra.get("invite"), dict) and extra["invite"].get("found"):
@@ -3104,10 +3219,26 @@ async def import_files(request: Request, _=Depends(auth)):
         raise HTTPException(400, "没有收到文件")
     mode = (form.get("mode") or "auto").strip()
     results: list[dict] = []
+    max_import_bytes = 20 * 1024 * 1024
     for up in uploads:
         filename = getattr(up, "filename", "unknown")
         try:
-            raw = await up.read()
+            chunks: list[bytes] = []
+            total_bytes = 0
+            too_large = False
+            while True:
+                buf = await up.read(65536)
+                if not buf:
+                    break
+                total_bytes += len(buf)
+                if total_bytes > max_import_bytes:
+                    too_large = True
+                    break
+                chunks.append(buf)
+            if too_large:
+                results.append({"file": filename, "ok": False, "error": "单个导入文件不能超过 20 MB"})
+                continue
+            raw = b"".join(chunks)
             text = raw.decode("utf-8", errors="ignore")
         except Exception as exc:  # noqa: BLE001
             results.append({"file": filename, "ok": False, "error": str(exc)[:200]})
@@ -3221,7 +3352,7 @@ def export_accounts(_=Depends(auth)):
 
 # ------------------------- 管理：总览 -------------------------
 @app.get("/admin/status")
-async def admin_status(sync: bool = False, _=Depends(auth)):
+async def admin_status(request: Request, sync: bool = False, _=Depends(auth)):
     if sync:
         cfg = store.get_setting("remote_sync", {}) or {}
         last_at = int(cfg.get("last_sync_at") or 0)
@@ -3231,7 +3362,7 @@ async def admin_status(sync: bool = False, _=Depends(auth)):
             except Exception:
                 pass
     base = _public_base()
-    return {
+    payload = {
         "accounts": store.list_accounts(),
         "stats": store.stats(),
         "active_account_id": store.active_account_id(),
@@ -3254,6 +3385,16 @@ async def admin_status(sync: bool = False, _=Depends(auth)):
                    "host": CFG.host, "port": CFG.port,
                    "public_base": base},
     }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = f'W/"{hashlib.sha1(raw).hexdigest()[:16]}"'
+    inm = (request.headers.get("if-none-match") or "").strip()
+    if inm and inm == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return Response(
+        content=raw,
+        media_type="application/json",
+        headers={"ETag": etag, "Cache-Control": "no-cache"},
+    )
 
 
 # ------------------------- 管理：账号池 -------------------------
@@ -3549,29 +3690,8 @@ def get_all_accounts_totp(_=Depends(auth)):
 
 
 def _extract_otp_codes(text: str) -> list[str]:
-    """从接码接口返回内容中智能提取可能的 6 位验证码（按语境相关性排序）。"""
-    if not text:
-        return []
-    plain = re.sub(r"<script[^>]*>.*?</script>", " ", text, flags=re.I | re.S)
-    plain = re.sub(r"<style[^>]*>.*?</style>", " ", plain, flags=re.I | re.S)
-    plain = re.sub(r"<[^>]+>", " ", plain)
-    plain = re.sub(r"\s+", " ", plain).strip()
-
-    ranked: list[str] = []
-    # 优先匹配靠近验证码/code/OTP/Muse 关键词附近的 6 位数字
-    for m in re.finditer(
-        r"(?:验证码|code|otp|verification|muse|登录|安全码|token)[^0-9]{0,24}(\d{6})\b",
-        plain,
-        flags=re.I,
-    ):
-        c = m.group(1)
-        if c not in ranked:
-            ranked.append(c)
-    for m in re.finditer(r"(?<![0-9A-Za-z])(\d{6})(?![0-9A-Za-z])", plain):
-        c = m.group(1)
-        if c not in ranked:
-            ranked.append(c)
-    return ranked[:6]
+    """统一委托 card_parser.extract_otp_codes，确保一键收码与自动登录提取结果一致。"""
+    return extract_otp_codes(text)[:6]
 
 
 @app.post("/admin/accounts/{aid}/fetch-otp")
@@ -4011,6 +4131,7 @@ def del_account(aid: str, clean_profile: bool = True, _=Depends(auth)):
         shutil.rmtree(pdir, ignore_errors=True)
     with ACCOUNT_POOL.cond:
         _PROXY_TEST_RECEIPTS.pop(aid, None)
+        engine._last_http_renew.pop(aid, None)
     _schedule_auto_sync()
     return {"deleted": True, "id": aid}
 
@@ -4158,19 +4279,24 @@ async def session_check_account(aid: str, wake_vm: bool = False, _=Depends(auth)
                 )
                 now_ts = int(time.time())
                 meta = res.get("session_meta") or {}
-                note = f"会话有效 (VM: {res.get('vm_state') or '就绪'})"
+                res_ok = bool(res.get("ok"))
+                note = (
+                    f"会话有效 (VM: {res.get('vm_state') or '就绪'})"
+                    if res_ok
+                    else f"会话状态异常 ({res.get('status') or 'unknown'})"
+                )
                 store.update_account(
                     aid,
                     cookies=res["cookies"],
                     cookies_exp=res["cookies_exp"],
-                    ok=True if res.get("ok") else False,
+                    ok=res_ok,
                     synced_at=now_ts,
                     session_meta=meta,
                 )
-                store.touch_keepalive(aid, True, note)
+                store.touch_keepalive(aid, res_ok, note)
                 updated = store.get_account(aid) or {}
                 return {
-                    "ok": True,
+                    "ok": res_ok,
                     "status": res.get("status"),
                     "vm_state": res.get("vm_state"),
                     "session_meta": meta,
@@ -5099,9 +5225,21 @@ def _persist_env(key: str, value: str):
     if not found:
         lines.append(f"{key}={value}")
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).strip() + "\n")
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines).strip() + "\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------
@@ -5144,7 +5282,7 @@ def extension_zip():
 
 
 @app.get("/admin/extension/files")
-def extension_files():
+def extension_files(_=Depends(auth)):
     """列出扩展目录内容（前端展示用）。"""
     src = os.path.join(BASE_DIR, "extension")
     if not os.path.isdir(src):
@@ -5390,19 +5528,23 @@ STATIC_DIR = os.path.join(BASE_DIR, "web")
 
 
 @app.get("/static/{path:path}")
-def static_files(path: str):
+def static_files(path: str, request: Request):
     full = os.path.normpath(os.path.join(STATIC_DIR, path))
     if not full.startswith(os.path.normpath(STATIC_DIR) + os.sep):
         raise HTTPException(400, "invalid path")
     if not os.path.isfile(full):
         raise HTTPException(404, "not found")
+    st = os.stat(full)
+    etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+    if (request.headers.get("if-none-match") or "").strip() == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
     ctype = ("text/css" if full.endswith(".css")
              else "application/javascript" if full.endswith(".js")
              else "image/svg+xml" if full.endswith(".svg")
              else "application/json" if full.endswith(".json")
              else "text/html; charset=utf-8" if full.endswith(".html")
              else "application/octet-stream")
-    return FileResponse(full, media_type=ctype, headers={"Cache-Control": "no-cache"})
+    return FileResponse(full, media_type=ctype, headers={"Cache-Control": "no-cache", "ETag": etag})
 
 
 @app.get("/manifest.json")
@@ -5530,6 +5672,35 @@ _AUTO_SYNC_LOCK = threading.Lock()
 _AUTO_SYNC_RUNNING = False
 
 
+def _is_private_or_tailscale_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if not h or h in ("localhost", "127.0.0.1", "::1") or h.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if ip.is_loopback or ip.is_private or ip.is_link_local:
+            return True
+        # Tailscale / CGNAT 100.64.0.0/10
+        if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
+            return True
+    except ValueError:
+        return False
+    return False
+
+
+def _validate_remote_sync_url(url: str, allow_insecure_http: bool = False):
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "远程地址必须以 http:// 或 https:// 开头")
+    if url.startswith("http://"):
+        parsed = urllib.parse.urlsplit(url)
+        env_allow = os.environ.get("MUSE2API_ALLOW_INSECURE_SYNC", "").strip() == "1"
+        if not (allow_insecure_http or env_allow or _is_private_or_tailscale_host(parsed.hostname or "")):
+            raise HTTPException(
+                400,
+                "出于账号凭据安全考虑，公网远程同步必须使用 https://（仅本机、私网或 Tailscale 内网允许 http://）",
+            )
+
+
 def _run_auto_sync_once() -> dict | None:
     """带互斥锁执行一次远端双向同步（供写后推送、定时拉取与前端点刷新时复用）。"""
     global _AUTO_SYNC_RUNNING
@@ -5541,7 +5712,7 @@ def _run_auto_sync_once() -> dict | None:
             return None
         _AUTO_SYNC_RUNNING = True
     try:
-        return sync_with_remote({})
+        return _execute_remote_sync({}, periodic=True)
     finally:
         with _AUTO_SYNC_LOCK:
             _AUTO_SYNC_RUNNING = False
@@ -5625,6 +5796,8 @@ def put_sync_config(payload: dict = Body(...), _=Depends(auth)):
         "last_sync_at": prev.get("last_sync_at"),
         "last_result": prev.get("last_result") or "",
     }
+    if remote_url:
+        _validate_remote_sync_url(remote_url, allow_insecure_http=bool(payload.get("allow_insecure_http")))
     store.set_setting("remote_sync", new_cfg)
     return {
         "ok": True,
@@ -5634,8 +5807,7 @@ def put_sync_config(payload: dict = Body(...), _=Depends(auth)):
     }
 
 
-@app.post("/admin/sync/remote")
-def sync_with_remote(payload: dict = Body(default={}), _=Depends(auth)):
+def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
     """与远程 Muse Hub 节点执行双向增量同步（拉取合并后推送回远端）。"""
     import requests
 
@@ -5643,9 +5815,8 @@ def sync_with_remote(payload: dict = Body(default={}), _=Depends(auth)):
     remote_url = str(payload.get("remote_url") or cfg.get("remote_url") or "").strip().rstrip("/")
     remote_key = str(payload.get("remote_key") or cfg.get("remote_key") or "").strip()
     if not remote_url:
-        raise HTTPException(400, "请先填写远程 Muse Hub 地址（例如 https://your-host:18610）")
-    if not remote_url.startswith(("http://", "https://")):
-        raise HTTPException(400, "远程地址必须以 http:// 或 https:// 开头")
+        raise HTTPException(400, "请先填写远程 Muse Hub 地址（例如 https://your-host:18620）")
+    _validate_remote_sync_url(remote_url, allow_insecure_http=bool(payload.get("allow_insecure_http")))
 
     headers = {"Content-Type": "application/json"}
     if remote_key:
@@ -5682,17 +5853,24 @@ def sync_with_remote(payload: dict = Body(default={}), _=Depends(auth)):
 
     now_ts = int(time.time())
     remote_summary = push_data.get("summary") or {}
+    any_change = bool(
+        local_summary.get("added") or local_summary.get("updated") or local_summary.get("deleted")
+        or remote_summary.get("added") or remote_summary.get("updated") or remote_summary.get("deleted")
+    )
     msg = (
         f"同步成功 · 本地(+{local_summary['added']}/更新{local_summary['updated']})"
         f" · 远端(+{remote_summary.get('added', 0)}/更新{remote_summary.get('updated', 0)})"
     )
-    store.set_setting("remote_sync", {
-        "remote_url": remote_url,
-        "remote_key": remote_key,
-        "auto_sync": bool(cfg.get("auto_sync")),
-        "last_sync_at": now_ts,
-        "last_result": msg,
-    })
+    # 定时空同步不再每 45 秒重写 settings.json，仅在有实际变更、手动触发或间隔超 10 分钟时落盘
+    prev_sync_at = int(cfg.get("last_sync_at") or 0)
+    if (not periodic) or any_change or (now_ts - prev_sync_at >= 600):
+        store.set_setting("remote_sync", {
+            "remote_url": remote_url,
+            "remote_key": remote_key,
+            "auto_sync": bool(cfg.get("auto_sync")),
+            "last_sync_at": now_ts,
+            "last_result": msg,
+        })
     return {
         "ok": True,
         "local": local_summary,
@@ -5700,6 +5878,12 @@ def sync_with_remote(payload: dict = Body(default={}), _=Depends(auth)):
         "last_sync_at": now_ts,
         "message": msg,
     }
+
+
+@app.post("/admin/sync/remote")
+def sync_with_remote(payload: dict = Body(default={}), _=Depends(auth)):
+    """与远程 Muse Hub 节点执行双向增量同步（拉取合并后推送回远端）。"""
+    return _execute_remote_sync(payload, periodic=False)
 
 
 def _admin_html() -> str:
@@ -5754,16 +5938,23 @@ def _probe_account_sync(aid: str, check_quota: bool = False, wake_vm: bool | Non
             res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=should_wake,
                                             **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
             meta = res.get("session_meta") or {}
+            res_ok = bool(res.get("ok"))
             store.update_account(
                 aid,
                 cookies=res["cookies"],
                 cookies_exp=res["cookies_exp"],
-                ok=True if res.get("ok") else False,
+                ok=res_ok,
                 synced_at=int(time.time()),
                 session_meta=meta,
             )
             vm_state = res.get("vm_state") or "RUNNING"
-            store.touch_keepalive(aid, True, f"会话有效 · 自动保活 (VM: {vm_state})")
+            store.touch_keepalive(
+                aid,
+                res_ok,
+                f"会话有效 · 自动保活 (VM: {vm_state})"
+                if res_ok
+                else f"保活状态异常 ({res.get('status') or 'unknown'})",
+            )
             quota = acc.get("quota")
             if check_quota and GEN_LOCK.acquire(blocking=False):
                 try:
@@ -5884,8 +6075,306 @@ def _warmup_browser_sync():
         GEN_LOCK.release()
 
 
+AUTO_RELOGIN_LOCK = asyncio.Lock()
+AUTO_RELOGIN_STATE: dict[str, Any] = {
+    "running": False,
+    "last_run": None,
+    "last_result": None,
+    "current_account": "",
+}
+
+
+def _classify_cookie_tier(acc: dict, now_ts: int, lead_hours: int) -> str:
+    """将账号按 Cookie 健康寿命分为红/黄/绿/灰四档：critical | warn | ok | pending。"""
+    if acc.get("pending") or not acc.get("cookie_count"):
+        return "pending"
+    if acc.get("ok") is False:
+        return "critical"
+    exp_at = acc.get("expires_at")
+    if not exp_at:
+        return "warn"
+    left_sec = int(exp_at) - now_ts
+    if left_sec <= max(1, lead_hours) * 3600:
+        return "critical"
+    if left_sec <= 24 * 3600:
+        return "warn"
+    return "ok"
+
+
+def _build_cookie_lifecycle_payload() -> dict:
+    """组装 Cookie 实测/估算生命周期看板数据（按剩余寿命升序排列）。"""
+    now_ts = int(time.time())
+    cfg = store.get_auto_relogin_config()
+    lead_h = int(cfg.get("lead_hours") or 6)
+    max_fails = int(cfg.get("max_consecutive_fails") or 3)
+    open_map = profiles.list_open_browsers()
+    all_accounts = store.list_accounts()
+
+    counts = {
+        "total": len(all_accounts),
+        "logged_in": 0,
+        "critical": 0,
+        "warn": 0,
+        "ok": 0,
+        "pending": 0,
+        "measured": 0,
+        "estimated": 0,
+        "unknown": 0,
+        "auto_eligible": 0,
+    }
+    rows: list[dict] = []
+    for a in all_accounts:
+        aid = a["id"]
+        tier = _classify_cookie_tier(a, now_ts, lead_h)
+        counts[tier] += 1
+        if not a.get("pending") and a.get("cookie_count"):
+            counts["logged_in"] += 1
+            src = a.get("expiry_source") or "unknown"
+            if src in ("measured", "estimated", "unknown"):
+                counts[src] += 1
+        if a.get("auto_relogin_eligible"):
+            counts["auto_eligible"] += 1
+
+        exp_at = a.get("expires_at")
+        left_sec = (int(exp_at) - now_ts) if exp_at else None
+        sess_at = a.get("session_expires_at")
+        sess_left_sec = (int(sess_at) - now_ts) if sess_at else None
+        ar = a.get("auto_relogin") or {}
+        paused_by_fails = int(ar.get("fail_count") or 0) >= max_fails
+        recommended_renew_at = (int(exp_at) - lead_h * 3600) if exp_at else None
+        rows.append({
+            "id": aid,
+            "label": a.get("label") or a.get("email") or aid,
+            "email": a.get("email") or "",
+            "enabled": bool(a.get("enabled", True)),
+            "pending": bool(a.get("pending")),
+            "ok": a.get("ok"),
+            "tier": tier,
+            "expires_at": exp_at,
+            "vml_expires_at": a.get("vml_expires_at"),
+            "left_sec": left_sec,
+            "expiry_source": a.get("expiry_source") or "unknown",
+            "session_expires_at": sess_at,
+            "session_left_sec": sess_left_sec,
+            "last_keepalive": a.get("last_keepalive"),
+            "synced_at": a.get("synced_at"),
+            "recommended_renew_at": recommended_renew_at,
+            "is_open": bool(open_map.get(aid)),
+            "auto_relogin_eligible": bool(a.get("auto_relogin_eligible")),
+            "auto_relogin_strategy": a.get("auto_relogin_strategy") or "manual_only",
+            "auto_relogin": {
+                **ar,
+                "paused": paused_by_fails,
+            },
+            "note": a.get("note") or "",
+        })
+
+    tier_order = {"critical": 0, "warn": 1, "ok": 2, "pending": 3}
+    rows.sort(key=lambda r: (
+        0 if r["enabled"] else 1,
+        tier_order.get(r["tier"], 9),
+        r["left_sec"] if r["left_sec"] is not None else 9_999_999_999,
+    ))
+    return {
+        "now": now_ts,
+        "summary": counts,
+        "config": cfg,
+        "state": dict(AUTO_RELOGIN_STATE),
+        "keepalive_state": {
+            "running": KEEPALIVE_STATE.get("running", False),
+            "last_run": KEEPALIVE_STATE.get("last_run"),
+            "next_run": KEEPALIVE_STATE.get("next_run"),
+        },
+        "items": rows,
+    }
+
+
+async def run_auto_relogin_sweep(force_aid: str | None = None, ignore_enabled: bool = False) -> dict:
+    """扫描临期或认证失效且具备无人值守凭据的账号，错峰执行无头自动续登。"""
+    cfg = store.get_auto_relogin_config()
+    if not ignore_enabled and not force_aid and not cfg.get("enabled"):
+        return {"skipped": True, "reason": "临期自动无头续登未开启"}
+    if AUTO_RELOGIN_LOCK.locked():
+        return {"busy": True, "message": "已有自动无头续登任务正在运行中，请稍候"}
+
+    async with AUTO_RELOGIN_LOCK:
+        now = int(time.time())
+        lead_sec = int(cfg.get("lead_hours") or 6) * 3600
+        on_auth_error = bool(cfg.get("on_auth_error", True))
+        max_fails = int(cfg.get("max_consecutive_fails") or 3)
+        interval_sec = int(cfg.get("interval_sec") or 30)
+        max_per_cycle = int(cfg.get("max_per_cycle") or 3)
+
+        AUTO_RELOGIN_STATE["running"] = True
+        AUTO_RELOGIN_STATE["last_run"] = now
+        AUTO_RELOGIN_STATE["current_account"] = ""
+
+        candidates: list[dict] = []
+        skipped: list[dict] = []
+        results: list[dict] = []
+
+        try:
+            accounts = store.list_accounts()
+            for a in accounts:
+                aid = a["id"]
+                label = a.get("label") or a.get("email") or aid
+                if force_aid and aid != force_aid:
+                    continue
+                if not a.get("enabled", True) and not force_aid:
+                    continue
+                if (a.get("pending") or not a.get("cookie_count")) and not force_aid:
+                    continue
+                if not a.get("auto_relogin_eligible"):
+                    if force_aid:
+                        skipped.append({"id": aid, "label": label, "reason": "缺少密码或接码链接，不支持无人值守续登"})
+                    continue
+
+                ar = a.get("auto_relogin") or {}
+                exp_at = a.get("expires_at")
+                left_sec = (int(exp_at) - now) if exp_at else None
+                is_expiring = (left_sec is not None and left_sec <= lead_sec)
+                is_auth_bad = bool(on_auth_error and a.get("ok") is False)
+
+                if not force_aid:
+                    if not (is_expiring or is_auth_bad):
+                        continue
+                    if ar.get("in_cooldown"):
+                        skipped.append({"id": aid, "label": label, "reason": "处于失败退避冷却期"})
+                        continue
+                    if int(ar.get("fail_count") or 0) >= max_fails:
+                        skipped.append({"id": aid, "label": label, "reason": f"连续失败已达 {max_fails} 次，已暂停"})
+                        continue
+
+                if profiles.is_account_open(aid):
+                    skipped.append({"id": aid, "label": label, "reason": "独立可见 Chrome 窗口打开中"})
+                    continue
+                if aid in ACCOUNT_POOL.busy_accounts or profiles.is_auto_login_running(aid):
+                    skipped.append({"id": aid, "label": label, "reason": "账号正忙或已有登录任务"})
+                    continue
+
+                reason = "手动触发续登" if force_aid else (
+                    "认证失效(ok=False)" if is_auth_bad else f"临期(剩 {round((left_sec or 0) / 3600.0, 1)}h)"
+                )
+                candidates.append({
+                    "id": aid,
+                    "label": label,
+                    "left_sec": left_sec if left_sec is not None else -1,
+                    "reason": reason,
+                    "strategy": a.get("auto_relogin_strategy") or "auto",
+                    "auth_bad": is_auth_bad,
+                })
+
+            candidates.sort(key=lambda c: c["left_sec"])
+            if not force_aid:
+                candidates = candidates[:max_per_cycle]
+
+            for idx, cand in enumerate(candidates):
+                aid = cand["id"]
+                label = cand["label"]
+                AUTO_RELOGIN_STATE["current_account"] = label
+
+                # 非手动触发且非明确 401 时，先做一次极轻 HTTP 核验，若上游已续签则免去无头登录
+                if not force_aid and not cand["auth_bad"]:
+                    probe = await asyncio.to_thread(_probe_account_sync, aid, False, False)
+                    if probe.get("ok") and probe.get("expires_at"):
+                        new_left = int(probe["expires_at"]) - int(time.time())
+                        if new_left > lead_sec:
+                            results.append({
+                                "id": aid,
+                                "label": label,
+                                "ok": True,
+                                "via": "http_probe",
+                                "message": f"轻量续签已恢复有效（剩余 {round(new_left / 3600.0, 1)}h），免无头重登",
+                            })
+                            continue
+
+                log.info("【临期自动续登】开始为账号 %s (%s) 执行无头续登（原因：%s，策略：%s）",
+                         label, aid, cand["reason"], cand["strategy"])
+                try:
+                    res = await asyncio.to_thread(
+                        profiles.run_auto_login_sync,
+                        aid,
+                        _refresh_quota_after_login,
+                        "auto",
+                    )
+                    store.record_auto_relogin_result(aid, True, res.get("message") or "无头自动续登成功")
+                    store.append_event(aid, "auto_relogin", f"后台自动无头续登成功（{cand['reason']}）")
+                    results.append({
+                        "id": aid,
+                        "label": label,
+                        "ok": True,
+                        "via": "headless_relogin",
+                        "strategy": res.get("strategy") or cand["strategy"],
+                        "message": res.get("message") or "自动续登成功",
+                    })
+                    log.info("【临期自动续登】账号 %s (%s) 续登成功", label, aid)
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = str(exc)[:220]
+                    st = store.record_auto_relogin_result(aid, False, err_msg) or {}
+                    store.append_event(aid, "error", f"后台自动无头续登失败：{err_msg[:120]}")
+                    results.append({
+                        "id": aid,
+                        "label": label,
+                        "ok": False,
+                        "via": "headless_relogin",
+                        "strategy": cand["strategy"],
+                        "fail_count": st.get("fail_count", 1),
+                        "message": err_msg,
+                    })
+                    log.warning("【临期自动续登】账号 %s (%s) 续登失败: %s", label, aid, err_msg)
+                    _send_alert(
+                        "Muse Hub 账号自动续登失败",
+                        f"账号 {label} 自动无头续登失败（第 {st.get('fail_count', 1)} 次）：{err_msg}",
+                        dedup_key=f"auto_relogin_fail:{aid}",
+                        cooldown_sec=3600.0,
+                    )
+
+                if idx + 1 < len(candidates) and interval_sec > 0:
+                    await asyncio.sleep(interval_sec)
+
+            summary = {
+                "checked_at": now,
+                "attempted": len(results),
+                "succeeded": sum(1 for r in results if r.get("ok")),
+                "failed": sum(1 for r in results if not r.get("ok")),
+                "skipped_count": len(skipped),
+                "results": results,
+                "skipped": skipped,
+            }
+            AUTO_RELOGIN_STATE["last_result"] = summary
+            return summary
+        finally:
+            AUTO_RELOGIN_STATE["running"] = False
+            AUTO_RELOGIN_STATE["current_account"] = ""
+
+
+@app.get("/admin/cookies/lifecycle")
+def get_cookie_lifecycle(compact: bool = False, _=Depends(auth)):
+    """返回 Cookie 实测/估算生命周期看板与自动无头续登状态（compact=1 时省略重复的全量账号列表）。"""
+    data = _build_cookie_lifecycle_payload()
+    if compact:
+        data.pop("items", None)
+    return data
+
+
+@app.patch("/admin/cookies/auto-relogin/config")
+def update_auto_relogin_config(payload: dict = Body(...), _=Depends(auth)):
+    """保存临期自动无头续登策略配置。"""
+    cfg = store.set_auto_relogin_config(payload or {})
+    return {"ok": True, "config": cfg}
+
+
+@app.post("/admin/cookies/auto-relogin/run")
+async def trigger_auto_relogin(payload: dict = Body(default={}), _=Depends(auth)):
+    """手动触发一轮临期自动无头续登（可选指定 account_id 单号立即续登）。"""
+    aid = str((payload or {}).get("account_id") or "").strip() or None
+    if aid and not store.get_account(aid):
+        raise HTTPException(404, "账号不存在")
+    return await run_auto_relogin_sweep(force_aid=aid, ignore_enabled=True)
+
+
 async def _keepalive_loop():
-    """后台常驻守护任务：保守模式下仅在临期时轻量保活且不预热无头浏览器。"""
+    """后台常驻守护任务：保守模式下仅在临期时轻量保活且不预热无头浏览器；若启用自动续登则对临期号错峰重登。"""
     conservative = getattr(CFG, "conservative_mode", False)
     log.info("【自动保活守护进程】已启动（保守模式=%s，检测周期: 15 分钟）", conservative)
     await asyncio.sleep(1)
@@ -5908,6 +6397,11 @@ async def _keepalive_loop():
             await run_keepalive_all(force=False)
         except Exception as e:  # noqa: BLE001
             log.error("【自动保活守护进程】轮询异常: %s", e)
+        try:
+            if store.get_auto_relogin_config().get("enabled"):
+                await run_auto_relogin_sweep(force_aid=None, ignore_enabled=False)
+        except Exception as e:  # noqa: BLE001
+            log.error("【临期自动续登守护】异常: %s", e)
         await asyncio.sleep(900)
 
 
@@ -6208,8 +6702,9 @@ async def _daily_patrol_loop():
                 continue
             today = time.strftime("%Y-%m-%d")
             cur_hour = int(time.strftime("%H"))
-            target_hour = int(cfg.get("daily_patrol_hour") or 4)
-            if cur_hour == target_hour and cfg.get("last_patrol_date") != today:
+            raw_hour = cfg.get("daily_patrol_hour")
+            target_hour = 4 if raw_hour is None or raw_hour == "" else int(raw_hour)
+            if cur_hour >= target_hour and cfg.get("last_patrol_date") != today:
                 logged_ids = [a["id"] for a in store.accounts if a.get("enabled", True) and a.get("cookies")]
                 if logged_ids:
                     _run_batch_quota_worker(
@@ -6228,6 +6723,13 @@ async def _startup():
             store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交")
     if _seed_overload_from_tasks(store.list_tasks(200)):
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
+    env_path = os.path.join(CFG.base_dir, ".env")
+    try:
+        if os.path.isfile(env_path) and (os.stat(env_path).st_mode & 0o077):
+            os.chmod(env_path, 0o600)
+            log.warning("🔒 检测到 .env 权限过宽，已自动收紧为 0600")
+    except OSError:
+        pass
     if not CFG.api_key:
         import secrets
         new_key = "m2a_" + secrets.token_hex(24)
@@ -6241,5 +6743,6 @@ async def _startup():
 
 @app.on_event("shutdown")
 def _shutdown():
+    store.flush_pending_settings()
     profiles.close_all()
     engine.stop()

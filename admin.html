@@ -1523,6 +1523,9 @@ function esc(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function escJsAttr(s){
+  return esc(JSON.stringify(String(s == null ? '' : s)).replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029'));
+}
 function fmtBytes(n){
   if (!n && n !== 0) return '—';
   if (n < 1024) return n + ' B';
@@ -1779,14 +1782,14 @@ async function loadPool(){
         <td class="mono" title="${a.last_used ? fmtTime(a.last_used) : ''}">${ago(a.last_used)}</td>
         <td class="mono ellip" title="${esc(a.note||'')}">${esc(a.note || '—')}</td>
         <td><div class="acts">
-          <button class="ghost mini" onclick="testAcc('${a.id}')">测试</button>
-          <button class="ghost mini" onclick="keepaliveOne('${a.id}')" title="静默刷新会话令牌与有效期">保活</button>
-          <button class="ghost mini" onclick="queryQuota('${a.id}', this)">额度</button>
-          <button class="ghost mini" onclick="openProxy('${a.id}')">代理</button>
-          <button class="ghost mini" onclick="toggleAcc('${a.id}', ${!a.enabled})">${a.enabled ? '禁用' : '启用'}</button>
-          <button class="ghost mini" onclick="renameAcc('${a.id}','${esc(a.label)}')">改名</button>
-          <button class="ghost mini" onclick="updateCookies('${a.id}')">更新Cookie</button>
-          <button class="danger mini" onclick="delAcc('${a.id}','${esc(a.label)}')">删除</button>
+          <button class="ghost mini" onclick="testAcc(${escJsAttr(a.id)})">测试</button>
+          <button class="ghost mini" onclick="keepaliveOne(${escJsAttr(a.id)})" title="静默刷新会话令牌与有效期">保活</button>
+          <button class="ghost mini" onclick="queryQuota(${escJsAttr(a.id)}, this)">额度</button>
+          <button class="ghost mini" onclick="openProxy(${escJsAttr(a.id)})">代理</button>
+          <button class="ghost mini" onclick="toggleAcc(${escJsAttr(a.id)}, ${!a.enabled})">${a.enabled ? '禁用' : '启用'}</button>
+          <button class="ghost mini" onclick="renameAcc(${escJsAttr(a.id)},${escJsAttr(a.label)})">改名</button>
+          <button class="ghost mini" onclick="updateCookies(${escJsAttr(a.id)})">更新Cookie</button>
+          <button class="danger mini" onclick="delAcc(${escJsAttr(a.id)},${escJsAttr(a.label)})">删除</button>
         </div></td>
       </tr>`;
     }).join('');
@@ -2014,7 +2017,7 @@ async function loadTasks(){
         <td class="mono">${taskDuration(t)}</td>
         <td class="mono">${fmtTime(t.created_at)}</td>
         <td>${out}</td>
-        <td><button class="danger mini" onclick="delTask('${t.id}')">删</button></td>
+        <td><button class="danger mini" onclick="delTask(${escJsAttr(t.id)})">删</button></td>
       </tr>`;
     }).join('');
   }catch(e){
@@ -2190,7 +2193,7 @@ async function loadMedia(){
       return `
       <div class="tile ${isSel ? 'selected' : ''}" data-name="${esc(m.name)}">
         <label class="check-tag" title="勾选以批量操作" onclick="event.stopPropagation()">
-          <input type="checkbox" class="tile-check" ${isSel ? 'checked' : ''} onchange="toggleMediaSelect('${esc(m.name)}')">
+          <input type="checkbox" class="tile-check" ${isSel ? 'checked' : ''} onchange="toggleMediaSelect(${escJsAttr(m.name)})">
         </label>
         ${m.kind === 'video'
           ? `<button type="button" class="thumb" data-play-video aria-label="播放视频" title="播放视频">
@@ -2204,7 +2207,7 @@ async function loadMedia(){
           <div class="ac">
             <a class="badge info" href="${esc(m.url)}" target="_blank" ${m.kind === 'video' ? 'data-play-video' : ''}>打开</a>
             <a class="badge mute" href="${esc(m.url)}" download>下载</a>
-            <a class="badge bad" href="javascript:void(0)" onclick="delSingleMedia('${esc(m.name)}')">删除</a>
+            <a class="badge bad" href="javascript:void(0)" onclick="delSingleMedia(${escJsAttr(m.name)})">删除</a>
           </div>
         </div>
       </div>`;

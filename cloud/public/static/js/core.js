@@ -32,7 +32,18 @@ const State = {
   conservativeMode: true,
   page: 'dashboard',
   filter: 'all',
+  lastStatusRefreshAt: 0,
 };
+
+function debounce(fn, wait = 120) {
+  let timer = null;
+  return function (...args) {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(this, args), wait);
+  };
+}
+
+const _API_ETAG_CACHE = new Map();
 
 /* ===== Toast ===== */
 function toast(msg, kind = '') {
@@ -61,6 +72,11 @@ async function api(path, opts = {}) {
   const method = String(opts.method || 'GET').toUpperCase();
   const attempt = Number(opts._attempt || 0);
   const canRetry = (method === 'GET' || (method === 'POST' && SAFE_RETRY_POST_RE.test(String(path)))) && attempt < 2;
+  const cacheKey = method === 'GET' ? `${State.key ? State.key.slice(-8) : ''}:${path}` : '';
+  const cachedEntry = cacheKey ? _API_ETAG_CACHE.get(cacheKey) : null;
+  if (cachedEntry && cachedEntry.etag && !headers['If-None-Match']) {
+    headers['If-None-Match'] = cachedEntry.etag;
+  }
   const fetchOpts = { ...opts, headers, cache: 'no-store' };
   delete fetchOpts._attempt;
   delete fetchOpts._retried;
@@ -87,12 +103,17 @@ async function api(path, opts = {}) {
     }
     throw new Error(rawMsg || '网络连接失败，请稍后重试');
   }
+  if (r.status === 304 && cachedEntry) {
+    State.authOK = true;
+    return cachedEntry.data;
+  }
   const txt = await r.text();
   let data = null;
   try { data = JSON.parse(txt); } catch (e) { /* 非 JSON */ }
 
   if (r.status === 401) {
     State.authOK = false;
+    _API_ETAG_CACHE.clear();
     throw new Error('API Key 无效或未输入');
   }
   State.authOK = true;
@@ -120,6 +141,15 @@ async function api(path, opts = {}) {
     };
     throw new Error(msg || hints[r.status] || ('HTTP ' + r.status));
   }
+  if (cacheKey) {
+    const etag = r.headers.get('ETag');
+    if (etag && data !== null) {
+      if (_API_ETAG_CACHE.size > 32) _API_ETAG_CACHE.clear();
+      _API_ETAG_CACHE.set(cacheKey, { etag, data });
+    }
+  } else if (method !== 'GET') {
+    _API_ETAG_CACHE.clear();
+  }
   return data;
 }
 
@@ -127,6 +157,10 @@ async function api(path, opts = {}) {
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function escJsAttr(s) {
+  return esc(JSON.stringify(String(s == null ? '' : s)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'));
 }
 
 function fmtTime(ts) {
@@ -346,7 +380,7 @@ const QuickLogin = {
                 try {
                   const r = await api(`/admin/accounts/${accountId}/fetch-otp`, { method: 'POST' });
                   const btns = (r.codes || []).map(code =>
-                    `<button type="button" class="btn-primary btn-xs mono" onclick="Accounts.copyText('${esc(code)}','验证码 ${esc(code)} 已复制')">复制 ${esc(code)}</button>`
+                    `<button type="button" class="btn-primary btn-xs mono" onclick="Accounts.copyText(${escJsAttr(code)},${escJsAttr('验证码 ' + code + ' 已复制')})">复制 ${esc(code)}</button>`
                   ).join(' ');
                   otpBox.innerHTML = `<div class="vault-otp-box"><div>${btns || '<span class="badge warn">暂未识别出 6 位数字</span>'}</div><div class="mono text-muted" style="font-size:11px;word-break:break-all">${esc((r.preview || '').slice(0, 240))}</div></div>`;
                   if (r.primary_code) Accounts.copyText(r.primary_code, `已自动复制验证码 ${r.primary_code}`);

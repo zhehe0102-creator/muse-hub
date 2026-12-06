@@ -525,8 +525,10 @@ def extract_otp_codes(text: str | None) -> list[str]:
     raw = str(text or "")
     if not raw.strip():
         return []
-    plain = re.sub(r"<[^>]+>", " ", raw)
-    plain = re.sub(r"\s+", " ", plain)
+    plain = re.sub(r"<script[^>]*>.*?</script>", " ", raw, flags=re.I | re.S)
+    plain = re.sub(r"<style[^>]*>.*?</style>", " ", plain, flags=re.I | re.S)
+    plain = re.sub(r"<[^>]+>", " ", plain)
+    plain = re.sub(r"\s+", " ", plain).strip()
     out: list[str] = []
     seen: set[str] = set()
 
@@ -540,13 +542,13 @@ def extract_otp_codes(text: str | None) -> list[str]:
 
     # 1) 关键词邻近提取（优先 6 位，再 4-8 位）
     for pat in (
-        r"(?:code|otp|verify|verification|token|pin|验证码|动态码|校验码)[^\d]{0,24}(\d{6})\b",
-        r"(?:code|otp|verify|verification|token|pin|验证码|动态码|校验码)[^\d]{0,24}(\d{4,8})\b",
+        r"(?:code|otp|verify|verification|token|pin|muse|验证码|动态码|校验码|登录|安全码)[^\d]{0,24}(\d{6})\b",
+        r"(?:code|otp|verify|verification|token|pin|muse|验证码|动态码|校验码|登录|安全码)[^\d]{0,24}(\d{4,8})\b",
     ):
         for m in re.finditer(pat, plain, re.I):
             _add(m.group(1))
 
     # 2) 兜底独立 6 位数字（按出现顺序）
-    for m in re.finditer(r"(?<!\d)(\d{6})(?!\d)", plain):
+    for m in re.finditer(r"(?<![0-9A-Za-z])(\d{6})(?![0-9A-Za-z])", plain):
         _add(m.group(1))
     return out[:10]

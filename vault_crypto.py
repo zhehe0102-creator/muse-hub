@@ -12,14 +12,17 @@ import zlib
 
 MAGIC = "MUSEVAULT_V1"
 PBKDF2_ITERATIONS = 200_000
+MIN_PBKDF2_ITERATIONS = 100_000
+MAX_PBKDF2_ITERATIONS = 2_000_000
+MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024
 
 
-def _derive_keys(passphrase: str, salt: bytes) -> tuple[bytes, bytes]:
+def _derive_keys(passphrase: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> tuple[bytes, bytes]:
     dk = hashlib.pbkdf2_hmac(
         "sha256",
         passphrase.encode("utf-8"),
         salt,
-        PBKDF2_ITERATIONS,
+        int(iterations),
         dklen=64,
     )
     return dk[:32], dk[32:]
@@ -73,14 +76,20 @@ def decrypt_vault(envelope: dict, passphrase: str) -> dict:
     if not pw:
         raise ValueError("请输入解密口令")
     try:
+        raw_iters = envelope.get("iterations", PBKDF2_ITERATIONS)
+        iterations = int(raw_iters)
+        if not (MIN_PBKDF2_ITERATIONS <= iterations <= MAX_PBKDF2_ITERATIONS):
+            raise ValueError("加密备份 KDF 迭代参数超出安全范围")
         salt = base64.b64decode(envelope["salt"])
         nonce = base64.b64decode(envelope["nonce"])
         ciphertext = base64.b64decode(envelope["ciphertext"])
         tag = base64.b64decode(envelope["tag"])
+    except ValueError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise ValueError("加密备份文件格式损坏") from exc
 
-    enc_key, mac_key = _derive_keys(pw, salt)
+    enc_key, mac_key = _derive_keys(pw, salt, iterations=iterations)
     mac_input = MAGIC.encode("ascii") + salt + nonce + ciphertext
     expected_tag = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected_tag):
@@ -88,7 +97,10 @@ def decrypt_vault(envelope: dict, passphrase: str) -> dict:
 
     try:
         compressed = _keystream_xor(enc_key, nonce, ciphertext)
-        raw = zlib.decompress(compressed)
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(compressed, MAX_DECOMPRESSED_BYTES + 1)
+        if len(raw) > MAX_DECOMPRESSED_BYTES or decompressor.unconsumed_tail:
+            raise ValueError("备份解压体积超出安全上限")
         obj = json.loads(raw.decode("utf-8"))
         if not isinstance(obj, dict):
             raise ValueError("备份数据结构异常")

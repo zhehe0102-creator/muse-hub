@@ -816,6 +816,8 @@
   gap: 12px;
   transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
   position: relative;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
 }
 
 .vault-card:hover {
@@ -1469,6 +1471,66 @@ body.privacy-masked .mask-sensitive:hover {
   flex-direction: column;
   transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
   position: relative;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+}
+
+.media-load-more {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.lightbox-stage img.lb-zoomable {
+  cursor: zoom-in;
+  transition: transform 0.2s ease;
+}
+
+.lightbox-stage img.lb-zoomable.is-zoomed {
+  cursor: zoom-out;
+  transform: scale(1.75);
+}
+
+/* ===== Cmd/Ctrl + K 快捷命令面板 ===== */
+.cmd-palette-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 360px;
+  overflow-y: auto;
+  margin-top: 10px;
+}
+
+.cmd-palette-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  font-size: 13px;
+}
+
+.cmd-palette-item:hover,
+.cmd-palette-item.is-active {
+  background: var(--primary-light);
+  border-color: rgba(29, 78, 216, 0.28);
+}
+
+.cmd-palette-item .cmd-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .media-card:hover {

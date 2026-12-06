@@ -277,6 +277,61 @@
         </div>
       </div>
 
+      <!-- Cookie 生命周期看板与临期自动无头续登 -->
+      <div class="card mt-3" id="cookieLifecycleCard">
+        <div class="card-head">
+          <div class="card-title">🍪 Cookie 生命周期看板与临期自动无头续登</div>
+          <div class="flex gap-2" style="flex-wrap:wrap">
+            <button type="button" class="btn-ghost btn-sm" onclick="Dashboard.loadCookieLifecycle()">刷新看板</button>
+            <button type="button" class="btn-ghost btn-sm" onclick="Dashboard.runAutoRelogin()">🤖 立即扫描续登</button>
+            <button type="button" class="btn-primary btn-sm" onclick="Dashboard.saveAutoReloginConfig()">保存续登策略</button>
+          </div>
+        </div>
+        <div class="hint mb-2">
+          明确区分 <code>hatch_vml</code> 工作区令牌的<b>实测到期</b>与<b>估算到期</b>；开启自动续登后，后台保活周期会对临期/认证失效且具备密码(+2FA)或接码链接的账号错峰执行无头重登（打开独立可见窗口中的账号自动跳过）。
+        </div>
+        <div class="ab-toggle-row mb-2">
+          <label class="ab-check"><input type="checkbox" id="arEnabled"><span><b>启用临期自动无头续登</b>（保活周期内自动错峰续命）</span></label>
+          <label class="ab-check"><input type="checkbox" id="arOnAuthErr" checked><span><b>认证失效自动续登</b>（检测到 ok=False 时立即纳入续登）</span></label>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>提前触发窗口（小时）</label>
+            <input type="number" id="arLeadHours" min="1" max="36" value="6">
+          </div>
+          <div class="form-group">
+            <label>失败退避冷却（小时）</label>
+            <input type="number" id="arCooldownHours" min="1" max="48" value="4">
+          </div>
+          <div class="form-group">
+            <label>连续失败暂停上限</label>
+            <input type="number" id="arMaxFails" min="1" max="10" value="3">
+          </div>
+          <div class="form-group">
+            <label>多号错峰间隔（秒）</label>
+            <input type="number" id="arIntervalSec" min="10" max="300" value="30">
+          </div>
+          <div class="form-group">
+            <label>单轮最多续登数</label>
+            <input type="number" id="arMaxPerCycle" min="1" max="20" value="3">
+          </div>
+        </div>
+        <div id="cookieLifecycleSummary" class="hint mt-2">正在加载 Cookie 生命周期看板…</div>
+        <div class="tbl-wrap mt-2">
+          <table>
+            <thead><tr>
+              <th>账号</th>
+              <th>工作区令牌到期（来源）</th>
+              <th>主会话到期</th>
+              <th>最近保活</th>
+              <th>无人值守续登能力 / 状态</th>
+              <th style="min-width:150px">操作</th>
+            </tr></thead>
+            <tbody id="cookieLifecycleBody"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="card mt-3">
         <div class="card-head">
           <div class="card-title">
@@ -315,7 +370,10 @@
 
       <div class="warnbar" id="expWarn" hidden>
         <span id="expWarnText"></span>
-        <button class="btn-ghost btn-sm" onclick="Accounts.go('import')">导入 / 重登</button>
+        <div class="flex gap-2">
+          <button class="btn-primary btn-sm" onclick="Accounts.triggerAutoReloginSweep()">🤖 立即续登临期号</button>
+          <button class="btn-ghost btn-sm" onclick="Accounts.go('import')">导入 / 重登</button>
+        </div>
       </div>
 
       <!-- 运行中的独立隔离浏览器控制台 -->
@@ -360,6 +418,7 @@
         <button class="vault-pill" data-f="open">🟢 运行中 <span class="vp-cnt" data-cnt="open">0</span></button>
         <button class="vault-pill" data-f="starred">★ 常用 <span class="vp-cnt" data-cnt="starred">0</span></button>
         <button class="vault-pill" data-f="ok">已登录可用 <span class="vp-cnt" data-cnt="ok">0</span></button>
+        <button class="vault-pill" data-f="expiring">⏱ 临期/已过期 <span class="vp-cnt" data-cnt="expiring">0</span></button>
         <button class="vault-pill" data-f="pending">待登录 <span class="vp-cnt" data-cnt="pending">0</span></button>
         <button class="vault-pill" data-f="proxied">独立代理 <span class="vp-cnt" data-cnt="proxied">0</span></button>
         <button class="vault-pill" data-f="manual_only">🛡 仅手工自用 <span class="vp-cnt" data-cnt="manual_only">0</span></button>
@@ -846,13 +905,13 @@
 <div class="toast-wrap" id="toasts"></div>
 <div id="modalRoot"></div>
 
-<script src="/static/js/core.js"></script>
-<script src="/static/js/dashboard.js"></script>
-<script src="/static/js/accounts.js"></script>
-<script src="/static/js/import.js"></script>
-<script src="/static/js/tasks.js"></script>
-<script src="/static/js/media.js"></script>
-<script src="/static/js/settings.js"></script>
-<script src="/static/js/app.js"></script>
+<script defer src="/static/js/core.js"></script>
+<script defer src="/static/js/dashboard.js"></script>
+<script defer src="/static/js/accounts.js"></script>
+<script defer src="/static/js/import.js"></script>
+<script defer src="/static/js/tasks.js"></script>
+<script defer src="/static/js/media.js"></script>
+<script defer src="/static/js/settings.js"></script>
+<script defer src="/static/js/app.js"></script>
 </body>
 </html>

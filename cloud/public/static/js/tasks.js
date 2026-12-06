@@ -150,7 +150,7 @@ const Tasks = {
       ].filter(Boolean).join(' · ');
 
       const thumbHtml = t.thumbnail_url
-        ? `<img class="task-thumb" src="${esc(t.thumbnail_url)}" loading="lazy" alt="预览" onclick="Tasks.previewMedia('${esc(t.id)}')" title="点击高清预览">`
+        ? `<img class="task-thumb" src="${esc(t.thumbnail_url)}" loading="lazy" alt="预览" onclick="Tasks.previewMedia(${escJsAttr(t.id)})" title="点击高清预览">`
         : `<div class="task-thumb-placeholder" title="暂无预览">${isVideo ? '🎬' : '🎨'}</div>`;
 
       const localMediaUrl = t.filename ? ('/v1/media/' + encodeURIComponent(t.filename)) : (t.url || '');
@@ -159,7 +159,7 @@ const Tasks = {
         <td>${thumbHtml}</td>
         <td><span class="badge ${isVideo ? 'warn' : 'info'}">${isVideo ? '视频' : '图片'}</span></td>
         <td style="max-width:340px">
-          <div class="ellip" style="font-weight:600;cursor:pointer" title="点击查看详情：${esc(t.prompt)}" onclick="Tasks.openDetail('${esc(t.id)}')">${esc(t.prompt || '(无提示词)')}</div>
+          <div class="ellip" style="font-weight:600;cursor:pointer" title="点击查看详情：${esc(t.prompt)}" onclick="Tasks.openDetail(${escJsAttr(t.id)})">${esc(t.prompt || '(无提示词)')}</div>
           ${t.error ? `<div class="ellip" style="font-size:11px;color:var(--danger);margin-top:2px" title="${esc(t.error)}">${esc(t.error)}</div>` : ''}
         </td>
         <td><span class="badge ${cls}">${txt}</span></td>
@@ -173,10 +173,10 @@ const Tasks = {
         <td class="text-muted" style="font-size:11.5px;white-space:nowrap" title="${fmtTime(t.created_at)}">${ago(t.created_at)}</td>
         <td>
           <div class="acts">
-            <button type="button" class="btn-ghost btn-xs" onclick="Tasks.openDetail('${esc(t.id)}')">详情</button>
-            <button type="button" class="btn-ghost btn-xs" onclick="Tasks.retry('${esc(t.id)}')" title="按原提示词重新生成">重试</button>
+            <button type="button" class="btn-ghost btn-xs" onclick="Tasks.openDetail(${escJsAttr(t.id)})">详情</button>
+            <button type="button" class="btn-ghost btn-xs" onclick="Tasks.retry(${escJsAttr(t.id)})" title="按原提示词重新生成">重试</button>
             ${localMediaUrl && t.status === 'completed' ? `<a class="btn-ghost btn-xs" href="${esc(localMediaUrl)}" download="${esc(t.filename || 'muse-output')}" style="text-decoration:none;display:inline-flex;align-items:center">下载</a>` : ''}
-            <button type="button" class="btn-ghost btn-xs" style="color:var(--danger)" onclick="Tasks.del('${esc(t.id)}')" title="删除该记录">删</button>
+            <button type="button" class="btn-ghost btn-xs" style="color:var(--danger)" onclick="Tasks.del(${escJsAttr(t.id)})" title="删除该记录">删</button>
           </div>
         </td>
       </tr>`;
@@ -289,9 +289,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const search = $('taskSearch');
   if (search) {
-    search.oninput = () => {
+    const onSearch = debounce(() => {
       Tasks.searchQuery = search.value;
       Tasks.render();
-    };
+    }, 120);
+    search.oninput = onSearch;
   }
 });

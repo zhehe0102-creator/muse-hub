@@ -75,7 +75,78 @@ def _resolve_chrome(cfg) -> str:
     raise FileNotFoundError("未找到可用的 Chrome / Chromium 可执行文件，请检查 MUSE2API_CHROMIUM")
 
 
+def _owner_pid_file(profile_dir: str) -> str:
+    return os.path.join(profile_dir, ".owner.pid")
+
+
+def _active_profile_pid(profile_dir: str) -> int | None:
+    """检查该 profile_dir 是否仍有存活的 Chrome 进程持有，避免重启后误删锁文件启动双实例。"""
+    p = _owner_pid_file(profile_dir)
+    if not os.path.isfile(p):
+        return None
+    try:
+        pid = int(open(p, encoding="utf-8").read().strip())
+        if pid <= 0:
+            return None
+        os.kill(pid, 0)
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        cmd = res.stdout or ""
+        if profile_dir in cmd or os.path.realpath(profile_dir) in cmd:
+            return pid
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _write_profile_pid(profile_dir: str, pid: int):
+    try:
+        os.makedirs(profile_dir, exist_ok=True)
+        with open(_owner_pid_file(profile_dir), "w", encoding="utf-8") as f:
+            f.write(str(int(pid)))
+    except OSError:
+        pass
+
+
+def _clear_profile_pid(profile_dir: str):
+    try:
+        p = _owner_pid_file(profile_dir)
+        if os.path.exists(p):
+            os.unlink(p)
+    except OSError:
+        pass
+
+
+def _rotate_log_if_needed(log_path: str, max_bytes: int = 5 * 1024 * 1024):
+    try:
+        if os.path.isfile(log_path) and os.path.getsize(log_path) > max_bytes:
+            try:
+                os.replace(log_path, f"{log_path}.1")
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _needs_headless_no_sandbox() -> bool:
+    if os.environ.get("MUSE2API_NO_SANDBOX", "").strip() == "1":
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    return os.path.exists("/.dockerenv")
+
+
 def _cleanup_locks(profile_dir: str):
+    alive_pid = _active_profile_pid(profile_dir)
+    if alive_pid:
+        raise RuntimeError(
+            f"该账号的独立 Chrome 仍在运行 (PID {alive_pid})，为防 Profile 损坏已阻止启动第二个实例；请先关闭该窗口"
+        )
+    _clear_profile_pid(profile_dir)
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
         p = os.path.join(profile_dir, name)
         if os.path.exists(p) or os.path.islink(p):
@@ -167,16 +238,25 @@ def _read_muse_cookies(cdp: CDP, site_url: str) -> tuple[dict[str, str], dict[st
     return cookies, exps
 
 
-def _inject_muse_cookies(cdp: CDP, cookies: dict, cookies_exp: dict | None = None):
+def _inject_muse_cookies(cdp: CDP, cookies: dict, cookies_exp: dict | None = None) -> dict[str, tuple[str, int]]:
     now = time.time()
+    fake_exps: dict[str, tuple[str, int]] = {}
     for name, value in (cookies or {}).items():
         if not value:
             continue
         raw_exp = (cookies_exp or {}).get(name)
+        is_synthetic = False
         try:
-            exp_val = float(raw_exp) if raw_exp and float(raw_exp) > now + 3600 else (now + 7 * 86400)
+            if raw_exp and float(raw_exp) > now + 3600:
+                exp_val = float(raw_exp)
+            else:
+                exp_val = now + 7 * 86400
+                is_synthetic = True
         except (TypeError, ValueError):
             exp_val = now + 7 * 86400
+            is_synthetic = True
+        if is_synthetic:
+            fake_exps[name] = (str(value), int(exp_val))
         for dom in (".muse.ai", "muse.ai"):
             try:
                 cdp.send(
@@ -193,11 +273,42 @@ def _inject_muse_cookies(cdp: CDP, cookies: dict, cookies_exp: dict | None = Non
                 )
             except Exception:  # noqa: BLE001
                 pass
+    return fake_exps
+
+
+def _filter_synthetic_exps(
+    cookies: dict[str, str],
+    exps: dict[str, int],
+    fake_exps: dict[str, tuple[str, int]] | None,
+) -> dict[str, int]:
+    """过滤掉由 _inject_muse_cookies 注入的占位 +7d 假过期时间，避免覆盖账号库权威 expires。"""
+    if not fake_exps:
+        return dict(exps)
+    out: dict[str, int] = {}
+    for name, exp in exps.items():
+        fake = fake_exps.get(name)
+        if fake and cookies.get(name) == fake[0] and abs(int(exp) - fake[1]) <= 5:
+            continue
+        out[name] = exp
+    return out
+
+
+_DIR_SIZE_CACHE: dict[str, tuple[float, int]] = {}
+_DIR_SIZE_TTL = 120.0
+
+
+def _invalidate_dir_size(path: str):
+    if path:
+        _DIR_SIZE_CACHE.pop(path, None)
 
 
 def _dir_size_bytes(path: str) -> int:
     if not path or not os.path.isdir(path):
         return 0
+    now = time.monotonic()
+    cached = _DIR_SIZE_CACHE.get(path)
+    if cached and (now - cached[0]) < _DIR_SIZE_TTL:
+        return cached[1]
     total = 0
     try:
         for root, _dirs, files in os.walk(path):
@@ -208,6 +319,9 @@ def _dir_size_bytes(path: str) -> int:
                     pass
     except OSError:
         pass
+    if len(_DIR_SIZE_CACHE) > 256:
+        _DIR_SIZE_CACHE.clear()
+    _DIR_SIZE_CACHE[path] = (now, total)
     return total
 
 
@@ -276,6 +390,7 @@ class OpenBrowserSession:
     relay: HTTPProxyRelay | None = None
     log_fp: object | None = None
     fingerprint: dict = field(default_factory=dict)
+    injected_fake_exps: dict[str, tuple[str, int]] = field(default_factory=dict)
     stop_event: threading.Event = field(default_factory=threading.Event)
     started_at: int = field(default_factory=lambda: int(time.time()))
 
@@ -350,6 +465,29 @@ class BrowserProfileManager:
             if sess:
                 sess.stop_event.set()
                 _reap_process(sess.proc, sess.log_fp, sess.relay)
+                _clear_profile_pid(sess.profile_dir)
+                _invalidate_dir_size(sess.profile_dir)
+
+    def is_account_open(self, aid: str) -> bool:
+        """检查该账号是否正打开独立可见 Chrome 窗口（包含重启遗留的活跃进程）。"""
+        with self._lock:
+            self._prune_dead_browsers()
+            sess = self._browsers.get(aid)
+            if sess is not None and sess.proc is not None and sess.proc.poll() is None:
+                return True
+        profile_dir = self.store.account_profile_dir(aid)
+        return bool(_active_profile_pid(profile_dir))
+
+    def is_auto_login_running(self, aid: str) -> bool:
+        with self._auto_login_lock:
+            for job in self._auto_logins.values():
+                if job.get("status") not in ("running", "waiting_code"):
+                    continue
+                if job.get("account_id") == aid:
+                    return True
+                if aid in (job.get("account_ids") or []):
+                    return True
+        return False
 
     def list_open_browsers(self) -> dict[str, dict]:
         with self._lock:
@@ -393,7 +531,6 @@ class BrowserProfileManager:
             chrome_bin,
             f"--user-data-dir={profile_dir}",
             f"--remote-debugging-port={cdp_port}",
-            "--remote-allow-origins=*",
             "--no-first-run",
             "--no-default-browser-check",
             *chrome_isolation_flags(fp, headless=False),
@@ -406,6 +543,7 @@ class BrowserProfileManager:
         args.append(start_url)
 
         log_path = os.path.join(profile_dir, log_name)
+        _rotate_log_if_needed(log_path)
         log_fp = open(log_path, "ab", buffering=0)
         try:
             proc = subprocess.Popen(
@@ -414,6 +552,7 @@ class BrowserProfileManager:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            _write_profile_pid(profile_dir, proc.pid)
             return proc, cdp_port, relay, log_fp
         except Exception:
             _reap_process(None, log_fp, relay)
@@ -434,12 +573,11 @@ class BrowserProfileManager:
         args = [
             chrome_bin,
             "--headless=new",
-            "--no-sandbox",
+            *(["--no-sandbox"] if _needs_headless_no_sandbox() else []),
             "--disable-gpu",
             "--disable-dev-shm-usage",
             f"--user-data-dir={profile_dir}",
             f"--remote-debugging-port={cdp_port}",
-            "--remote-allow-origins=*",
             "--no-first-run",
             "--no-default-browser-check",
             *chrome_isolation_flags(fp, headless=True),
@@ -450,6 +588,7 @@ class BrowserProfileManager:
         args.append(start_url)
 
         log_path = os.path.join(profile_dir, log_name)
+        _rotate_log_if_needed(log_path)
         log_fp = open(log_path, "ab", buffering=0)
         try:
             proc = subprocess.Popen(
@@ -458,6 +597,7 @@ class BrowserProfileManager:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            _write_profile_pid(profile_dir, proc.pid)
             return proc, cdp_port, relay, log_fp
         except Exception:
             _reap_process(None, log_fp, relay)
@@ -486,6 +626,7 @@ class BrowserProfileManager:
                     old = self._browsers.pop(account_id)
                     old.stop_event.set()
                     _reap_process(old.proc, old.log_fp, old.relay)
+                    _clear_profile_pid(old.profile_dir)
                 aid = account_id
                 effective_label = (label or acc.get("label") or aid).strip()
                 effective_remark = remark if remark != "" else (acc.get("remark") or "")
@@ -713,6 +854,7 @@ class BrowserProfileManager:
             if not keep_open:
                 tab_stop.set()
                 _reap_process(sess.proc, sess.log_fp, sess.relay)
+                _clear_profile_pid(sess.profile_dir)
                 sess.proc = None
                 sess.relay = None
                 sess.log_fp = None
@@ -894,6 +1036,7 @@ class BrowserProfileManager:
         )
         cdp: CDP | None = None
         injected = False
+        injected_fake_exps: dict[str, tuple[str, int]] = {}
         try:
             cdp = _connect_page_cdp(cdp_port, proc=proc, timeout=15.0)
             cdp.send("Network.enable")
@@ -903,13 +1046,14 @@ class BrowserProfileManager:
             stored_sess = cookies.get("hatch_sess") or ""
             prof_sess = prof_cookies.get("hatch_sess") or ""
             if stored_sess and stored_sess != prof_sess:
-                _inject_muse_cookies(cdp, cookies, cookies_exp)
+                injected_fake_exps = _inject_muse_cookies(cdp, cookies, cookies_exp)
                 injected = True
             cdp.send("Page.navigate", {"url": self.cfg.site_url})
         except Exception:
             if cdp is not None:
                 cdp.close()
             _reap_process(proc, log_fp, relay)
+            _clear_profile_pid(profile_dir)
             raise
         finally:
             if cdp is not None:
@@ -927,6 +1071,7 @@ class BrowserProfileManager:
                 relay=relay,
                 log_fp=log_fp,
                 fingerprint=fp,
+                injected_fake_exps=injected_fake_exps,
                 stop_event=stop_event,
             )
         _focus_pid(proc.pid)
@@ -959,6 +1104,7 @@ class BrowserProfileManager:
                 raise RuntimeError("该账号的独立浏览器窗口尚未打开")
             cdp_port = sess.cdp_port
             proc = sess.proc
+            fake_exps = dict(sess.injected_fake_exps)
 
         cdp = _connect_page_cdp(cdp_port, proc=proc, timeout=6.0)
         try:
@@ -973,7 +1119,7 @@ class BrowserProfileManager:
         merged = dict(acc.get("cookies") or {})
         merged.update(cookies)
         merged_exp = dict(acc.get("cookies_exp") or {})
-        merged_exp.update(exps)
+        merged_exp.update(_filter_synthetic_exps(cookies, exps, fake_exps))
         now_ts = int(time.time())
         updated = self.store.update_account(
             aid,
@@ -1009,7 +1155,7 @@ class BrowserProfileManager:
                     merged = dict(acc.get("cookies") or {})
                     merged.update(cookies)
                     merged_exp = dict(acc.get("cookies_exp") or {})
-                    merged_exp.update(exps)
+                    merged_exp.update(_filter_synthetic_exps(cookies, exps, sess.injected_fake_exps))
                     self.store.update_account(aid, cookies=merged, cookies_exp=merged_exp, synced_at=int(time.time()))
                     synced = True
             finally:
@@ -1017,6 +1163,8 @@ class BrowserProfileManager:
         except Exception:  # noqa: BLE001
             pass
         _reap_process(sess.proc, sess.log_fp, sess.relay)
+        _clear_profile_pid(sess.profile_dir)
+        _invalidate_dir_size(sess.profile_dir)
         if synced:
             self._notify_changed()
         return {"ok": True, "was_open": True, "synced": synced}
@@ -1150,6 +1298,7 @@ class BrowserProfileManager:
         if os.path.isdir(profile_dir):
             shutil.rmtree(profile_dir, ignore_errors=True)
             removed_dir = not os.path.exists(profile_dir)
+        _invalidate_dir_size(profile_dir)
         fp = (
             self.store.regenerate_fingerprint(aid)
             if regenerate_fp
@@ -1161,6 +1310,9 @@ class BrowserProfileManager:
                 cookies={},
                 cookies_exp={},
                 expires_at=None,
+                first_login_at=None,
+                synced_at=None,
+                expiry_anchor=None,
                 ok=None,
                 note="已清空环境与会话，待重新登录",
             )
@@ -1228,6 +1380,40 @@ class BrowserProfileManager:
         if ltype == "password_otp" and has_pwd:
             return "password"
         return "otp"
+
+    @staticmethod
+    def can_unattended_auto_login(acc: dict) -> tuple[bool, str]:
+        """判断账号是否具备无人值守无头自动登录能力，返回 (是否支持, 策略标识)。"""
+        if not isinstance(acc, dict):
+            return False, "manual_only"
+        email = (acc.get("email") or "").strip()
+        if not email:
+            return False, "manual_only"
+        eff_mode = BrowserProfileManager._resolve_auto_login_mode(acc, "auto")
+        if eff_mode == "password" and (acc.get("password") or "").strip():
+            return True, ("password_2fa" if (acc.get("totp_secret") or "").strip() else "password")
+        if (acc.get("verify_url") or "").strip():
+            return True, "verify_url"
+        if (acc.get("password") or "").strip():
+            return True, "password"
+        return False, "manual_only"
+
+    def run_auto_login_sync(self, aid: str, post_login_cb=None, mode: str = "auto") -> dict:
+        """同步执行单号无人值守无头续登（供后台临期自动续登守护进程调用）。"""
+        acc = self.store.get_account(aid)
+        if not acc:
+            raise KeyError(aid)
+        eligible, strategy = self.can_unattended_auto_login(acc)
+        if not eligible:
+            raise ValueError("该账号缺少密码或接码链接，不支持后台无人值守自动续登")
+        if self.is_account_open(aid):
+            raise RuntimeError("该账号正在使用独立可见 Chrome 窗口，跳过后台无头续登")
+        if self.is_auto_login_running(aid):
+            raise RuntimeError("该账号已有自动登录任务正在运行")
+        eff_mode = self._resolve_auto_login_mode(acc, mode)
+        res = self._run_single_auto_login(aid, job_id=None, post_login_cb=post_login_cb, mode=eff_mode)
+        res["strategy"] = strategy
+        return res
 
     def start_auto_login(self, aid: str, post_login_cb=None, mode: str = "auto") -> dict:
         acc = self.store.get_account(aid)
@@ -2018,6 +2204,7 @@ class BrowserProfileManager:
 
             _stage("已捕获登录凭证，正在核验会话有效性…", 90)
             eng = MuseEngine(self.cfg)
+            verified_ok: bool | None = None
             try:
                 verified = eng.renew_session_http(
                     captured_cookies,
@@ -2029,8 +2216,10 @@ class BrowserProfileManager:
                     captured_cookies.update(verified["cookies"])
                 if verified.get("cookies_exp"):
                     captured_exps.update(verified["cookies_exp"])
+                verified_ok = True if verified.get("ok") else None
             except Exception as exc:
                 log.warning("自动登录核验会话警告 (%s): %s", aid, exc)
+                verified_ok = None
 
             now_ts = int(time.time())
             self.store.update_account(
@@ -2039,8 +2228,12 @@ class BrowserProfileManager:
                 cookies_exp=captured_exps,
                 expiry_anchor=now_ts,
                 synced_at=now_ts,
-                ok=True,
-                note=f"已通过无头自动登录入库（{eff_mode}）",
+                ok=verified_ok,
+                note=(
+                    f"已通过无头自动登录入库（{eff_mode}）"
+                    if verified_ok
+                    else f"已通过无头自动登录入库（{eff_mode}，会话待进一步核验）"
+                ),
             )
             self.store.append_event(aid, "login", f"通过无头自动登录获取最新会话凭证（{eff_mode}模式）")
             self._notify_changed()
@@ -2066,13 +2259,16 @@ class BrowserProfileManager:
                 except Exception:
                     pass
             _reap_process(proc, log_fp, relay)
+            _clear_profile_pid(profile_dir)
 
     def close_all(self):
         with self._lock:
             for login_sess in self._logins.values():
                 login_sess.cancel_event.set()
                 _reap_process(login_sess.proc, login_sess.log_fp, login_sess.relay)
+                _clear_profile_pid(login_sess.profile_dir)
             for aid, sess in list(self._browsers.items()):
                 sess.stop_event.set()
                 _reap_process(sess.proc, sess.log_fp, sess.relay)
+                _clear_profile_pid(sess.profile_dir)
             self._browsers.clear()

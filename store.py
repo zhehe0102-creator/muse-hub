@@ -4,8 +4,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
@@ -14,7 +17,19 @@ import uuid
 from browser_fingerprint import ensure_fingerprint, generate_fingerprint
 from proxy import public_proxy
 
+log = logging.getLogger("muse2api")
 _LOCK = threading.RLock()
+_MAX_FINISHED_TASKS = 500
+_NULLABLE_ACCOUNT_FIELDS = frozenset({"ok", "expires_at", "first_login_at", "synced_at", "expiry_anchor"})
+_DAILY_SNAP_RE = re.compile(r"^accounts-\d{8}\.json$")
+
+
+def _to_bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() not in ("", "0", "false", "no", "off", "null", "none")
+    return bool(v)
 
 # 登录会话存在性检查；可用性仍须经上游认证（与 engine 一致）
 # hatch_vml 是可选工作区令牌，缺失不能据此拒绝会话导入
@@ -26,6 +41,38 @@ def _is_pos(v) -> bool:
         return int(v) > 0
     except (TypeError, ValueError):
         return False
+
+
+def _safe_int(v, default: int = 0) -> int:
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_account_numbers(acc: dict):
+    """对同步或加载进来的账号时间戳/计数字段做整数归一化，防止脏字符串导致比较抛 TypeError。"""
+    if not isinstance(acc, dict):
+        return
+    for key in (
+        "expires_at", "expiry_anchor", "synced_at", "last_keepalive",
+        "checked_at", "updated_at", "created_at", "first_login_at",
+    ):
+        if key in acc and acc[key] is not None:
+            v = _safe_int(acc[key], 0)
+            acc[key] = v if v > 0 else None
+    for key in ("cooldown_until", "fail_streak", "use_count"):
+        if key in acc and acc[key] is not None:
+            acc[key] = max(0, _safe_int(acc[key], 0))
+    if isinstance(acc.get("cookies_exp"), dict):
+        norm_ce = {}
+        for k, v in acc["cookies_exp"].items():
+            iv = _safe_int(v, 0)
+            if iv > 0:
+                norm_ce[k] = iv
+        acc["cookies_exp"] = norm_ce
 
 
 # hatch_vml 固定约 2 天，且不因使用而延长 —— 它就是决定账号寿命的那条 cookie。
@@ -63,6 +110,36 @@ DEFAULT_ALERTS_CONFIG: dict = {
     "last_patrol_summary": "",
 }
 
+DEFAULT_AUTO_RELOGIN_CONFIG: dict = {
+    "enabled": False,             # 默认关闭，在看板中开启后按保活周期自动对临期/失效号无头重登
+    "lead_hours": 6,              # 距令牌到期不足多少小时触发自动续登（1~36）
+    "on_auth_error": True,        # 账号认证失效（ok=False）时是否一并自动续登
+    "cooldown_hours": 4,          # 单号续登失败后的退避冷却小时数（1~48）
+    "max_consecutive_fails": 3,   # 连续失败上限，达到后暂停该号自动续登直至成功登录或人工重置
+    "interval_sec": 30,           # 多号续登错峰间隔秒数（10~300）
+    "max_per_cycle": 3,           # 单轮保活最多自动续登的账号数（1~20）
+}
+
+
+def auto_relogin_eligibility(acc: dict) -> tuple[bool, str]:
+    """判定账号是否支持后台无人值守无头自动登录，返回 (是否支持, 策略标识)。"""
+    if not isinstance(acc, dict):
+        return False, "manual_only"
+    email = (acc.get("email") or "").strip()
+    if not email:
+        return False, "manual_only"
+    ltype = (acc.get("login_type") or "").strip().lower()
+    has_pwd = bool((acc.get("password") or "").strip())
+    has_totp = bool((acc.get("totp_secret") or "").strip())
+    has_vurl = bool((acc.get("verify_url") or "").strip())
+    if has_pwd and (ltype in ("password_2fa", "password") or has_totp or not has_vurl):
+        return True, ("password_2fa" if has_totp else "password")
+    if has_vurl:
+        return True, "verify_url"
+    if has_pwd:
+        return True, "password"
+    return False, "manual_only"
+
 
 def _normalize_tags(raw) -> list[str]:
     if not raw:
@@ -76,6 +153,8 @@ def _normalize_tags(raw) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for p in parts:
+        # 剔除可用于 HTML/JS 注入的引号与控制字符
+        p = re.sub(r"[\'\"<>`\\;\r\n\t]", "", p).strip()
         if not p or len(p) > 24:
             continue
         k = p.lower()
@@ -86,13 +165,12 @@ def _normalize_tags(raw) -> list[str]:
 
 
 def _quota_days_to_reset(reset_text: str) -> int:
-    """解析类似 '12月9日' / 'Dec 9' 的周重置文本，返回距今天数（未知返回 99）。"""
+    """解析类似 '12月9日' / 'Dec 9' 的周重置文本，返回距今天数（未知或已过期返回 99）。"""
     if not reset_text:
         return 99
     import datetime as _dt
-    import re as _re
     today = _dt.date.today()
-    m = _re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?", str(reset_text))
+    m = re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?", str(reset_text))
     month, day = None, None
     if m:
         month, day = int(m.group(1)), int(m.group(2))
@@ -101,7 +179,7 @@ def _quota_days_to_reset(reset_text: str) -> int:
             "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
             "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
         }
-        m2 = _re.search(r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})", str(reset_text), _re.I)
+        m2 = re.search(r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})", str(reset_text), re.I)
         if m2:
             month, day = months[m2.group(1)[:3].lower()], int(m2.group(2))
     if not month or not day or not (1 <= month <= 12 and 1 <= day <= 31):
@@ -111,11 +189,32 @@ def _quota_days_to_reset(reset_text: str) -> int:
     except ValueError:
         return 99
     if cand < today:
+        # 仅在跨年窗口（14 天内，例如 12 月底指向 1 月初）滚到下一年，已过期的旧缓存按未知(99)处理
         try:
-            cand = _dt.date(today.year + 1, month, day)
+            next_cand = _dt.date(today.year + 1, month, day)
         except ValueError:
             return 99
+        next_days = (next_cand - today).days
+        return next_days if 0 <= next_days <= 14 else 99
     return max(0, (cand - today).days)
+
+
+def _has_positive_extra_quota(extra_text: str, extra_pct) -> bool:
+    if extra_text:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:亿|万)", extra_text)
+        if m:
+            try:
+                if float(m.group(1)) > 0:
+                    return True
+            except ValueError:
+                pass
+    if extra_pct is not None:
+        try:
+            if float(extra_pct) < 98:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
 
 
 def _quota_routing_key(acc: dict) -> tuple:
@@ -135,7 +234,7 @@ def _quota_routing_key(acc: dict) -> tuple:
         wp_num = None
     extra_text = str(q.get("extra_remaining") or q.get("extra_text") or "")
     extra_pct = q.get("extra_used_pct")
-    has_extra = bool(extra_text and ("亿" in extra_text or "万" in extra_text or (extra_pct is not None and float(extra_pct) < 98)))
+    has_extra = _has_positive_extra_quota(extra_text, extra_pct)
     reset_days = _quota_days_to_reset(str(q.get("weekly_reset") or q.get("reset_text") or ""))
     last_used = float(acc.get("last_used") or 0.0)
     use_cnt = int(acc.get("use_count") or 0)
@@ -223,11 +322,17 @@ class Store:
     def __init__(self, cfg):
         self.cfg = cfg
         self._accounts_mtime: float = 0.0
+        self._accounts_corrupt: bool = False
         self.accounts: list[dict] = []
         self._hourly_calls: dict[str, list[float]] = {}
+        self._snap_count_cache: dict[str, tuple[float, int, int]] = {}
+        self._subkey_dirty: bool = False
+        self._subkey_last_flush: float = 0.0
         self._load_accounts_locked()
-        self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
-        self.settings: dict = _read(getattr(cfg, "settings_file", ""), {}) or {}
+        raw_tasks = _read(cfg.tasks_file, {})
+        self.tasks: dict[str, dict] = raw_tasks if isinstance(raw_tasks, dict) else {}
+        raw_settings = _read(getattr(cfg, "settings_file", ""), {})
+        self.settings: dict = raw_settings if isinstance(raw_settings, dict) else {}
 
     # ---------- 防封与风控策略 ----------
     def get_antiban_config(self) -> dict:
@@ -241,7 +346,7 @@ class Store:
             cfg = self.get_antiban_config()
             for k in ("browser_mutex", "skip_warmup_api", "preflight_ip_check", "macos_notifications", "smart_quota_routing"):
                 if k in updates and updates[k] is not None:
-                    cfg[k] = bool(updates[k])
+                    cfg[k] = _to_bool(updates[k])
             if "human_delay_min" in updates and updates["human_delay_min"] is not None:
                 cfg["human_delay_min"] = max(0.0, min(60.0, float(updates["human_delay_min"])))
             if "human_delay_max" in updates and updates["human_delay_max"] is not None:
@@ -272,7 +377,7 @@ class Store:
             cfg = self.get_alerts_config()
             for k in ("enabled", "daily_patrol_enabled"):
                 if k in updates and updates[k] is not None:
-                    cfg[k] = bool(updates[k])
+                    cfg[k] = _to_bool(updates[k])
             for k in ("bark_url", "telegram_bot_token", "telegram_chat_id", "webhook_url", "last_patrol_date", "last_patrol_summary"):
                 if k in updates and updates[k] is not None:
                     cfg[k] = str(updates[k]).strip()
@@ -287,6 +392,62 @@ class Store:
             if path:
                 _write(path, self.settings)
             return cfg
+
+    # ---------- 临期自动无头续登策略 ----------
+    def get_auto_relogin_config(self) -> dict:
+        raw = self.settings.get("auto_relogin") if isinstance(self.settings.get("auto_relogin"), dict) else {}
+        cfg = dict(DEFAULT_AUTO_RELOGIN_CONFIG)
+        cfg.update({k: v for k, v in raw.items() if k in DEFAULT_AUTO_RELOGIN_CONFIG})
+        return cfg
+
+    def set_auto_relogin_config(self, updates: dict) -> dict:
+        with _LOCK:
+            cfg = self.get_auto_relogin_config()
+            for k in ("enabled", "on_auth_error"):
+                if k in updates and updates[k] is not None:
+                    cfg[k] = _to_bool(updates[k])
+            if "lead_hours" in updates and updates["lead_hours"] is not None:
+                cfg["lead_hours"] = max(1, min(36, int(updates["lead_hours"])))
+            if "cooldown_hours" in updates and updates["cooldown_hours"] is not None:
+                cfg["cooldown_hours"] = max(1, min(48, int(updates["cooldown_hours"])))
+            if "max_consecutive_fails" in updates and updates["max_consecutive_fails"] is not None:
+                cfg["max_consecutive_fails"] = max(1, min(10, int(updates["max_consecutive_fails"])))
+            if "interval_sec" in updates and updates["interval_sec"] is not None:
+                cfg["interval_sec"] = max(10, min(300, int(updates["interval_sec"])))
+            if "max_per_cycle" in updates and updates["max_per_cycle"] is not None:
+                cfg["max_per_cycle"] = max(1, min(20, int(updates["max_per_cycle"])))
+            self.settings["auto_relogin"] = cfg
+            path = getattr(self.cfg, "settings_file", "")
+            if path:
+                _write(path, self.settings)
+            return cfg
+
+    def record_auto_relogin_result(self, aid: str, ok: bool, message: str = "",
+                                   cooldown_hours: int | None = None) -> dict | None:
+        """记录账号最近一次自动无头续登结果，并维护失败退避与连续失败计数。"""
+        cfg = self.get_auto_relogin_config()
+        cd_h = int(cooldown_hours if cooldown_hours is not None else cfg.get("cooldown_hours", 4))
+        now = int(time.time())
+        with _LOCK:
+            for a in self.accounts:
+                if a["id"] == aid:
+                    st = dict(a.get("auto_relogin") or {})
+                    st["last_attempt_at"] = now
+                    st["last_ok"] = bool(ok)
+                    if ok:
+                        st["last_success_at"] = now
+                        st["last_error"] = ""
+                        st["fail_count"] = 0
+                        st["cooldown_until"] = 0
+                    else:
+                        st["last_error"] = str(message or "自动续登失败")[:240]
+                        st["fail_count"] = int(st.get("fail_count") or 0) + 1
+                        st["cooldown_until"] = now + max(1, cd_h) * 3600
+                    a["auto_relogin"] = st
+                    a["updated_at"] = now
+                    self._save_accounts_locked()
+                    return st
+        return None
 
     def hourly_call_count(self, aid: str) -> int:
         now = time.time()
@@ -321,11 +482,18 @@ class Store:
             now = int(time.time())
             for a in self.accounts:
                 if a["id"] == aid:
-                    a["fail_streak"] = 0
-                    if (a.get("cooldown_until") or 0) <= now:
-                        a["cooldown_until"] = 0
-                        a["cooldown_reason"] = ""
-                    self._save_accounts_locked()
+                    dirty = False
+                    if _safe_int(a.get("fail_streak"), 0) != 0:
+                        a["fail_streak"] = 0
+                        dirty = True
+                    cd_until = _safe_int(a.get("cooldown_until"), 0)
+                    if cd_until <= now:
+                        if cd_until or a.get("cooldown_reason"):
+                            a["cooldown_until"] = 0
+                            a["cooldown_reason"] = ""
+                            dirty = True
+                    if dirty:
+                        self._save_accounts_locked()
                     return
 
     def record_api_failure(self, aid: str, reason: str, force_cooldown: bool = False) -> bool:
@@ -375,15 +543,46 @@ class Store:
         except OSError:
             return 0.0
 
+    def _quarantine_corrupt_accounts(self, path: str, reason: str):
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        backup = f"{path}.corrupt-{ts}"
+        try:
+            shutil.copy2(path, backup)
+            log.critical("accounts.json 损坏 (%s)，已备份至 %s；已阻止静默清空落盘！", reason, backup)
+        except OSError as exc:
+            log.critical("accounts.json 损坏 (%s)，备份失败 (%s)；已阻止静默清空落盘！", reason, exc)
+
     def _load_accounts_locked(self):
-        self.accounts = _read(self.cfg.accounts_file, [])
+        path = self.cfg.accounts_file
+        if not os.path.isfile(path):
+            self.accounts = []
+            self._accounts_corrupt = False
+            self._accounts_mtime = 0.0
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:  # noqa: BLE001
+            self._accounts_corrupt = True
+            self._quarantine_corrupt_accounts(path, f"{type(exc).__name__}: {exc}")
+            raise RuntimeError(f"账号库文件 {path} 解析失败，已保留现场并拒绝以空库覆盖") from exc
+        if not isinstance(data, list):
+            self._accounts_corrupt = True
+            self._quarantine_corrupt_accounts(path, f"期望 list，实际 {type(data).__name__}")
+            raise RuntimeError(f"账号库文件 {path} 结构异常（非数组），已保留现场并拒绝覆盖")
+        valid_accounts = [a for a in data if isinstance(a, dict) and a.get("id")]
+        self.accounts = valid_accounts
+        self._accounts_corrupt = False
         for a in self.accounts:
+            _normalize_account_numbers(a)
             ce = a.get("cookies_exp") or {}
             if a.get("cookies") and _is_pos(ce.get("hatch_vml")):
                 a["expires_at"] = int(ce["hatch_vml"])
-        self._accounts_mtime = self._file_mtime(self.cfg.accounts_file)
+        self._accounts_mtime = self._file_mtime(path)
 
     def _save_accounts_locked(self):
+        if getattr(self, "_accounts_corrupt", False):
+            raise RuntimeError("账号库处于损坏只读保护状态，拒绝覆盖写入")
         _write(self.cfg.accounts_file, self.accounts)
         self._accounts_mtime = self._file_mtime(self.cfg.accounts_file)
         self._maybe_daily_snapshot_locked()
@@ -402,9 +601,10 @@ class Store:
             today_path = os.path.join(sdir, today_name)
             if not os.path.isfile(today_path):
                 _write(today_path, self.accounts)
+                # 仅清理每日自动滚动快照 accounts-YYYYMMDD.json，绝不误删 manual-*.json 手动快照
                 snaps = sorted(
                     f for f in os.listdir(sdir)
-                    if f.startswith("accounts-") and f.endswith(".json")
+                    if _DAILY_SNAP_RE.match(f)
                 )
                 for old in snaps[:-7]:
                     try:
@@ -419,7 +619,7 @@ class Store:
             self._reload_if_changed()
             sdir = self._snapshots_dir()
             os.makedirs(sdir, exist_ok=True)
-            name = f"accounts-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            name = f"manual-{time.strftime('%Y%m%d-%H%M%S')}.json"
             path = os.path.join(sdir, name)
             _write(path, self.accounts)
             st = os.stat(path)
@@ -431,16 +631,29 @@ class Store:
             return []
         out = []
         for fn in sorted(os.listdir(sdir), reverse=True):
-            if not (fn.startswith("accounts-") and fn.endswith(".json")):
+            if not ((fn.startswith("accounts-") or fn.startswith("manual-")) and fn.endswith(".json")):
                 continue
             p = os.path.join(sdir, fn)
             if not os.path.isfile(p):
                 continue
             try:
                 st = os.stat(p)
-                data = _read(p, [])
-                cnt = len(data) if isinstance(data, list) else len((data or {}).get("accounts") or [])
-                out.append({"name": fn, "count": cnt, "bytes": st.st_size, "mtime": int(st.st_mtime)})
+                cached = self._snap_count_cache.get(fn)
+                if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+                    cnt = cached[2]
+                else:
+                    data = _read(p, [])
+                    cnt = len(data) if isinstance(data, list) else len((data or {}).get("accounts") or [])
+                    if len(self._snap_count_cache) > 64:
+                        self._snap_count_cache.clear()
+                    self._snap_count_cache[fn] = (st.st_mtime, st.st_size, cnt)
+                out.append({
+                    "name": fn,
+                    "manual": fn.startswith("manual-"),
+                    "count": cnt,
+                    "bytes": st.st_size,
+                    "mtime": int(st.st_mtime),
+                })
             except OSError:
                 continue
         return out[:20]
@@ -530,11 +743,24 @@ class Store:
                 if k.get("enabled", True) is False:
                     continue
                 if hmac.compare_digest(str(k.get("key_hash") or ""), digest):
-                    k["last_used"] = int(time.time())
-                    k["use_count"] = int(k.get("use_count") or 0) + 1
-                    self._save_settings_locked()
+                    now_ts = int(time.time())
+                    k["last_used"] = now_ts
+                    k["use_count"] = _safe_int(k.get("use_count"), 0) + 1
+                    self._subkey_dirty = True
+                    now_mono = time.monotonic()
+                    if now_mono - self._subkey_last_flush >= 30.0:
+                        self._save_settings_locked()
+                        self._subkey_dirty = False
+                        self._subkey_last_flush = now_mono
                     return k
         return None
+
+    def flush_pending_settings(self):
+        with _LOCK:
+            if self._subkey_dirty:
+                self._save_settings_locked()
+                self._subkey_dirty = False
+                self._subkey_last_flush = time.monotonic()
 
     def _reload_if_changed(self):
         """感知磁盘 accounts.json 变更并自动热重载，避免外部写入后界面看不到新数据。"""
@@ -669,6 +895,44 @@ class Store:
         item["fail_streak"] = int(account.get("fail_streak") or 0)
         item["events"] = list(account.get("events") or [])[:15]
         item["tags"] = _normalize_tags(account.get("tags"))
+        has_cookies = bool(account.get("cookies"))
+        ce = account.get("cookies_exp") or {}
+        if has_cookies and _is_pos(ce.get("hatch_vml")):
+            vml_ts = int(ce["hatch_vml"])
+            item["expires_at"] = vml_ts
+            item["vml_expires_at"] = vml_ts
+            item["expiry_source"] = "measured"
+            item["expires_estimated"] = False
+        elif has_cookies:
+            est_ts = account.get("expires_at") or account_expiry(
+                ce, account.get("expiry_anchor") or account.get("created_at")
+            )
+            item["expires_at"] = int(est_ts) if _is_pos(est_ts) else None
+            item["vml_expires_at"] = None
+            item["expiry_source"] = "estimated" if item["expires_at"] else "unknown"
+            item["expires_estimated"] = True
+        else:
+            item["expires_at"] = None
+            item["vml_expires_at"] = None
+            item["expiry_source"] = "unknown"
+            item["expires_estimated"] = False
+        item["session_expires_at"] = (
+            int(ce["hatch_sess"]) if (has_cookies and _is_pos(ce.get("hatch_sess"))) else None
+        )
+        eligible, strategy = auto_relogin_eligibility(account)
+        item["auto_relogin_eligible"] = eligible
+        item["auto_relogin_strategy"] = strategy
+        ar = account.get("auto_relogin") if isinstance(account.get("auto_relogin"), dict) else {}
+        ar_cd = int(ar.get("cooldown_until") or 0)
+        item["auto_relogin"] = {
+            "last_attempt_at": ar.get("last_attempt_at"),
+            "last_success_at": ar.get("last_success_at"),
+            "last_ok": ar.get("last_ok"),
+            "last_error": ar.get("last_error") or "",
+            "fail_count": int(ar.get("fail_count") or 0),
+            "cooldown_until": ar_cd,
+            "in_cooldown": bool(ar_cd > now_ts),
+        }
         fp = ensure_fingerprint(account)
         item["fingerprint"] = {
             "fp_id": fp.get("fp_id"),
@@ -690,11 +954,9 @@ class Store:
     def list_accounts(self) -> list[dict]:
         self._reload_if_changed()
         active_id = self.active_account_id()
-        # 统计同代理与直连账号数，用于防关联提醒
+        # 统计同代理与直连账号数（包含禁用账号，避免共用代理的禁用号被误报为独立IP）
         proxy_counts: dict[str, int] = {}
         for a in self.accounts:
-            if not a.get("enabled", True):
-                continue
             srv = ((a.get("proxy") or {}).get("server") or "").strip().lower()
             if srv:
                 proxy_counts[srv] = proxy_counts.get(srv, 0) + 1
@@ -735,22 +997,12 @@ class Store:
                 "region_mismatch": region_mismatch,
             }
             has_cookies = bool(a.get("cookies"))
-            ce = a.get("cookies_exp") or {}
-            if has_cookies and _is_pos(ce.get("hatch_vml")):
-                item["expires_at"] = int(ce["hatch_vml"])
-            elif not has_cookies:
-                item["expires_at"] = None
-            item["session_expires_at"] = (
-                int(ce["hatch_sess"]) if (has_cookies and _is_pos(ce.get("hatch_sess"))) else None
-            )
             item["hourly_calls"] = self.hourly_call_count(a["id"])
             item["cookie_count"] = len(a.get("cookies", {}))
             item["essential_ok"] = (
                 all(a.get("cookies", {}).get(n) for n in ESSENTIAL_COOKIES)
                 if has_cookies else False
             )
-            # 有效期是 hatch_vml 的实测 expires，还是按「2 天寿命」推算的
-            item["expires_estimated"] = has_cookies and not _is_pos(ce.get("hatch_vml"))
             out.append(item)
         return out
 
@@ -794,6 +1046,7 @@ class Store:
             target = next((a for a in self.accounts if a["id"] == aid), None)
             n = len(self.accounts)
             self.accounts = [a for a in self.accounts if a["id"] != aid]
+            self._hourly_calls.pop(aid, None)
             self._save_accounts_locked()
             now = int(time.time())
             settings_dirty = False
@@ -908,6 +1161,16 @@ class Store:
                 self._save_accounts_locked()
             return acc
 
+    def record_account_use(self, aid: str):
+        """在确认拿到账号并发租约后再记账 last_used / use_count，避免未拿到租约时污染计数。"""
+        with _LOCK:
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a["last_used"] = time.time()
+                    a["use_count"] = _safe_int(a.get("use_count"), 0) + 1
+                    self._save_accounts_locked()
+                    return
+
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
         """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
         with _LOCK:
@@ -924,7 +1187,8 @@ class Store:
                     if note:
                         a["note"] = note[:300]
                     a["checked_at"] = now_ts
-            self._save_accounts_locked()
+                    self._save_accounts_locked()
+                    return
 
     def mark(self, aid: str, ok: bool, note: str = ""):
         with _LOCK:
@@ -933,7 +1197,8 @@ class Store:
                     a["ok"] = ok
                     a["note"] = note[:300]
                     a["checked_at"] = int(time.time())
-            self._save_accounts_locked()
+                    self._save_accounts_locked()
+                    return
 
     def get_account(self, aid: str) -> dict | None:
         self._reload_if_changed()
@@ -965,7 +1230,7 @@ class Store:
             for a in self.accounts:
                 if a["id"] == aid:
                     for k, v in kw.items():
-                        if v is not None or k == "ok":
+                        if v is not None or k in _NULLABLE_ACCOUNT_FIELDS:
                             if k == "email" and isinstance(v, str):
                                 a[k] = v.strip().lower()
                             elif k == "region_hint" and isinstance(v, str):
@@ -988,6 +1253,13 @@ class Store:
                         a["expires_at"] = account_expiry(a.get("cookies_exp"), anchor)
                     if "cookies" in kw and a.get("cookies") and not a.get("first_login_at"):
                         a["first_login_at"] = int(time.time())
+                    if "cookies" in kw and isinstance(kw["cookies"], dict) and kw["cookies"].get("hatch_sess"):
+                        ar = a.get("auto_relogin")
+                        if isinstance(ar, dict) and (ar.get("fail_count") or ar.get("cooldown_until")):
+                            ar = dict(ar)
+                            ar["fail_count"] = 0
+                            ar["cooldown_until"] = 0
+                            a["auto_relogin"] = ar
                     a["updated_at"] = int(time.time())
                     self._save_accounts_locked()
                     return a
@@ -1113,6 +1385,7 @@ class Store:
                     r_acc.setdefault("cookies", {})
                     r_acc.setdefault("cookies_exp", {})
                     r_acc["updated_at"] = r_ts or int(time.time())
+                    _normalize_account_numbers(r_acc)
                     self.accounts.append(r_acc)
                     added_count += 1
                     continue
@@ -1147,14 +1420,17 @@ class Store:
                     changed = True
 
                 if changed:
+                    _normalize_account_numbers(local)
                     local["updated_at"] = max(l_ts, r_ts)
                     updated_count += 1
 
-            self.settings["deleted_accounts"] = merged_deleted
-            path = getattr(self.cfg, "settings_file", "")
-            if path:
-                _write(path, self.settings)
-            self._save_accounts_locked()
+            if merged_deleted != local_deleted:
+                self.settings["deleted_accounts"] = merged_deleted
+                path = getattr(self.cfg, "settings_file", "")
+                if path:
+                    _write(path, self.settings)
+            if added_count or updated_count or deleted_count:
+                self._save_accounts_locked()
             return {
                 "added": added_count,
                 "updated": updated_count,
@@ -1172,15 +1448,18 @@ class Store:
                   if a.get("enabled", True) and a.get("cookies") and a.get("ok") is False)
         healthy = sum(1 for a in self.accounts
                       if a.get("enabled", True) and a.get("cookies") and a.get("ok") is True)
-        expiring = sum(1 for a in self.accounts
-                       if a.get("enabled", True)
-                       and a.get("cookies")
-                       and a.get("expires_at")
-                       and a["expires_at"] - now < 3 * 86400)
-        expired = sum(1 for a in self.accounts
-                      if a.get("enabled", True)
-                      and a.get("cookies")
-                      and a.get("expires_at") and a["expires_at"] <= now)
+        expiring = 0
+        expired = 0
+        for a in self.accounts:
+            if not (a.get("enabled", True) and a.get("cookies")):
+                continue
+            exp_ts = _safe_int(a.get("expires_at"), 0)
+            if exp_ts <= 0:
+                continue
+            if exp_ts <= now:
+                expired += 1
+            elif exp_ts - now < 3 * 86400:
+                expiring += 1
         return {"total": total, "enabled": enabled, "disabled": total - enabled,
                 "pending": pending, "healthy": healthy, "error": bad,
                 "expiring": expiring, "expired": expired}
@@ -1193,6 +1472,16 @@ class Store:
                  "status": "queued", "created_at": int(time.time()),
                  "updated_at": int(time.time()), "result": None, "error": None}
             self.tasks[tid] = t
+            # 限制已结束任务数量上限，防止 tasks.json 无限膨胀
+            finished = [
+                (k, v.get("created_at") or 0)
+                for k, v in self.tasks.items()
+                if (v.get("status") or "").lower() not in ("queued", "processing")
+            ]
+            if len(finished) > _MAX_FINISHED_TASKS:
+                finished.sort(key=lambda item: item[1], reverse=True)
+                for drop_id, _ in finished[_MAX_FINISHED_TASKS:]:
+                    self.tasks.pop(drop_id, None)
             _write(self.cfg.tasks_file, self.tasks)
             return t
 

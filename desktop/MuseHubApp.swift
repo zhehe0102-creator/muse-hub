@@ -781,7 +781,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         modeSeg.selectedSegment = (AppConfig.connectionMode == "remote") ? 1 : 0
 
         let urlField = NSTextField(frame: NSRect(x: 0, y: 44, width: 420, height: 24))
-        urlField.placeholderString = "远程地址，例如 https://muse.yourdomain.com 或 http://100.x.x.x:18610"
+        urlField.placeholderString = "远程地址，例如 https://muse.yourdomain.com 或 http://100.x.x.x:18620"
         urlField.stringValue = AppConfig.remoteURL
 
         let keyField = NSSecureTextField(frame: NSRect(x: 0, y: 10, width: 420, height: 24))

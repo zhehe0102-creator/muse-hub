@@ -27,6 +27,7 @@ import shutil
 import struct
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -371,6 +372,81 @@ class MuseEngine:
     def _debug_url(self):
         return f"http://127.0.0.1:{self.cfg.cdp_port}/json/version"
 
+    def _owner_file(self) -> str:
+        return os.path.join(self.cfg.profile_dir, ".owner.json")
+
+    @staticmethod
+    def _needs_no_sandbox() -> bool:
+        if os.environ.get("MUSE2API_NO_SANDBOX", "").strip() == "1":
+            return True
+        if not sys.platform.startswith("linux"):
+            return False
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return True
+        return os.path.exists("/.dockerenv")
+
+    @staticmethod
+    def _rotate_log_if_needed(log_path: str, max_bytes: int = 5 * 1024 * 1024):
+        try:
+            if os.path.isfile(log_path) and os.path.getsize(log_path) > max_bytes:
+                bak = f"{log_path}.1"
+                try:
+                    os.replace(log_path, bak)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _is_owned_cdp_alive(self) -> bool:
+        """校验目标 CDP 端口是否确由本服务的同一 profile_dir Chromium 进程持有，绝不复用陌生浏览器。"""
+        owner_path = self._owner_file()
+        if not os.path.isfile(owner_path):
+            return False
+        try:
+            with open(owner_path, encoding="utf-8") as f:
+                meta = json.load(f)
+            pid = int(meta.get("pid") or 0)
+            if pid <= 0 or int(meta.get("cdp_port") or 0) != int(self.cfg.cdp_port):
+                return False
+            if os.path.realpath(str(meta.get("profile_dir") or "")) != os.path.realpath(self.cfg.profile_dir):
+                return False
+            os.kill(pid, 0)
+            res = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+            cmd = res.stdout or ""
+            return (
+                f"--remote-debugging-port={self.cfg.cdp_port}" in cmd
+                and self.cfg.profile_dir in cmd
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _write_owner_meta(self, pid: int):
+        try:
+            os.makedirs(self.cfg.profile_dir, exist_ok=True)
+            with open(self._owner_file(), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "pid": int(pid),
+                        "cdp_port": int(self.cfg.cdp_port),
+                        "profile_dir": os.path.realpath(self.cfg.profile_dir),
+                        "started_at": int(time.time()),
+                    },
+                    f,
+                )
+        except OSError:
+            pass
+
+    def _clear_owner_meta(self):
+        try:
+            p = self._owner_file()
+            if os.path.exists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
     def start(self):
         with self._start_lock:
             if self.proc and self.proc.poll() is None and self.browser:
@@ -380,7 +456,9 @@ class MuseEngine:
             env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
             args = [
                 self.cfg.chromium,
-                "--headless=new", "--no-sandbox", "--disable-gpu",
+                "--headless=new",
+                *(["--no-sandbox"] if self._needs_no_sandbox() else []),
+                "--disable-gpu",
                 "--disable-dev-shm-usage", "--disable-background-networking",
                 "--no-first-run", "--no-default-browser-check",
                 "--disable-sync", "--use-mock-keychain", "--password-store=basic",
@@ -389,19 +467,32 @@ class MuseEngine:
                 "--autoplay-policy=no-user-gesture-required",
                 "--window-size=1440,2400",
                 f"--remote-debugging-port={self.cfg.cdp_port}",
-                "--remote-allow-origins=*",
                 f"--user-data-dir={self.cfg.profile_dir}",
                 "about:blank",
             ]
-            # 尝试复用已有健康 CDP
+            # 仅在确认端口归属本服务自有 Chromium 实例时复用；严禁复用未知外部浏览器以防 Cookie 泄露
             if not self.proc:
-                try:
-                    v = http_json(self._debug_url(), timeout=1)
-                    if v and "webSocketDebuggerUrl" in v:
-                        self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
-                        return
-                except Exception:
-                    pass
+                if self._is_owned_cdp_alive():
+                    try:
+                        v = http_json(self._debug_url(), timeout=1)
+                        if v and "webSocketDebuggerUrl" in v:
+                            self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                            return
+                    except Exception:
+                        pass
+                else:
+                    # 探针检测：若端口已被外部未知进程占用，明确拒绝复用而非把账号 Cookie 注入陌生浏览器
+                    try:
+                        v = http_json(self._debug_url(), timeout=0.6)
+                        if v and "webSocketDebuggerUrl" in v:
+                            raise MuseGenerationError(
+                                f"CDP 端口 127.0.0.1:{self.cfg.cdp_port} 已被未知外部浏览器占用，"
+                                "为防止凭据泄露已拒绝复用；请修改 MUSE2API_CDP_PORT 或关闭占用进程"
+                            )
+                    except MuseGenerationError:
+                        raise
+                    except Exception:
+                        pass
 
             # 清理残留锁
             for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
@@ -416,10 +507,13 @@ class MuseEngine:
                 self._reap_proc()
 
             os.makedirs(self.cfg.data_dir, exist_ok=True)
-            self._log = open(os.path.join(self.cfg.data_dir, "chromium.log"), "ab", buffering=0)
+            log_path = os.path.join(self.cfg.data_dir, "chromium.log")
+            self._rotate_log_if_needed(log_path)
+            self._log = open(log_path, "ab", buffering=0)
             cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
             self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
                                          env=env, cwd=cwd_dir)
+            self._write_owner_meta(self.proc.pid)
             last = None
             for _ in range(90):
                 try:
@@ -435,6 +529,7 @@ class MuseEngine:
     def _reap_proc(self, terminate_timeout: float = 10, kill_timeout: float = 5):
         proc = self.proc
         self.proc = None
+        self._clear_owner_meta()
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -710,20 +805,31 @@ class MuseEngine:
             }
 
     def _apply_cookies(self, page: CDP, cookies: dict, expires: dict | None = None):
-        """注入 cookie。彻底清空旧账号 cookie 保证隔离，且绝不传入过去时间的 expires 防止 Chromium 丢弃 hatch_vml。"""
+        """注入 cookie。彻底清空旧账号 cookie 保证隔离，且绝不传入过去时间的 expires 防止 Chromium 丢弃 hatch_vml。
+        同步记录本次使用的占位过期时间，避免 read_cookies() 把假 +7d 回写污染账号库的权威有效期。
+        """
         try:
             page.send("Network.clearBrowserCookies")
         except Exception:
             pass
         now = time.time()
+        fake_exps: dict[str, tuple[str, int]] = {}
         for name, value in cookies.items():
             if not value:
                 continue
             exp = (expires or {}).get(name)
+            is_synthetic = False
             try:
-                exp_val = float(exp) if exp and float(exp) > now + 3600 else (now + 7 * 86400)
+                if exp and float(exp) > now + 3600:
+                    exp_val = float(exp)
+                else:
+                    exp_val = now + 7 * 86400
+                    is_synthetic = True
             except (TypeError, ValueError):
                 exp_val = now + 7 * 86400
+                is_synthetic = True
+            if is_synthetic:
+                fake_exps[name] = (str(value), int(exp_val))
             for dom in (".muse.ai", "muse.ai"):
                 params = {
                     "name": name,
@@ -737,13 +843,14 @@ class MuseEngine:
                     page.send("Network.setCookie", params)
                 except Exception:  # noqa: BLE001
                     pass
+        self._ensure_local().injected_fake_exps = fake_exps
 
     def read_cookies(self) -> dict[str, dict]:
         """从当前页面读回 cookie（**包含 httpOnly**，这是网页 JS 做不到的）。
 
         返回 {name: {"value":..., "expires": unix秒 或 -1}}。
-        用途：muse.ai 在访问时会续期部分 cookie，生成完读回来写进账号池，
-        账号就不容易过期。
+        若某条 cookie 仍保持我们注入的值且 expires 等于占位假值(+7d)，则将 expires 标为 -1，
+        防止假有效期覆盖账号库中的真实有效期。
         """
         if not self.page:
             return {}
@@ -752,16 +859,21 @@ class MuseEngine:
                                  {"urls": [self.cfg.site_url]}, timeout=20)
         except Exception:  # noqa: BLE001
             return {}
+        fake_exps: dict[str, tuple[str, int]] = getattr(self._ensure_local(), "injected_fake_exps", None) or {}
         out: dict[str, dict] = {}
         for c in (msg.get("result", {}).get("cookies") or []):
             name = c.get("name")
             if not name:
                 continue
+            val = c.get("value", "")
             try:
                 exp = int(float(c.get("expires", -1)))
             except (TypeError, ValueError):
                 exp = -1
-            out[name] = {"value": c.get("value", ""), "expires": exp}
+            fake = fake_exps.get(name)
+            if fake and val == fake[0] and exp > 0 and abs(exp - fake[1]) <= 5:
+                exp = -1
+            out[name] = {"value": val, "expires": exp}
         return out
 
     def _wait_ws_ready(self, page: CDP, timeout: float = 15.0) -> bool:
@@ -1455,17 +1567,19 @@ class MuseEngine:
         return atts[-1] if atts else None
 
     def _scroll_bottom(self):
-        """滚到聊天底部。muse.ai 的聊天滚动容器是内层 div（不是 document），
-        虚拟列表按滚动位置渲染节点 —— 不滚到底，新消息根本不在 DOM 里。"""
+        """滚到聊天底部。缓存滚动容器到 window.__museScrollEl，避免每次轮询全文档扫 getComputedStyle。"""
         try:
             self.page.js(
                 "(function(){"
-                "var els=[...document.querySelectorAll('*')].filter(function(e){"
+                "var sc=window.__museScrollEl;"
+                "if(!sc||!sc.isConnected||sc.scrollHeight<=sc.clientHeight+50){"
+                "var els=[...document.querySelectorAll('main,div,section')].filter(function(e){"
+                "if(e.scrollHeight<=e.clientHeight+100)return false;"
                 "var s=getComputedStyle(e);"
-                "return (s.overflowY==='auto'||s.overflowY==='scroll')"
-                "&&e.scrollHeight>e.clientHeight+100;});"
+                "return s.overflowY==='auto'||s.overflowY==='scroll';});"
                 "els.sort(function(a,b){return b.scrollHeight-a.scrollHeight;});"
-                "if(els[0])els[0].scrollTop=els[0].scrollHeight;"
+                "sc=els[0]||null;window.__museScrollEl=sc;}"
+                "if(sc)sc.scrollTop=sc.scrollHeight;"
                 "var s=document.scrollingElement||document.body;"
                 "s.scrollTop=s.scrollHeight;"
                 "var el=document.querySelector('textarea');"
@@ -1768,11 +1882,15 @@ class MuseEngine:
     )
     _POLL_CHAT_JS = (
         "(function(){"
-        "var els=[...document.querySelectorAll('*')].filter(function(e){"
+        "var sc=window.__museScrollEl;"
+        "if(!sc||!sc.isConnected||sc.scrollHeight<=sc.clientHeight+50){"
+        "var els=[...document.querySelectorAll('main,div,section')].filter(function(e){"
+        "if(e.scrollHeight<=e.clientHeight+100)return false;"
         "var s=getComputedStyle(e);"
-        "return (s.overflowY==='auto'||s.overflowY==='scroll')&&e.scrollHeight>e.clientHeight+100;});"
+        "return s.overflowY==='auto'||s.overflowY==='scroll';});"
         "els.sort(function(a,b){return b.scrollHeight-a.scrollHeight;});"
-        "if(els[0])els[0].scrollTop=els[0].scrollHeight;"
+        "sc=els[0]||null;window.__museScrollEl=sc;}"
+        "if(sc)sc.scrollTop=sc.scrollHeight;"
         "var scope=document.querySelector('main,[class*=\"chat-scroll\"],[class*=\"hatch-chat-scroll\"]')||document.body;"
         "var bs=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'))"
         ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
@@ -1857,6 +1975,7 @@ class MuseEngine:
             raise MuseGenerationError("等待助手首字响应超时")
 
         # 2. 持续捕获增量文本
+        last_cnt = base_agent
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return
@@ -1865,16 +1984,16 @@ class MuseEngine:
             if not cur:
                 continue
 
-            if cur != last:
+            if cur != last or cnt != last_cnt:
                 delta = cur[len(sent):] if cur.startswith(sent) else cur
                 if delta:
                     sent = cur
                     yield delta
-                last, stable = cur, 0
+                last, last_cnt, stable = cur, cnt, 0
             else:
                 stable += 1
-                # Stop 按钮消失说明前端生成彻底结束，连续 3 次（约 0.18s）无新文本即正常退出
-                if not has_stop and stable >= 3:
+                # Stop 按钮消失且气泡数与正文连续 8 次（约 0.48s）无变化再退出，防止代码块/重排尾字被截断
+                if not has_stop and stable >= 8:
                     return
                 # Stop 按钮仍在时绝不过早截断（模型思考、代码块或网络抖动），允许等待至 stable >= 80（约 5s）防卡死
                 if has_stop and stable >= 80:
@@ -1890,11 +2009,19 @@ class MuseEngine:
             out += chunk
         return out
 
-    def extract_bytes(self, src: str, expect: str = "image", retries: int = 4):
+    def extract_bytes(self, src: str, expect: str = "image", retries: int = 4,
+                      deadline: float | None = None):
         last = "未知"
-        for _ in range(retries):
+        for attempt in range(retries):
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise MuseGenerationError("取回生成结果超时（已达总超时预算）")
+                call_timeout = max(5.0, min(600.0, rem))
+            else:
+                call_timeout = 600.0
             raw = self.page.js(self._EXTRACT_JS % (json.dumps(src), json.dumps(expect)),
-                               await_promise=True, timeout=600)
+                               await_promise=True, timeout=call_timeout)
             try:
                 info = json.loads(raw) if isinstance(raw, str) else raw
             except Exception:  # noqa: BLE001
@@ -1902,7 +2029,14 @@ class MuseEngine:
             if info.get("ok"):
                 return base64.b64decode(info["b64"]), info.get("mime", ""), info.get("url", "")
             last = info.get("err", "未知")
-            time.sleep(2)
+            if attempt + 1 < retries:
+                if deadline is not None:
+                    rem_sleep = deadline - time.monotonic()
+                    if rem_sleep <= 0:
+                        break
+                    time.sleep(min(2.0, rem_sleep))
+                else:
+                    time.sleep(2)
         raise MuseGenerationError(f"未能取回生成结果: {last}")
 
     # ---------------- 原图（#62）----------------
@@ -2285,7 +2419,7 @@ class MuseEngine:
             full = self._full_image_src(att) if expect == "image" else None
             if full:
                 try:
-                    data, mime, url = self.extract_bytes(full["src"], expect=expect)
+                    data, mime, url = self.extract_bytes(full["src"], expect=expect, deadline=deadline)
                     out_w, out_h = full["w"], full["h"]
                     log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
                 except Exception:  # noqa: BLE001
@@ -2294,7 +2428,7 @@ class MuseEngine:
                 self._close_viewer()
             try:
                 if not data:
-                    data, mime, url = self.extract_bytes(selected_src, expect=expect)
+                    data, mime, url = self.extract_bytes(selected_src, expect=expect, deadline=deadline)
             except Exception:  # noqa: BLE001
                 self._debug_dump("extract-fail")
 
@@ -2367,8 +2501,20 @@ class MuseEngine:
                 ".map(b=>b.getAttribute('aria-label')||b.innerText.trim().slice(0,20))"
                 ".filter(Boolean).slice(-40),"
                 "tail:document.body.innerText.slice(-500)})")
-            with open(os.path.join(self.cfg.data_dir, f"debug-{tag}.json"), "w",
+            ts = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+            os.makedirs(self.cfg.data_dir, exist_ok=True)
+            with open(os.path.join(self.cfg.data_dir, f"debug-{tag}-{ts}.json"), "w",
                       encoding="utf-8") as f:
                 f.write(str(info))
+            # 仅保留最近 20 份 debug dump，避免长期堆积
+            dumps = sorted(
+                fn for fn in os.listdir(self.cfg.data_dir)
+                if fn.startswith("debug-") and fn.endswith(".json")
+            )
+            for old in dumps[:-20]:
+                try:
+                    os.unlink(os.path.join(self.cfg.data_dir, old))
+                except OSError:
+                    pass
         except Exception:  # noqa: BLE001
             pass

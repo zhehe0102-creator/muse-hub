@@ -22,6 +22,8 @@ const Accounts = {
   tagFilter: '',
   batchMode: false,
   selectedIds: new Set(),
+  lastSelectedId: null,
+  _searchIndex: new Map(),
   quotaLoadingIds: new Set(),
   clipClearTimer: null,
   totpMap: {},
@@ -52,16 +54,24 @@ const Accounts = {
   async toggleStar(id) {
     const acc = State.accounts.find(a => a.id === id);
     if (!acc) return;
-    const next = !acc.starred;
+    const prev = Boolean(acc.starred);
+    const next = !prev;
+    // 乐观更新：先即时切换界面，失败再回滚
+    acc.starred = next;
+    if (this.sortMode === 'starred') this.render();
+    else this.patchAccountNode(id);
+    this.updateFilterCounts();
     try {
       await api(`/admin/accounts/${id}`, {
         method: 'PATCH',
         body: JSON.stringify({ starred: next }),
       });
-      acc.starred = next;
-      this.render();
       toast(next ? '★ 已置顶收藏' : '已取消收藏', 'ok');
     } catch (e) {
+      acc.starred = prev;
+      if (this.sortMode === 'starred') this.render();
+      else this.patchAccountNode(id);
+      this.updateFilterCounts();
       toast('操作失败：' + e.message, 'bad');
     }
   },
@@ -295,7 +305,9 @@ const Accounts = {
   async load(silent = false, forceSync = false) {
     try {
       const d = await api(forceSync ? '/admin/status?sync=1' : '/admin/status');
+      State.lastStatusRefreshAt = Date.now();
       State.accounts = d.accounts || [];
+      this.rebuildSearchIndex();
       State.stats = d.stats || {};
       State.activeId = d.active_account_id || (State.accounts.find(a => a.active) || {}).id || null;
       State.openBrowsers = d.open_browsers || {};
@@ -377,10 +389,25 @@ const Accounts = {
     }
   },
 
+  rebuildSearchIndex() {
+    this._searchIndex.clear();
+    for (const a of State.accounts || []) {
+      const hay = [
+        a.email, a.label, a.remark, a.region_hint, a.login_notes, a.id,
+        ...(Array.isArray(a.tags) ? a.tags : []),
+        (a.fingerprint && a.fingerprint.fp_id) || '',
+        (a.isolation && a.isolation.label) || '',
+        LOGIN_TYPE_LABELS[a.login_type] || '',
+      ].join(' ').toLowerCase();
+      this._searchIndex.set(a.id, hay);
+    }
+  },
+
   getFilteredList() {
     const q = (this.searchQuery || '').trim().toLowerCase();
     const filter = State.filter || 'all';
     const openMap = State.openBrowsers || {};
+    const nowSec = Date.now() / 1000;
     const filtered = State.accounts.filter(a => {
       if (filter === 'open' && !openMap[a.id]) return false;
       if (filter === 'starred' && !a.starred) return false;
@@ -390,17 +417,25 @@ const Accounts = {
       if (filter === 'totp' && !a.has_totp) return false;
       if (filter === 'otp' && !a.verify_url) return false;
       if (filter === 'ok' && (a.pending || !a.enabled || a.ok !== true)) return false;
+      if (filter === 'expiring') {
+        const isExp = !a.pending && a.enabled && (a.ok === false || (a.expires_at && a.expires_at - nowSec <= 24 * 3600));
+        if (!isExp) return false;
+      }
       if (filter === 'bad' && (a.pending || !a.enabled || a.ok !== false)) return false;
       if (filter === 'off' && a.enabled) return false;
       if (this.tagFilter && !(Array.isArray(a.tags) && a.tags.includes(this.tagFilter))) return false;
       if (!q) return true;
-      const hay = [
-        a.email, a.label, a.remark, a.region_hint, a.login_notes, a.id,
-        ...(Array.isArray(a.tags) ? a.tags : []),
-        (a.fingerprint && a.fingerprint.fp_id) || '',
-        (a.isolation && a.isolation.label) || '',
-        LOGIN_TYPE_LABELS[a.login_type] || '',
-      ].join(' ').toLowerCase();
+      let hay = this._searchIndex.get(a.id);
+      if (hay === undefined) {
+        hay = [
+          a.email, a.label, a.remark, a.region_hint, a.login_notes, a.id,
+          ...(Array.isArray(a.tags) ? a.tags : []),
+          (a.fingerprint && a.fingerprint.fp_id) || '',
+          (a.isolation && a.isolation.label) || '',
+          LOGIN_TYPE_LABELS[a.login_type] || '',
+        ].join(' ').toLowerCase();
+        this._searchIndex.set(a.id, hay);
+      }
       return hay.includes(q);
     });
     const sortMode = this.sortMode || 'starred';
@@ -428,6 +463,7 @@ const Accounts = {
   updateFilterCounts() {
     const all = State.accounts;
     const openMap = State.openBrowsers || {};
+    const nowSec = Date.now() / 1000;
     const counts = {
       all: all.length,
       open: all.filter(a => Boolean(openMap[a.id])).length,
@@ -438,6 +474,7 @@ const Accounts = {
       totp: all.filter(a => a.has_totp).length,
       otp: all.filter(a => a.verify_url).length,
       ok: all.filter(a => !a.pending && a.enabled && a.ok === true).length,
+      expiring: all.filter(a => !a.pending && a.enabled && (a.ok === false || (a.expires_at && a.expires_at - nowSec <= 24 * 3600))).length,
       bad: all.filter(a => !a.pending && a.enabled && a.ok === false).length,
       off: all.filter(a => !a.enabled).length,
     };
@@ -462,13 +499,13 @@ const Accounts = {
       const shortLabel = (b.label || b.email || b.account_id || '').slice(0, 22);
       const dotColor = b.color || '#10b981';
       return `<span class="rb-chip">
-        <button type="button" class="rb-chip-focus" onclick="Accounts.openBrowser('${esc(b.account_id)}')" title="点击切到该独立 Chrome 窗口前台">
+        <button type="button" class="rb-chip-focus" onclick="Accounts.openBrowser(${escJsAttr(b.account_id)})" title="点击切到该独立 Chrome 窗口前台">
           <span class="color-dot" style="background:${esc(dotColor)}"></span>
           <span class="mask-sensitive">${esc(shortLabel)}</span>
           ${b.fp_id ? `<span class="text-muted mono" style="font-size:10.5px">${esc(b.fp_id)}</span>` : ''}
         </button>
-        <button type="button" class="rb-chip-act" onclick="Accounts.syncBrowser('${esc(b.account_id)}')" title="同步此窗口最新 Cookie">↻</button>
-        <button type="button" class="rb-chip-act danger" onclick="Accounts.closeBrowser('${esc(b.account_id)}')" title="同步并关闭该窗口">×</button>
+        <button type="button" class="rb-chip-act" onclick="Accounts.syncBrowser(${escJsAttr(b.account_id)})" title="同步此窗口最新 Cookie">↻</button>
+        <button type="button" class="rb-chip-act danger" onclick="Accounts.closeBrowser(${escJsAttr(b.account_id)})" title="同步并关闭该窗口">×</button>
       </span>`;
     }).join('');
     bar.innerHTML = `
@@ -495,7 +532,7 @@ const Accounts = {
     }
     bar.hidden = false;
     bar.innerHTML = `<button class="vault-pill ${!this.tagFilter ? 'on' : ''}" onclick="Accounts.setTagFilter('')">🏷 全部标签</button>`
-      + tags.map(t => `<button class="vault-pill ${this.tagFilter === t ? 'on' : ''}" onclick="Accounts.setTagFilter('${esc(t)}')">#${esc(t)} <span class="vp-cnt">${counts[t]}</span></button>`).join('');
+      + tags.map(t => `<button class="vault-pill ${this.tagFilter === t ? 'on' : ''}" onclick="Accounts.setTagFilter(${escJsAttr(t)})">#${esc(t)} <span class="vp-cnt">${counts[t]}</span></button>`).join('');
   },
 
   setTagFilter(tag) {
@@ -543,7 +580,7 @@ const Accounts = {
     const level = iso.level || 'medium';
     const icon = level === 'high' ? '🛡' : level === 'warn' ? '⚠️' : '🔒';
     const txt = iso.label || '独立环境';
-    return `<button type="button" class="iso-pill-btn ${esc(level)}" onclick="Accounts.openEnvironment('${esc(a.id)}')" title="点击查看/管理该账号的独立防关联浏览器指纹、缓存与代理隔离">
+    return `<button type="button" class="iso-pill-btn ${esc(level)}" onclick="Accounts.openEnvironment(${escJsAttr(a.id)})" title="点击查看/管理该账号的独立防关联浏览器指纹、缓存与代理隔离">
       ${icon} ${esc(txt)} · <span class="mono">${esc(fpId)}</span>
     </button>`;
   },
@@ -564,12 +601,12 @@ const Accounts = {
     if (!a.has_totp) return '';
     const t = this.totpMap[a.id];
     if (!t || !t.code) {
-      return `<button type="button" class="vault-quick-btn" onclick="Accounts.copyLiveTotp('${esc(a.id)}')" title="按需计算并一键复制当前 6 位 2FA 验证码">🔐 获取 2FA 码</button>`;
+      return `<button type="button" class="vault-quick-btn" onclick="Accounts.copyLiveTotp(${escJsAttr(a.id)})" title="按需计算并一键复制当前 6 位 2FA 验证码">🔐 获取 2FA 码</button>`;
     }
     const code = t.code.length === 6 ? `${t.code.slice(0, 3)} ${t.code.slice(3)}` : t.code;
     const sec = Math.max(1, t.remaining);
     const pct = Math.min(100, Math.max(0, (sec / (t.period || 30)) * 100));
-    return `<button type="button" class="vault-totp-btn" onclick="Accounts.copyLiveTotp('${esc(a.id)}')" title="点击再次复制，倒计时结束后自动恢复静止">
+    return `<button type="button" class="vault-totp-btn" onclick="Accounts.copyLiveTotp(${escJsAttr(a.id)})" title="点击再次复制，倒计时结束后自动恢复静止">
       <span class="vault-totp-code" data-totp-code="${esc(a.id)}">${esc(code)}</span>
       <span class="vault-totp-sec ${sec <= 6 ? 'urgent' : ''}" data-totp-sec="${esc(a.id)}">${sec}s</span>
       <span class="vault-totp-bar" data-totp-bar="${esc(a.id)}" style="width:${pct}%"></span>
@@ -586,19 +623,19 @@ const Accounts = {
       return `<div class="vault-otp-box" style="border-color:rgba(239,68,68,.35)">
         <div class="flex items-center justify-between gap-2">
           <span style="color:var(--danger);font-weight:600">拉取失败：${esc(res.error)}</span>
-          <button type="button" class="btn-ghost btn-xs" onclick="Accounts.clearOtpResult('${esc(a.id)}')">关闭</button>
+          <button type="button" class="btn-ghost btn-xs" onclick="Accounts.clearOtpResult(${escJsAttr(a.id)})">关闭</button>
         </div>
       </div>`;
     }
     const codesHtml = (res.codes && res.codes.length)
-      ? res.codes.map(c => `<button type="button" class="btn-primary btn-xs mono" style="font-size:13px;letter-spacing:1.5px" onclick="Accounts.copyText('${esc(c)}','验证码 ${esc(c)} 已复制')">复制 ${esc(c)}</button>`).join('')
+      ? res.codes.map(c => `<button type="button" class="btn-primary btn-xs mono" style="font-size:13px;letter-spacing:1.5px" onclick="Accounts.copyText(${escJsAttr(c)},${escJsAttr('验证码 ' + c + ' 已复制')})">复制 ${esc(c)}</button>`).join('')
       : '<span class="badge warn">未自动识别 6 位码</span>';
     return `<div class="vault-otp-box">
       <div class="flex items-center justify-between gap-2" style="flex-wrap:wrap">
         <div class="flex items-center gap-2" style="flex-wrap:wrap">${codesHtml}</div>
         <div class="flex items-center gap-2">
-          <button type="button" class="btn-ghost btn-xs" onclick="Accounts.fetchOtp('${esc(a.id)}')">重新拉取</button>
-          <button type="button" class="btn-ghost btn-xs" onclick="Accounts.clearOtpResult('${esc(a.id)}')">收起</button>
+          <button type="button" class="btn-ghost btn-xs" onclick="Accounts.fetchOtp(${escJsAttr(a.id)})">重新拉取</button>
+          <button type="button" class="btn-ghost btn-xs" onclick="Accounts.clearOtpResult(${escJsAttr(a.id)})">收起</button>
         </div>
       </div>
       <div class="text-muted mono" style="font-size:11px;line-height:1.5;word-break:break-all;max-height:72px;overflow:auto">${esc(res.preview || '')}</div>
@@ -624,7 +661,7 @@ const Accounts = {
             <span>${q.plan ? `<span class="badge mute" style="padding:1px 6px;font-size:10px;margin-right:4px">${esc(q.plan)}</span>` : ''}本周剩 <b class="mono" style="color:var(--primary)">${esc(remainTxt)}</b>${q.weekly_reset ? ` <span class="text-muted">(${esc(q.weekly_reset)}重置)</span>` : ''}</span>
             <span>额外 <b class="mono">${esc(extraTxt)}</b></span>
           </div>
-          <button type="button" class="quota-refresh-btn" ${loading ? 'disabled' : ''} onclick="Accounts.quota('${esc(a.id)}')" title="重新向 muse.ai 查询最新额度">${loading ? '查询中…' : '↻'}</button>
+          <button type="button" class="quota-refresh-btn" ${loading ? 'disabled' : ''} onclick="Accounts.quota(${escJsAttr(a.id)})" title="重新向 muse.ai 查询最新额度">${loading ? '查询中…' : '↻'}</button>
         </div>
         <div class="quota-bar" style="height:5px"><div class="quota-fill ${barCls}" style="width:${Math.min(pct ?? 0, 100)}%"></div></div>
       </div>`;
@@ -632,10 +669,90 @@ const Accounts = {
     if (!a.pending) {
       return `<div class="vault-quota-strip" style="flex-direction:row;align-items:center;justify-content:space-between">
         <span class="text-muted" style="font-size:11.5px">每周剩余与额外额度尚未查询</span>
-        <button type="button" class="quota-refresh-btn" ${loading ? 'disabled' : ''} onclick="Accounts.quota('${esc(a.id)}')">${loading ? '查询中…' : '查询额度'}</button>
+        <button type="button" class="quota-refresh-btn" ${loading ? 'disabled' : ''} onclick="Accounts.quota(${escJsAttr(a.id)})">${loading ? '查询中…' : '查询额度'}</button>
       </div>`;
     }
     return '';
+  },
+
+  renderCardItemHtml(a) {
+    const isSelected = this.selectedIds.has(a.id);
+    const isOpen = Boolean(State.openBrowsers && State.openBrowsers[a.id]);
+    const isActive = a.id === State.activeId;
+    const emailDisplay = a.email || a.label;
+    const ltypeText = LOGIN_TYPE_LABELS[a.login_type] || '';
+    const noteText = a.remark || a.login_notes || (a.note && !a.pending ? a.note : '');
+
+    return `<div class="vault-card${isSelected ? ' is-selected' : ''}${isOpen ? ' is-running' : ''}${!a.enabled ? ' is-disabled' : ''}" data-acc-id="${esc(a.id)}">
+      <div class="vault-head">
+        <div class="vault-title-wrap">
+          ${this.batchMode ? `<input type="checkbox" ${isSelected ? 'checked' : ''} onclick="Accounts.toggleSelect(${escJsAttr(a.id)}, this.checked, event)" title="支持按住 Shift 区间连选" style="width:16px;height:16px;cursor:pointer;flex-shrink:0">` : ''}
+          <button type="button" class="star-btn ${a.starred ? 'on' : ''}" onclick="Accounts.toggleStar(${escJsAttr(a.id)})" title="${a.starred ? '取消置顶收藏' : '置顶收藏'}">${a.starred ? '★' : '☆'}</button>
+          ${a.color ? `<span class="color-dot" style="background:${esc(a.color)}"></span>` : ''}
+          <button type="button" class="vault-email-btn mask-sensitive" onclick="Accounts.copyText(${escJsAttr(emailDisplay)},'账号邮箱已复制')" title="点击直接复制：${esc(emailDisplay)}">${esc(emailDisplay)}</button>
+        </div>
+        <div class="vault-badges">
+          ${isActive ? '<span class="badge ok" title="当前指定为 OpenAI API (/v1/*) 主用账号">API 主号</span>' : ''}
+          ${a.region_hint ? `<span class="badge warn">${esc(a.region_hint)}</span>` : ''}
+          ${this.statusBadgeHtml(a)}
+        </div>
+      </div>
+
+      <div class="vault-cred-row">
+        <button type="button" class="vault-quick-btn" onclick="Accounts.copyText(${escJsAttr(emailDisplay)},'邮箱已复制')">复制邮箱</button>
+        ${a.has_password ? `<button type="button" class="vault-quick-btn" onclick="Accounts.copyPassword(${escJsAttr(a.id)})">复制密码</button>` : ''}
+        ${this.totpPillHtml(a)}
+        ${a.verify_url ? `<button type="button" class="vault-quick-btn" onclick="Accounts.fetchOtp(${escJsAttr(a.id)})">一键收码</button>` : ''}
+        ${a.verify_url ? `<a class="vault-quick-btn" href="${esc(a.verify_url)}" target="_blank" rel="noopener noreferrer">打开链接 ↗</a>` : ''}
+      </div>
+
+      ${this.otpBoxHtml(a)}
+      ${this.quotaStripHtml(a)}
+
+      <div class="vault-meta-line">
+        ${this.isolationPillHtml(a)}
+        ${a.allow_api === false ? `<button type="button" class="badge info" style="border:none;cursor:pointer" onclick="Accounts.toggleAllowApi(${escJsAttr(a.id)})" title="点击切换是否允许 API 自动调度">🛡 仅手工自用</button>` : ''}
+        ${a.cooldown_active ? `<button type="button" class="badge bad" style="border:none;cursor:pointer" onclick="Accounts.clearCooldown(${escJsAttr(a.id)})" title="${esc(a.cooldown_reason || '点击手动解除冷却')}">🧊 冷却 ${a.cooldown_minutes_left}m</button>` : ''}
+        ${a.warmup_active ? `<span class="badge warn" title="新登录 24h 内养号观察期（剩 ${a.warmup_hours_left} 小时），API 轮转已默认优先避开">🌱 养号期</span>` : ''}
+        ${(a.tags || []).map(t => `<button type="button" class="badge info" style="border:none;cursor:pointer" onclick="Accounts.setTagFilter(${escJsAttr(t)})" title="点击按此标签筛选">#${esc(t)}</button>`).join('')}
+        ${ltypeText ? `<span class="badge mute">${esc(ltypeText)}</span>` : ''}
+        ${a.label && a.email && a.label !== a.email ? `<span class="badge mute mask-sensitive">${esc(a.label)}</span>` : ''}
+        ${!a.pending ? this.expiryBadge(a) : ''}
+      </div>
+
+      <div class="vault-foot">
+        <button type="button" class="vault-note-btn mask-sensitive" onclick="Accounts.quickEditRemark(${escJsAttr(a.id)})" title="点击快速编辑备注与分组标签：${esc(noteText)}">${esc(noteText || '点击添加备注 / 分组标签…')}</button>
+        <div class="vault-foot-acts">
+          ${a.pending
+            ? (State.guiAvailable
+              ? `${a.email ? `<button class="btn-ghost btn-xs" onclick="Accounts.startAutoLogin(${escJsAttr(a.id)})" title="自动识别密码+2FA / 接码链接 / 邮箱验证码协同登录">🤖 自动登录</button>` : ''}<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick(${escJsAttr(a.id)})">独立窗口登录</button>`
+              : `<button class="btn-primary btn-xs" onclick="Accounts.startAutoLogin(${escJsAttr(a.id)})">🤖 云端自动登录</button>`)
+            : (State.guiAvailable
+              ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser(${escJsAttr(a.id)})">${isOpen ? '切到窗口' : '打开独立浏览器'}</button>`
+              : `<button class="btn-primary btn-xs" onclick="Accounts.quota(${escJsAttr(a.id)})">📊 刷新额度</button>`)}
+          <button class="btn-ghost btn-xs" onclick="Accounts.openMore(${escJsAttr(a.id)})" title="更多操作">···</button>
+        </div>
+      </div>
+    </div>`;
+  },
+
+  patchAccountNode(id) {
+    const acc = State.accounts.find(a => a.id === id);
+    if (!acc) return false;
+    if (this.viewMode === 'card') {
+      const grid = $('vaultGrid');
+      const node = grid && grid.querySelector(`.vault-card[data-acc-id="${CSS.escape(id)}"]`);
+      if (node) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = this.renderCardItemHtml(acc);
+        if (tmp.firstElementChild) {
+          node.replaceWith(tmp.firstElementChild);
+          return true;
+        }
+      }
+    }
+    this.render();
+    return false;
   },
 
   renderCards(list) {
@@ -658,66 +775,7 @@ const Accounts = {
       return;
     }
 
-    grid.innerHTML = list.map(a => {
-      const isSelected = this.selectedIds.has(a.id);
-      const isOpen = Boolean(State.openBrowsers && State.openBrowsers[a.id]);
-      const isActive = a.id === State.activeId;
-      const emailDisplay = a.email || a.label;
-      const ltypeText = LOGIN_TYPE_LABELS[a.login_type] || '';
-      const noteText = a.remark || a.login_notes || (a.note && !a.pending ? a.note : '');
-
-      return `<div class="vault-card${isSelected ? ' is-selected' : ''}${isOpen ? ' is-running' : ''}${!a.enabled ? ' is-disabled' : ''}">
-        <div class="vault-head">
-          <div class="vault-title-wrap">
-            ${this.batchMode ? `<input type="checkbox" ${isSelected ? 'checked' : ''} onchange="Accounts.toggleSelect('${esc(a.id)}', this.checked)" style="width:16px;height:16px;cursor:pointer;flex-shrink:0">` : ''}
-            <button type="button" class="star-btn ${a.starred ? 'on' : ''}" onclick="Accounts.toggleStar('${esc(a.id)}')" title="${a.starred ? '取消置顶收藏' : '置顶收藏'}">${a.starred ? '★' : '☆'}</button>
-            ${a.color ? `<span class="color-dot" style="background:${esc(a.color)}"></span>` : ''}
-            <button type="button" class="vault-email-btn mask-sensitive" onclick="Accounts.copyText('${esc(emailDisplay)}','账号邮箱已复制')" title="点击直接复制：${esc(emailDisplay)}">${esc(emailDisplay)}</button>
-          </div>
-          <div class="vault-badges">
-            ${isActive ? '<span class="badge ok" title="当前指定为 OpenAI API (/v1/*) 主用账号">API 主号</span>' : ''}
-            ${a.region_hint ? `<span class="badge warn">${esc(a.region_hint)}</span>` : ''}
-            ${this.statusBadgeHtml(a)}
-          </div>
-        </div>
-
-        <div class="vault-cred-row">
-          <button type="button" class="vault-quick-btn" onclick="Accounts.copyText('${esc(emailDisplay)}','邮箱已复制')">复制邮箱</button>
-          ${a.has_password ? `<button type="button" class="vault-quick-btn" onclick="Accounts.copyPassword('${esc(a.id)}')">复制密码</button>` : ''}
-          ${this.totpPillHtml(a)}
-          ${a.verify_url ? `<button type="button" class="vault-quick-btn" onclick="Accounts.fetchOtp('${esc(a.id)}')">一键收码</button>` : ''}
-          ${a.verify_url ? `<a class="vault-quick-btn" href="${esc(a.verify_url)}" target="_blank" rel="noopener noreferrer">打开链接 ↗</a>` : ''}
-        </div>
-
-        ${this.otpBoxHtml(a)}
-        ${this.quotaStripHtml(a)}
-
-        <div class="vault-meta-line">
-          ${this.isolationPillHtml(a)}
-          ${a.allow_api === false ? `<button type="button" class="badge info" style="border:none;cursor:pointer" onclick="Accounts.toggleAllowApi('${esc(a.id)}')" title="点击切换是否允许 API 自动调度">🛡 仅手工自用</button>` : ''}
-          ${a.cooldown_active ? `<button type="button" class="badge bad" style="border:none;cursor:pointer" onclick="Accounts.clearCooldown('${esc(a.id)}')" title="${esc(a.cooldown_reason || '点击手动解除冷却')}">🧊 冷却 ${a.cooldown_minutes_left}m</button>` : ''}
-          ${a.warmup_active ? `<span class="badge warn" title="新登录 24h 内养号观察期（剩 ${a.warmup_hours_left} 小时），API 轮转已默认优先避开">🌱 养号期</span>` : ''}
-          ${(a.tags || []).map(t => `<button type="button" class="badge info" style="border:none;cursor:pointer" onclick="Accounts.setTagFilter('${esc(t)}')" title="点击按此标签筛选">#${esc(t)}</button>`).join('')}
-          ${ltypeText ? `<span class="badge mute">${esc(ltypeText)}</span>` : ''}
-          ${a.label && a.email && a.label !== a.email ? `<span class="badge mute mask-sensitive">${esc(a.label)}</span>` : ''}
-          ${!a.pending ? this.expiryBadge(a) : ''}
-        </div>
-
-        <div class="vault-foot">
-          <button type="button" class="vault-note-btn mask-sensitive" onclick="Accounts.quickEditRemark('${esc(a.id)}')" title="点击快速编辑备注与分组标签：${esc(noteText)}">${esc(noteText || '点击添加备注 / 分组标签…')}</button>
-          <div class="vault-foot-acts">
-            ${a.pending
-              ? (State.guiAvailable
-                ? `${a.email ? `<button class="btn-ghost btn-xs" onclick="Accounts.startAutoLogin('${esc(a.id)}')" title="自动识别密码+2FA / 接码链接 / 邮箱验证码协同登录">🤖 自动登录</button>` : ''}<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick('${esc(a.id)}')">独立窗口登录</button>`
-                : `<button class="btn-primary btn-xs" onclick="Accounts.startAutoLogin('${esc(a.id)}')">🤖 云端自动登录</button>`)
-              : (State.guiAvailable
-                ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser('${esc(a.id)}')">${isOpen ? '切到窗口' : '打开独立浏览器'}</button>`
-                : `<button class="btn-primary btn-xs" onclick="Accounts.quota('${esc(a.id)}')">📊 刷新额度</button>`)}
-            <button class="btn-ghost btn-xs" onclick="Accounts.openMore('${esc(a.id)}')" title="更多操作">···</button>
-          </div>
-        </div>
-      </div>`;
-    }).join('');
+    grid.innerHTML = list.map(a => this.renderCardItemHtml(a)).join('');
   },
 
   renderTable(list) {
@@ -738,12 +796,12 @@ const Accounts = {
       const ltypeText = LOGIN_TYPE_LABELS[a.login_type] || '';
       const subLine = [a.label && a.email && a.label !== a.email ? a.label : '', a.remark || a.login_notes].filter(Boolean).join(' · ');
 
-      return `<tr>
-        ${this.batchMode ? `<td><input type="checkbox" ${isSelected ? 'checked' : ''} onchange="Accounts.toggleSelect('${esc(a.id)}', this.checked)" style="width:16px;height:16px;cursor:pointer"></td>` : ''}
+      return `<tr data-acc-id="${esc(a.id)}">
+        ${this.batchMode ? `<td><input type="checkbox" ${isSelected ? 'checked' : ''} onclick="Accounts.toggleSelect(${escJsAttr(a.id)}, this.checked, event)" title="支持按住 Shift 区间连选" style="width:16px;height:16px;cursor:pointer"></td>` : ''}
         <td>
           <div style="display:flex;align-items:center;gap:6px">
             ${a.color ? `<span class="color-dot" style="background:${esc(a.color)}"></span>` : ''}
-            <button type="button" class="vault-email-btn" onclick="Accounts.copyText('${esc(emailDisplay)}','邮箱已复制')">${esc(emailDisplay)}</button>
+            <button type="button" class="vault-email-btn" onclick="Accounts.copyText(${escJsAttr(emailDisplay)},'邮箱已复制')">${esc(emailDisplay)}</button>
           </div>
           ${subLine ? `<div class="text-muted" style="font-size:11px;margin-top:2px">${esc(subLine.slice(0, 46))}</div>` : ''}
         </td>
@@ -755,9 +813,9 @@ const Accounts = {
         </td>
         <td>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            ${a.has_password ? `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.copyPassword('${esc(a.id)}')">复制密码</button>` : ''}
+            ${a.has_password ? `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.copyPassword(${escJsAttr(a.id)})">复制密码</button>` : ''}
             ${this.totpPillHtml(a)}
-            ${a.verify_url ? `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.fetchOtp('${esc(a.id)}')">一键收码</button>` : ''}
+            ${a.verify_url ? `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.fetchOtp(${escJsAttr(a.id)})">一键收码</button>` : ''}
             ${a.verify_url ? `<a class="btn-ghost btn-xs" href="${esc(a.verify_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:inline-flex;align-items:center">链接 ↗</a>` : ''}
           </div>
           ${this.otpResultMap[a.id] ? `<div class="mt-2">${this.otpBoxHtml(a)}</div>` : ''}
@@ -772,12 +830,12 @@ const Accounts = {
           <div class="acts">
             ${a.pending
               ? (State.guiAvailable
-                ? `<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick('${esc(a.id)}')">去登录</button>`
-                : `<button class="btn-primary btn-xs" onclick="Accounts.startAutoLogin('${esc(a.id)}')">🤖 自动登录</button>`)
+                ? `<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick(${escJsAttr(a.id)})">去登录</button>`
+                : `<button class="btn-primary btn-xs" onclick="Accounts.startAutoLogin(${escJsAttr(a.id)})">🤖 自动登录</button>`)
               : (State.guiAvailable
-                ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser('${esc(a.id)}')">${isOpen ? '切到窗口' : '打开 Muse'}</button>`
-                : `<button class="btn-primary btn-xs" onclick="Accounts.quota('${esc(a.id)}')">📊 查额度</button>`)}
-            <button class="btn-ghost btn-xs" onclick="Accounts.openMore('${esc(a.id)}')">···</button>
+                ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser(${escJsAttr(a.id)})">${isOpen ? '切到窗口' : '打开 Muse'}</button>`
+                : `<button class="btn-primary btn-xs" onclick="Accounts.quota(${escJsAttr(a.id)})">📊 查额度</button>`)}
+            <button class="btn-ghost btn-xs" onclick="Accounts.openMore(${escJsAttr(a.id)})">···</button>
           </div>
         </td>
       </tr>`;
@@ -1100,11 +1158,31 @@ const Accounts = {
     }
   },
 
-  toggleSelect(id, checked) {
-    if (checked) this.selectedIds.add(id);
-    else this.selectedIds.delete(id);
+  toggleSelect(id, checked, ev) {
+    const affected = [id];
+    if (ev && ev.shiftKey && this.lastSelectedId && this.lastSelectedId !== id) {
+      const list = this.getFilteredList();
+      const idxA = list.findIndex(a => a.id === this.lastSelectedId);
+      const idxB = list.findIndex(a => a.id === id);
+      if (idxA !== -1 && idxB !== -1) {
+        const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+        affected.length = 0;
+        for (let i = lo; i <= hi; i++) affected.push(list[i].id);
+      }
+    }
+    for (const tid of affected) {
+      if (checked) this.selectedIds.add(tid);
+      else this.selectedIds.delete(tid);
+      const sel = `[data-acc-id="${CSS.escape(tid)}"]`;
+      const node = document.querySelector(this.viewMode === 'card' ? `#vaultGrid ${sel}` : `#accBody ${sel}`);
+      if (node) {
+        if (this.viewMode === 'card') node.classList.toggle('is-selected', Boolean(checked));
+        const cb = node.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = Boolean(checked);
+      }
+    }
+    this.lastSelectedId = id;
     if ($('batchSelectedCnt')) $('batchSelectedCnt').textContent = this.selectedIds.size;
-    this.render();
   },
 
   selectAllVisible(flag) {
@@ -1230,23 +1308,46 @@ const Accounts = {
     if (a.pending) return '<span class="badge info">未登录</span>';
     const sessTs = a.session_expires_at;
     const vmlTs = a.expires_at;
-    const primaryTs = sessTs || vmlTs;
-    if (!primaryTs) return '<span class="badge mute">未知</span>';
+    const src = a.expiry_source || (a.expires_estimated ? 'estimated' : (vmlTs ? 'measured' : 'unknown'));
+    const srcTag = src === 'measured' ? '实测' : (src === 'estimated' ? '估算' : '未知');
+    const primaryTs = vmlTs || sessTs;
+    if (!primaryTs) return '<span class="badge mute">有效期未知</span>';
     const left = primaryTs - Date.now() / 1000;
     const tipParts = [];
-    if (sessTs) tipParts.push(`主会话(30天)到期：${fmtTime(sessTs)}`);
-    if (vmlTs) tipParts.push(`工作区令牌(48h自动续签)到期：${fmtTime(vmlTs)}`);
+    if (vmlTs) tipParts.push(`工作区令牌(hatch_vml · ${srcTag})到期：${fmtTime(vmlTs)}`);
+    if (sessTs) tipParts.push(`主会话(hatch_sess)到期：${fmtTime(sessTs)}`);
     const tip = tipParts.join(' · ');
     if (left <= 0) {
-      return `<span class="badge bad" title="${esc(tip)}">会话已过期</span>`;
+      return `<span class="badge bad" title="${esc(tip)}">令牌已过期 · ${srcTag}</span>`;
     }
-    const days = left / 86400;
-    const prefix = sessTs ? '会话剩 ' : '令牌剩 ';
-    const txt = days >= 1
-      ? `${prefix}${days >= 10 ? Math.round(days) : days.toFixed(1)} 天`
-      : `${prefix}${Math.max(1, Math.floor(left / 3600))} 小时`;
-    const cls = days < 1 ? 'bad' : days < 3 ? 'warn' : 'ok';
-    return `<span class="badge ${cls}" title="${esc(tip)}">${txt}</span>`;
+    const hours = left / 3600;
+    let durTxt;
+    if (hours >= 24) {
+      const days = hours / 24;
+      durTxt = `${days >= 10 ? Math.round(days) : days.toFixed(1)}天`;
+    } else if (hours >= 1) {
+      durTxt = `${Math.floor(hours)}小时`;
+    } else {
+      durTxt = `${Math.max(1, Math.floor(left / 60))}分钟`;
+    }
+    const cls = hours < 6 ? 'bad' : (hours < 24 ? 'warn' : 'ok');
+    return `<span class="badge ${cls}" title="${esc(tip)}">令牌剩 ${durTxt} · ${srcTag}</span>`;
+  },
+
+  async triggerAutoReloginSweep() {
+    toast('正在扫描临期/失效账号并执行无头自动续登…');
+    try {
+      const r = await api('/admin/cookies/auto-relogin/run', { method: 'POST', body: '{}' });
+      if (r.busy) return toast(r.message || '已有续登任务运行中', 'warn');
+      if (!r.attempted) {
+        toast(`当前无需续登的临期可自动登录号（跳过 ${r.skipped_count || 0} 个）`, 'info');
+      } else {
+        toast(`✓ 续登扫描完成：成功 ${r.succeeded || 0} / 失败 ${r.failed || 0}`, r.failed ? 'warn' : 'ok');
+      }
+      this.load(true);
+    } catch (e) {
+      toast('触发自动续登失败：' + e.message, 'bad');
+    }
   },
 
   renderWarn() {
@@ -1331,25 +1432,47 @@ const Accounts = {
   async toggleAllowApi(id) {
     const acc = State.accounts.find(a => a.id === id);
     if (!acc) return;
-    const next = acc.allow_api === false;
+    const prev = acc.allow_api !== false;
+    const next = !prev;
+    // 乐观更新单卡 DOM，失败回滚
+    acc.allow_api = next;
+    this.patchAccountNode(id);
+    this.updateFilterCounts();
     try {
       await api(`/admin/accounts/${id}`, {
         method: 'PATCH',
         body: JSON.stringify({ allow_api: next }),
       });
       toast(next ? '⚡ 已允许该账号参与 API 调度' : '🛡 已设为「仅手工自用」，API 绝不调度此号', 'ok');
-      reloadActiveViews();
     } catch (e) {
+      acc.allow_api = prev;
+      this.patchAccountNode(id);
+      this.updateFilterCounts();
       toast('切换失败：' + e.message, 'bad');
     }
   },
 
   async clearCooldown(id) {
+    const acc = State.accounts.find(a => a.id === id);
+    const prevActive = acc ? acc.cooldown_active : false;
+    const prevUntil = acc ? acc.cooldown_until : 0;
+    const prevReason = acc ? acc.cooldown_reason : '';
+    if (acc) {
+      acc.cooldown_active = false;
+      acc.cooldown_until = 0;
+      acc.cooldown_reason = '';
+      this.patchAccountNode(id);
+    }
     try {
       await api(`/admin/accounts/${id}/cooldown/clear`, { method: 'POST' });
       toast('✓ 已解除该账号的风控冷却状态', 'ok');
-      reloadActiveViews();
     } catch (e) {
+      if (acc) {
+        acc.cooldown_active = prevActive;
+        acc.cooldown_until = prevUntil;
+        acc.cooldown_reason = prevReason;
+        this.patchAccountNode(id);
+      }
       toast('解除失败：' + e.message, 'bad');
     }
   },
@@ -2455,7 +2578,7 @@ const Accounts = {
             otpOut.innerHTML = '<div class="hint">正在拉取最新验证码…</div>';
             try {
               const r = await api(`/admin/accounts/${id}/fetch-otp`, { method: 'POST' });
-              const btns = (r.codes || []).map(c => `<button type="button" class="btn-primary btn-xs mono" onclick="Accounts.copyText('${esc(c)}','验证码 ${esc(c)} 已复制')">复制 ${esc(c)}</button>`).join(' ');
+              const btns = (r.codes || []).map(c => `<button type="button" class="btn-primary btn-xs mono" onclick="Accounts.copyText(${escJsAttr(c)},${escJsAttr('验证码 ' + c + ' 已复制')})">复制 ${esc(c)}</button>`).join(' ');
               otpOut.innerHTML = `<div class="vault-otp-box"><div>${btns || '<span class="badge warn">未识别出 6 位数字</span>'}</div><div class="mono text-muted" style="font-size:11px;word-break:break-all">${esc(r.preview || '')}</div></div>`;
             } catch (e) {
               otpOut.innerHTML = `<div class="hint" style="color:var(--danger)">拉取失败：${esc(e.message)}</div>`;
@@ -2691,10 +2814,13 @@ document.addEventListener('DOMContentLoaded', () => {
   const searchInput = $('accSearch');
   const clearBtn = $('accSearchClear');
   if (searchInput) {
-    searchInput.oninput = () => {
+    const onAccSearch = debounce(() => {
       Accounts.searchQuery = searchInput.value;
-      if (clearBtn) clearBtn.hidden = !searchInput.value;
       Accounts.render();
+    }, 120);
+    searchInput.oninput = () => {
+      if (clearBtn) clearBtn.hidden = !searchInput.value;
+      onAccSearch();
     };
   }
 
