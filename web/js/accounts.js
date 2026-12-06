@@ -728,8 +728,8 @@ const Accounts = {
               ? `${a.email ? `<button class="btn-ghost btn-xs" onclick="Accounts.startAutoLogin(${escJsAttr(a.id)})" title="自动识别密码+2FA / 接码链接 / 邮箱验证码协同登录">🤖 自动登录</button>` : ''}<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick(${escJsAttr(a.id)})">独立窗口登录</button>`
               : `<button class="btn-primary btn-xs" onclick="Accounts.startAutoLogin(${escJsAttr(a.id)})">🤖 云端自动登录</button>`)
             : (State.guiAvailable
-              ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser(${escJsAttr(a.id)})">${isOpen ? '切到窗口' : '打开独立浏览器'}</button>`
-              : `<button class="btn-primary btn-xs" onclick="Accounts.quota(${escJsAttr(a.id)})">📊 刷新额度</button>`)}
+              ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser(${escJsAttr(a.id)})">${isOpen ? '切到窗口' : '打开独立浏览器'}</button><button type="button" class="btn-ghost btn-xs" onclick="Accounts.logoutAccount(${escJsAttr(a.id)})" title="一键退出登录并转为待登录（保留凭据/指纹/代理）">退出</button>`
+              : `<button class="btn-primary btn-xs" onclick="Accounts.quota(${escJsAttr(a.id)})">📊 刷新额度</button><button type="button" class="btn-ghost btn-xs" onclick="Accounts.logoutAccount(${escJsAttr(a.id)})" title="一键退出登录并转为待登录（保留凭据/指纹/代理）">退出</button>`)}
           <button class="btn-ghost btn-xs" onclick="Accounts.openMore(${escJsAttr(a.id)})" title="更多操作">···</button>
         </div>
       </div>
@@ -833,8 +833,8 @@ const Accounts = {
                 ? `<button class="btn-primary btn-xs" onclick="Accounts.reloginQuick(${escJsAttr(a.id)})">去登录</button>`
                 : `<button class="btn-primary btn-xs" onclick="Accounts.startAutoLogin(${escJsAttr(a.id)})">🤖 自动登录</button>`)
               : (State.guiAvailable
-                ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser(${escJsAttr(a.id)})">${isOpen ? '切到窗口' : '打开 Muse'}</button>`
-                : `<button class="btn-primary btn-xs" onclick="Accounts.quota(${escJsAttr(a.id)})">📊 查额度</button>`)}
+                ? `<button class="btn-primary btn-xs" onclick="Accounts.openBrowser(${escJsAttr(a.id)})">${isOpen ? '切到窗口' : '打开 Muse'}</button><button type="button" class="btn-ghost btn-xs" onclick="Accounts.logoutAccount(${escJsAttr(a.id)})" title="一键退出登录并转为待登录">退出</button>`
+                : `<button class="btn-primary btn-xs" onclick="Accounts.quota(${escJsAttr(a.id)})">📊 查额度</button><button type="button" class="btn-ghost btn-xs" onclick="Accounts.logoutAccount(${escJsAttr(a.id)})" title="一键退出登录并转为待登录">退出</button>`)}
             <button class="btn-ghost btn-xs" onclick="Accounts.openMore(${escJsAttr(a.id)})">···</button>
           </div>
         </td>
@@ -866,6 +866,7 @@ const Accounts = {
           ${isOpen ? `<button class="btn-ghost" data-act="sync">🔄 同步窗口 Cookie</button>` : ''}
           ${isOpen ? `<button class="btn-ghost" data-act="closewin">⏹ 关闭 Chrome 窗口</button>` : ''}
           ${!a.pending && a.enabled ? `<button class="btn-ghost" data-act="lock">${isActive ? '🔓 解锁自动轮转' : '🔒 锁定为 API 主号'}</button>` : ''}
+          ${!a.pending ? `<button class="btn-ghost" data-act="logout">🚪 一键退出成待登录（防多号同时在线）</button>` : ''}
           <button class="btn-ghost" data-act="toggle">${a.enabled ? '⏸ 禁用该账号' : '▶ 启用该账号'}</button>
           <button class="btn-danger" data-act="del">🗑 删除账号与环境</button>
         </div>`,
@@ -891,6 +892,7 @@ const Accounts = {
             else if (act === 'sync') Accounts.syncBrowser(id);
             else if (act === 'closewin') Accounts.closeBrowser(id);
             else if (act === 'lock') Dashboard.switchAccount(isActive ? '' : id);
+            else if (act === 'logout') Accounts.logoutAccount(id);
             else if (act === 'toggle') Accounts.toggle(id, !a.enabled);
             else if (act === 'del') Accounts.del(id, a.email || a.label);
           };
@@ -1141,6 +1143,48 @@ const Accounts = {
         setTimeout(() => inp.focus(), 80);
       },
     });
+  },
+
+  async logoutAccount(id) {
+    const acc = State.accounts.find(a => a.id === id);
+    const lbl = (acc && (acc.email || acc.label)) || id;
+    if (!await confirmDialog(
+      `确定将「${lbl}」一键退出登录并转为「待登录」？\n\n将关闭该号独立窗口并清除本地会话 Cookie，但会完整保留邮箱、密码、2FA、接码链接、独立指纹与代理配置；需要时可随时一键重新登录。`,
+      { title: '一键退出登录（转为待登录）' }
+    )) return;
+    try {
+      const r = await api(`/admin/accounts/${encodeURIComponent(id)}/logout`, { method: 'POST' });
+      toast('✓ ' + (r.message || '已退出登录并转为待登录'), 'ok');
+      reloadActiveViews();
+    } catch (e) {
+      toast('退出失败：' + e.message, 'bad');
+    }
+  },
+
+  async batchLogout() {
+    const ids = Array.from(this.selectedIds);
+    if (!ids.length) return toast('请先勾选至少一个账号', 'warn');
+    const loggedIds = ids.filter(id => {
+      const a = State.accounts.find(x => x.id === id);
+      return a && !a.pending;
+    });
+    if (!loggedIds.length) return toast('勾选的账号均已是待登录状态', 'warn');
+    if (!await confirmDialog(
+      `确定将选中的 ${loggedIds.length} 个已登录账号一键退出并转为「待登录」？\n\n会保留全部卡密凭据、独立指纹与代理，避免多号同时在线风险。`,
+      { title: '批量退出登录' }
+    )) return;
+    try {
+      const r = await api('/admin/accounts/batch/action', {
+        method: 'POST',
+        body: JSON.stringify({ account_ids: loggedIds, action: 'logout' }),
+      });
+      this.selectedIds.clear();
+      this.batchMode = false;
+      toast(`✓ 已将 ${r.affected ?? loggedIds.length} 个账号退出为待登录`, 'ok');
+      this.load();
+    } catch (e) {
+      toast('批量退出失败：' + e.message, 'bad');
+    }
   },
 
   async batchClearCooldown() {

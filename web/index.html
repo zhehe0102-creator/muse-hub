@@ -438,6 +438,7 @@
         </div>
         <div class="flex items-center gap-2" style="flex-wrap:wrap">
           <button class="btn-primary btn-xs" onclick="Accounts.batchAutoLoginSelected()">🤖 批量自动登录</button>
+          <button class="btn-ghost btn-xs" onclick="Accounts.batchLogout()" title="将勾选的已登录账号一键退出成待登录，保留凭据/指纹/代理，避免多号同时在线风控">🚪 批量退出登录</button>
           <button class="btn-ghost btn-xs" onclick="Accounts.batchCheckQuota()">📊 批量查额度</button>
           <button class="btn-primary btn-xs" onclick="Accounts.openSharedProxyModal(Array.from(Accounts.selectedIds))">🌐 共用同一代理</button>
           <button class="btn-ghost btn-xs" onclick="Accounts.batchAssignProxies()">🔀 1对1 绑代理</button>

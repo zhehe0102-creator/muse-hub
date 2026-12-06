@@ -68,6 +68,7 @@ export function rowToAccount(row) {
     fail_streak: Number(ext.fail_streak || 0),
     events: Array.isArray(ext.events) ? ext.events : [],
     tags: Array.isArray(ext.tags) ? ext.tags : [],
+    logged_out_at: ext.logged_out_at ?? null,
     ok: okVal,
     note: row.note || "",
     created_at: row.created_at || 0,
@@ -308,6 +309,7 @@ export async function saveAccount(db, acc) {
           fail_streak: Number(acc.fail_streak || 0),
           events: Array.isArray(acc.events) ? acc.events.slice(0, 15) : [],
           tags: Array.isArray(acc.tags) ? acc.tags : [],
+          logged_out_at: acc.logged_out_at ?? null,
         },
       }),
     )
@@ -534,7 +536,25 @@ export async function mergeSyncSnapshot(db, remoteAccounts, remoteDeleted) {
       changed = true;
     }
 
-    if (cookieFreshness(rAcc) > cookieFreshness(local)) {
+    const lFresh = cookieFreshness(local);
+    const rFresh = cookieFreshness(rAcc);
+    const lOut = Number(local.logged_out_at || 0);
+    const rOut = Number(rAcc.logged_out_at || 0);
+
+    if (rOut > lOut && rOut >= lFresh && rOut >= rFresh) {
+      local.cookies = {};
+      local.cookies_exp = {};
+      local.expires_at = null;
+      local.expiry_anchor = null;
+      local.synced_at = null;
+      local.last_keepalive = null;
+      local.first_login_at = null;
+      local.ok = null;
+      local.session_meta = {};
+      local.logged_out_at = rOut;
+      if (rAcc.note) local.note = rAcc.note;
+      changed = true;
+    } else if (rFresh > lFresh && rFresh > Math.max(lOut, rOut)) {
       for (const ck of [
         "cookies", "cookies_exp", "expires_at", "expiry_anchor",
         "synced_at", "last_keepalive", "checked_at", "session_meta",
@@ -542,6 +562,7 @@ export async function mergeSyncSnapshot(db, remoteAccounts, remoteDeleted) {
       ]) {
         if (ck in rAcc) local[ck] = rAcc[ck];
       }
+      local.logged_out_at = null;
       changed = true;
     }
 

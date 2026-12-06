@@ -4136,6 +4136,36 @@ def del_account(aid: str, clean_profile: bool = True, _=Depends(auth)):
     return {"deleted": True, "id": aid}
 
 
+def _logout_single_account(aid: str) -> dict:
+    with ACCOUNT_POOL.cond:
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "该账号当前正在执行 API 任务，请稍后再退出")
+        _PROXY_TEST_RECEIPTS.pop(aid, None)
+        engine._last_http_renew.pop(aid, None)
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "账号不存在")
+    prof_res = profiles.clear_profile_session(aid)
+    updated = store.logout_account(aid)
+    if not updated:
+        raise HTTPException(404, "账号不存在")
+    return {
+        "ok": True,
+        "id": aid,
+        "was_open": prof_res.get("was_open", False),
+        "account": store.public_account(updated),
+        "message": "已退出登录并转为待登录（凭据、指纹与代理配置已保留）",
+    }
+
+
+@app.post("/admin/accounts/{aid}/logout")
+def logout_account_endpoint(aid: str, _=Depends(auth)):
+    """一键退出账号登录态并转为待登录状态，降低多号同时在线风控风险。"""
+    res = _logout_single_account(aid)
+    _schedule_auto_sync()
+    return res
+
+
 @app.post("/admin/accounts/{aid}/test")
 async def test_account(aid: str, _=Depends(auth)):
     """真实打开 muse.ai 验证该账号 cookie 是否仍可登录。"""
@@ -4811,6 +4841,18 @@ def batch_accounts_action(payload: dict = Body(default={}), _=Depends(auth)):
         if action == "delete":
             profiles.close_account_browser(aid)
             if store.delete_account(aid):
+                affected += 1
+            continue
+        if action == "logout":
+            with ACCOUNT_POOL.cond:
+                if aid in ACCOUNT_POOL.busy_accounts:
+                    continue
+                _PROXY_TEST_RECEIPTS.pop(aid, None)
+                engine._last_http_renew.pop(aid, None)
+            if not (store.get_account(aid) or {}).get("cookies"):
+                continue
+            profiles.clear_profile_session(aid)
+            if store.logout_account(aid):
                 affected += 1
             continue
         acc = store.get_account(aid)

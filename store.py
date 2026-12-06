@@ -20,7 +20,10 @@ from proxy import public_proxy
 log = logging.getLogger("muse2api")
 _LOCK = threading.RLock()
 _MAX_FINISHED_TASKS = 500
-_NULLABLE_ACCOUNT_FIELDS = frozenset({"ok", "expires_at", "first_login_at", "synced_at", "expiry_anchor"})
+_NULLABLE_ACCOUNT_FIELDS = frozenset({
+    "ok", "expires_at", "first_login_at", "synced_at", "expiry_anchor",
+    "last_keepalive", "logged_out_at",
+})
 _DAILY_SNAP_RE = re.compile(r"^accounts-\d{8}\.json$")
 
 
@@ -58,7 +61,7 @@ def _normalize_account_numbers(acc: dict):
         return
     for key in (
         "expires_at", "expiry_anchor", "synced_at", "last_keepalive",
-        "checked_at", "updated_at", "created_at", "first_login_at",
+        "checked_at", "updated_at", "created_at", "first_login_at", "logged_out_at",
     ):
         if key in acc and acc[key] is not None:
             v = _safe_int(acc[key], 0)
@@ -1254,6 +1257,7 @@ class Store:
                     if "cookies" in kw and a.get("cookies") and not a.get("first_login_at"):
                         a["first_login_at"] = int(time.time())
                     if "cookies" in kw and isinstance(kw["cookies"], dict) and kw["cookies"].get("hatch_sess"):
+                        a["logged_out_at"] = None
                         ar = a.get("auto_relogin")
                         if isinstance(ar, dict) and (ar.get("fail_count") or ar.get("cooldown_until")):
                             ar = dict(ar)
@@ -1261,6 +1265,35 @@ class Store:
                             ar["cooldown_until"] = 0
                             a["auto_relogin"] = ar
                     a["updated_at"] = int(time.time())
+                    self._save_accounts_locked()
+                    return a
+        return None
+
+    def logout_account(self, aid: str, note: str = "") -> dict | None:
+        """一键退出已登录账号并转为待登录状态（保留邮箱/密码/2FA/接码链接/指纹/代理/标签/备注）。"""
+        with _LOCK:
+            self._reload_if_changed()
+            now_ts = int(time.time())
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a["cookies"] = {}
+                    a["cookies_exp"] = {}
+                    a["expires_at"] = None
+                    a["expiry_anchor"] = None
+                    a["synced_at"] = None
+                    a["last_keepalive"] = None
+                    a["first_login_at"] = None
+                    a["ok"] = None
+                    a["session_meta"] = {}
+                    a["logged_out_at"] = now_ts
+                    a["note"] = (note or "已手动退出登录，转为待登录")[:300]
+                    a["updated_at"] = now_ts
+                    evs = list(a.get("events") or [])
+                    evs.insert(0, {"ts": now_ts, "kind": "logout", "text": "已一键退出登录，转为待登录（保留凭据/指纹/代理）"})
+                    a["events"] = evs[:15]
+                    if self.settings.get("active_account_id") == aid:
+                        self.settings["active_account_id"] = None
+                        self._save_settings_locked()
                     self._save_accounts_locked()
                     return a
         return None
@@ -1411,12 +1444,36 @@ class Store:
                     local["quota"] = r_acc["quota"]
                     changed = True
 
-                if self._cookie_freshness(r_acc) > self._cookie_freshness(local):
+                l_fresh = self._cookie_freshness(local)
+                r_fresh = self._cookie_freshness(r_acc)
+                l_out = _safe_int(local.get("logged_out_at"), 0)
+                r_out = _safe_int(r_acc.get("logged_out_at"), 0)
+
+                # 若远端执行了比本地会话更新的「退出登录」，同步清空本地会话防止旧 Cookie 复活
+                if r_out > l_out and r_out >= l_fresh and r_out >= r_fresh:
+                    local["cookies"] = {}
+                    local["cookies_exp"] = {}
+                    local["expires_at"] = None
+                    local["expiry_anchor"] = None
+                    local["synced_at"] = None
+                    local["last_keepalive"] = None
+                    local["first_login_at"] = None
+                    local["ok"] = None
+                    local["session_meta"] = {}
+                    local["logged_out_at"] = r_out
+                    if r_acc.get("note"):
+                        local["note"] = r_acc["note"]
+                    if self.settings.get("active_account_id") == local.get("id"):
+                        self.settings["active_account_id"] = None
+                        self._save_settings_locked()
+                    changed = True
+                elif r_fresh > l_fresh and r_fresh > max(l_out, r_out):
                     for ck in ("cookies", "cookies_exp", "expires_at", "expiry_anchor",
                                "synced_at", "last_keepalive", "checked_at", "session_meta",
                                "ok", "note"):
                         if ck in r_acc:
                             local[ck] = r_acc[ck]
+                    local["logged_out_at"] = None
                     changed = True
 
                 if changed:

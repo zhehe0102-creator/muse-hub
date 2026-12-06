@@ -1137,7 +1137,7 @@ class BrowserProfileManager:
             "message": "已同步独立浏览器最新 Cookie 到账号池",
         }
 
-    def close_account_browser(self, aid: str) -> dict:
+    def close_account_browser(self, aid: str, sync_cookies: bool = True) -> dict:
         with self._lock:
             self._prune_dead_browsers()
             sess = self._browsers.pop(aid, None)
@@ -1145,29 +1145,70 @@ class BrowserProfileManager:
             return {"ok": True, "was_open": False}
         sess.stop_event.set()
         synced = False
-        try:
-            cdp = _connect_page_cdp(sess.cdp_port, proc=sess.proc, timeout=1.5)
+        if sync_cookies:
             try:
-                cdp.send("Network.enable")
-                cookies, exps = _read_muse_cookies(cdp, self.cfg.site_url)
-                if cookies.get("hatch_sess"):
-                    acc = self.store.get_account(aid) or {}
-                    merged = dict(acc.get("cookies") or {})
-                    merged.update(cookies)
-                    merged_exp = dict(acc.get("cookies_exp") or {})
-                    merged_exp.update(_filter_synthetic_exps(cookies, exps, sess.injected_fake_exps))
-                    self.store.update_account(aid, cookies=merged, cookies_exp=merged_exp, synced_at=int(time.time()))
-                    synced = True
-            finally:
-                cdp.close()
-        except Exception:  # noqa: BLE001
-            pass
+                cdp = _connect_page_cdp(sess.cdp_port, proc=sess.proc, timeout=1.5)
+                try:
+                    cdp.send("Network.enable")
+                    cookies, exps = _read_muse_cookies(cdp, self.cfg.site_url)
+                    if cookies.get("hatch_sess"):
+                        acc = self.store.get_account(aid) or {}
+                        merged = dict(acc.get("cookies") or {})
+                        merged.update(cookies)
+                        merged_exp = dict(acc.get("cookies_exp") or {})
+                        merged_exp.update(_filter_synthetic_exps(cookies, exps, sess.injected_fake_exps))
+                        self.store.update_account(aid, cookies=merged, cookies_exp=merged_exp, synced_at=int(time.time()))
+                        synced = True
+                finally:
+                    cdp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            # 退出登录场景：先清掉窗口内浏览器 Cookie 再关闭，不回写任何会话
+            try:
+                cdp = _connect_page_cdp(sess.cdp_port, proc=sess.proc, timeout=1.5)
+                try:
+                    cdp.send("Network.enable")
+                    cdp.send("Network.clearBrowserCookies", timeout=3)
+                finally:
+                    cdp.close()
+            except Exception:  # noqa: BLE001
+                pass
         _reap_process(sess.proc, sess.log_fp, sess.relay)
         _clear_profile_pid(sess.profile_dir)
         _invalidate_dir_size(sess.profile_dir)
         if synced:
             self._notify_changed()
         return {"ok": True, "was_open": True, "synced": synced}
+
+    def clear_profile_session(self, aid: str) -> dict:
+        """退出该账号会话：关闭独立窗口（不回写 Cookie）并清除本地 Profile 中的 Cookie/Session 文件，保留指纹与环境配置。"""
+        closed = self.close_account_browser(aid, sync_cookies=False)
+        profile_dir = self.store.account_profile_dir(aid)
+        default_dir = os.path.join(profile_dir, "Default")
+        removed_files = 0
+        if os.path.isdir(default_dir):
+            targets = (
+                "Cookies",
+                "Cookies-journal",
+                os.path.join("Network", "Cookies"),
+                os.path.join("Network", "Cookies-journal"),
+                "Session Storage",
+                "Sessions",
+            )
+            for rel in targets:
+                p = os.path.join(default_dir, rel)
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                    removed_files += 1
+                elif os.path.isfile(p):
+                    try:
+                        os.unlink(p)
+                        removed_files += 1
+                    except OSError:
+                        pass
+            _invalidate_dir_size(profile_dir)
+        return {"was_open": bool(closed.get("was_open")), "removed_session_items": removed_files}
 
     def close_all_open_browsers(self) -> dict:
         """优雅关闭全部已打开的账号独立 Chrome 窗口（关闭前自动同步 Cookie）。"""

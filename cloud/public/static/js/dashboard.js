@@ -880,6 +880,7 @@ const Dashboard = {
             ${r.auto_relogin_eligible
               ? `<button type="button" class="btn-primary btn-xs" ${r.is_open ? 'disabled title="独立窗口打开中，无法后台无头续登"' : ''} onclick="Dashboard.runAutoRelogin(${escJsAttr(r.id)})">无头续登</button>`
               : `<button type="button" class="btn-ghost btn-xs" onclick="Accounts.reloginQuick(${escJsAttr(r.id)})">手动重登</button>`}
+            <button type="button" class="btn-ghost btn-xs" onclick="Accounts.logoutAccount(${escJsAttr(r.id)})" title="一键退出登录转为待登录">退出</button>
           </div>
         </td>
       </tr>`;

@@ -678,6 +678,20 @@ export async function onRequest(context) {
         if (t) acc.tags = [...new Set([...(acc.tags || []), t])].slice(0, 12);
       } else if (action === "clear_tags") {
         acc.tags = [];
+      } else if (action === "logout") {
+        if (!acc.cookies || !Object.keys(acc.cookies).length) continue;
+        acc.cookies = {};
+        acc.cookies_exp = {};
+        acc.expires_at = null;
+        acc.expiry_anchor = null;
+        acc.synced_at = null;
+        acc.last_keepalive = null;
+        acc.first_login_at = null;
+        acc.ok = null;
+        acc.session_meta = {};
+        acc.logged_out_at = now;
+        acc.note = "已手动退出登录，转为待登录";
+        acc.events = [{ ts: now, kind: "logout", text: "已一键退出登录，转为待登录（保留凭据/指纹/代理）" }, ...(acc.events || [])].slice(0, 15);
       } else {
         return errResp("该批量操作（如自动登录/查额度）请在完整服务端节点或本机客户端执行", 400);
       }
@@ -692,6 +706,32 @@ export async function onRequest(context) {
   if (segs[0] === "accounts" && segs.length >= 2) {
     const aid = segs[1];
     const sub = segs.slice(2).join("/");
+
+    if (method === "POST" && sub === "logout") {
+      const acc = await getAccountById(db, aid);
+      if (!acc) return errResp("账号不存在", 404);
+      const now = Math.floor(Date.now() / 1000);
+      acc.cookies = {};
+      acc.cookies_exp = {};
+      acc.expires_at = null;
+      acc.expiry_anchor = null;
+      acc.synced_at = null;
+      acc.last_keepalive = null;
+      acc.first_login_at = null;
+      acc.ok = null;
+      acc.session_meta = {};
+      acc.logged_out_at = now;
+      acc.note = "已手动退出登录，转为待登录";
+      acc.updated_at = now;
+      acc.events = [{ ts: now, kind: "logout", text: "已一键退出登录，转为待登录（保留凭据/指纹/代理）" }, ...(acc.events || [])].slice(0, 15);
+      await saveAccount(db, acc);
+      return jsonResp({
+        ok: true,
+        id: aid,
+        account: publicAccount(acc),
+        message: "已退出登录并转为待登录（凭据、指纹与代理配置已保留）",
+      });
+    }
 
     if (method === "GET" && sub === "credentials") {
       const acc = await getAccountById(db, aid);
