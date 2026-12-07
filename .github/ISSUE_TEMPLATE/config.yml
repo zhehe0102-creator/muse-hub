@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 📖 阅读系统架构说明 (ARCHITECTURE.md)
+    url: https://github.com/zhehe0102-creator/muse-hub/blob/main/ARCHITECTURE.md
+    about: 查看前后端模块化职责、路由分布与扩展方式
+  - name: 📱 多端客户端指南 (clients/README.md)
+    url: https://github.com/zhehe0102-creator/muse-hub/blob/main/clients/README.md
+    about: 查看 Windows / iPad 11 英寸横竖屏 / Android 平板安装与构建文档

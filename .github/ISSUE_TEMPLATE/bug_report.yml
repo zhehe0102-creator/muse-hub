@@ -1,0 +1,37 @@
+name: 🐛 问题反馈 (Bug Report)
+description: 反馈软件异常、界面显示重叠、生成中断或跨端兼容问题
+title: "[Bug] "
+labels: [ "bug" ]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行终端与形态
+      options:
+        - macOS 桌面客户端 (Muse Hub.app)
+        - Windows 原生桌面版 (Edge WebView2)
+        - iPad 11 英寸（横屏 1194×834）
+        - iPad 11 英寸（竖屏 834×1194）
+        - Android 平板（原生 App / PWA）
+        - Linux 云服务器 + 浏览器 / Cloudflare Pages
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: 1. 打开无限画布...\n2. 点击...\n3. 出现...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望表现与实际结果
+      placeholder: 描述你期望的效果，以及实际看到的现象（可附脱敏截图）
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志片段（可选，请务必隐藏邮箱、Cookie、密钥与服务器 IP）
+      render: shell

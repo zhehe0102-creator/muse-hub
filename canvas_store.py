@@ -145,11 +145,15 @@ class CanvasStore:
             vp = payload.get("viewport")
             if isinstance(vp, dict):
                 try:
-                    b["viewport"] = {
-                        "x": float(vp.get("x", 0)),
-                        "y": float(vp.get("y", 0)),
-                        "zoom": max(0.2, min(2.5, float(vp.get("zoom", 1.0)))),
-                    }
+                    vx = float(vp.get("x", 0))
+                    vy = float(vp.get("y", 0))
+                    vz = float(vp.get("zoom", 1.0))
+                    if vx == vx and abs(vx) < 1e7 and vy == vy and abs(vy) < 1e7 and vz == vz:
+                        b["viewport"] = {
+                            "x": vx,
+                            "y": vy,
+                            "zoom": max(0.2, min(2.5, vz)),
+                        }
                 except (TypeError, ValueError):
                     pass
             if isinstance(payload.get("nodes"), list):
@@ -157,7 +161,7 @@ class CanvasStore:
             if isinstance(payload.get("edges"), list):
                 b["edges"] = [e for e in payload["edges"][:_MAX_EDGES_PER_CANVAS] if isinstance(e, dict)]
             b["updated_at"] = now
-            encoded = json.dumps(b, ensure_ascii=False).encode("utf-8")
+            encoded = json.dumps(b, ensure_ascii=False, allow_nan=False).encode("utf-8")
             if len(encoded) > _MAX_CANVAS_BYTES:
                 raise ValueError("单个画布数据超过 1 MB 上限，请清理冗余节点或拆分新画布")
             self._boards[clean_cid] = b

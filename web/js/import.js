@@ -462,9 +462,7 @@ user2@example.com----密码：MyPass123----2FA密钥：ABCD1234EFGH5678----2FA�
             <li>登录 muse.ai，在扩展弹窗填入当前地址与 API Key，点一键导入</li>
           </ol>
         </div>
-        <a href="/admin/extension" download>
-          <button class="btn-primary" style="width:100%">下载扩展 (.zip)</button>
-        </a>`,
+        <a class="btn-primary" href="/admin/extension" download style="display:block;width:100%;text-align:center;text-decoration:none">下载扩展 (.zip)</a>`,
       footer: '<button class="btn-ghost" data-close>关闭</button>',
       onMount(ov, closeFn) {
         ov.querySelector('[data-close]').onclick = closeFn;
@@ -589,7 +587,7 @@ user2@example.com----密码：MyPass123----2FA密钥：ABCD1234EFGH5678----2FA�
       html += '<div class="preview-list">' + r.added.map(a => `
         <div class="preview-item">
           <div class="preview-head">
-            <span class="preview-label">${esc(a.label) || a.id}</span>
+            <span class="preview-label">${esc(a.label || a.id)}</span>
             <span class="badge ${a.pending ? 'info' : (a.missing?.length ? 'warn' : 'ok')}">
               ${a.pending ? '待登录（已建档）' : (a.missing?.length ? '缺少 hatch_sess' : `${a.cookie_count} 个 cookie`)}
             </span>

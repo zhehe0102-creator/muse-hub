@@ -412,6 +412,45 @@ const Dashboard = {
     this.renderParentChip(mode);
   },
 
+  fillChatPreset(text) {
+    const inp = $('pgChatInput');
+    if (!inp) return;
+    inp.value = text;
+    inp.focus();
+  },
+
+  async testGatewayPing() {
+    const btn = $('gwPingBtn');
+    const badge = $('gwPingResult');
+    if (btn) { btn.disabled = true; btn.textContent = '测通中…'; }
+    const t0 = performance.now();
+    try {
+      const key = ($('gwApiKey')?.value || (typeof State !== 'undefined' && State.key) || '').trim();
+      const headers = {};
+      if (key) headers['Authorization'] = 'Bearer ' + key;
+      const r = await fetch('/v1/models', { headers, cache: 'no-store' });
+      const ms = Math.round(performance.now() - t0);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      const cnt = Array.isArray(d.data) ? d.data.length : 0;
+      if (badge) {
+        badge.hidden = false;
+        badge.className = 'badge ok';
+        badge.textContent = `✓ 通畅 ${ms}ms · ${cnt} 模型`;
+      }
+      toast(`✓ OpenAI 网关连通正常（${ms}ms，可用模型 ${cnt} 个）`, 'ok');
+    } catch (e) {
+      if (badge) {
+        badge.hidden = false;
+        badge.className = 'badge bad';
+        badge.textContent = `✕ 异常 (${e.message})`;
+      }
+      toast('网关连通性检测失败：' + e.message, 'bad');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '⚡ 一键测通'; }
+    }
+  },
+
   renderParentChip(mode) {
     const el = $(mode === 'video' ? 'pgVidParentChip' : 'pgImgParentChip');
     if (!el) return;
@@ -1304,22 +1343,58 @@ const Dashboard = {
 };
 
 document.addEventListener('DOMContentLoaded', () => {
+  const PG_PREFS_KEY = 'muse_pg_prefs_v1';
+  const loadPgPrefs = () => {
+    try { return JSON.parse(localStorage.getItem(PG_PREFS_KEY) || '{}') || {}; } catch (_) { return {}; }
+  };
+  const savePgPrefs = () => {
+    try {
+      localStorage.setItem(PG_PREFS_KEY, JSON.stringify({
+        snippetLang: Dashboard.snippetLang,
+        pgMode: Dashboard.pgMode,
+        imgRatio: $('pgImgRatio')?.value || '',
+        vidEditMode: $('pgVidEditMode')?.value || 'extend_last_frame',
+        vidRatio: $('pgVidRatio')?.value || '',
+        vidDur: $('pgVidDur')?.value || '',
+        vidAutoConcat: Boolean($('pgVidAutoConcat')?.checked),
+      }));
+    } catch (_) {}
+  };
+  const saved = loadPgPrefs();
+  if (saved.imgRatio !== undefined && $('pgImgRatio')) $('pgImgRatio').value = saved.imgRatio;
+  if (saved.vidEditMode && $('pgVidEditMode')) $('pgVidEditMode').value = saved.vidEditMode;
+  if (saved.vidRatio !== undefined && $('pgVidRatio')) $('pgVidRatio').value = saved.vidRatio;
+  if (saved.vidDur !== undefined && $('pgVidDur')) $('pgVidDur').value = saved.vidDur;
+  if ($('pgVidAutoConcat')) $('pgVidAutoConcat').checked = Boolean(saved.vidAutoConcat);
+  ['pgImgRatio', 'pgVidEditMode', 'pgVidRatio', 'pgVidDur', 'pgVidAutoConcat'].forEach(id => {
+    $(id)?.addEventListener('change', savePgPrefs);
+  });
+
   const seg = $('apiSnippetSeg');
   if (seg) {
+    if (saved.snippetLang) {
+      Dashboard.snippetLang = saved.snippetLang;
+      $$('button[data-lang]', seg).forEach(b => b.classList.toggle('on', b.dataset.lang === saved.snippetLang));
+    }
     seg.onclick = (e) => {
       const btn = e.target.closest('button[data-lang]');
       if (!btn) return;
       Dashboard.snippetLang = btn.dataset.lang;
       $$('button[data-lang]', seg).forEach(b => b.classList.toggle('on', b === btn));
+      savePgPrefs();
       Dashboard.renderSnippet();
     };
   }
   const pgSeg = $('pgModeSeg');
   if (pgSeg) {
+    if (saved.pgMode && ['chat', 'image', 'video'].includes(saved.pgMode)) {
+      Dashboard.setPgMode(saved.pgMode);
+    }
     pgSeg.onclick = (e) => {
       const btn = e.target.closest('button[data-mode]');
       if (!btn) return;
       Dashboard.setPgMode(btn.dataset.mode);
+      savePgPrefs();
     };
   }
   const chatInput = $('pgChatInput');

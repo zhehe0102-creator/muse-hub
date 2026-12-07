@@ -1,0 +1,19 @@
+name: MuseHubIPad
+options:
+  bundleIdPrefix: com.musehub
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  MuseHubIPad:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: MuseHubIPadApp.swift
+    settings:
+      base:
+        INFOPLIST_FILE: Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.musehub.ipad
+        TARGETED_DEVICE_FAMILY: "2"
+        SUPPORTS_MACCATALYST: NO
+        SWIFT_VERSION: "5.9"

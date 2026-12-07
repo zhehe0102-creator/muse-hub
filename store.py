@@ -238,10 +238,17 @@ def _quota_routing_key(acc: dict) -> tuple:
         wp_num = float(wp) if wp is not None else None
     except (TypeError, ValueError):
         wp_num = None
-    extra_text = str(q.get("extra_remaining") or q.get("extra_text") or "")
+    extra_text = str(
+        q.get("extra_remaining")
+        or q.get("extra_left")
+        or q.get("extra_left_text")
+        or q.get("extra_remaining_text")
+        or q.get("extra_text")
+        or ""
+    )
     extra_pct = q.get("extra_used_pct")
     has_extra = _has_positive_extra_quota(extra_text, extra_pct)
-    reset_days = _quota_days_to_reset(str(q.get("weekly_reset") or q.get("reset_text") or ""))
+    reset_days = _quota_days_to_reset(str(q.get("weekly_reset") or q.get("weekly_reset_text") or q.get("reset_text") or ""))
     last_used = float(acc.get("last_used") or 0.0)
     use_cnt = int(acc.get("use_count") or 0)
     if wp_num is not None:
@@ -1273,6 +1280,77 @@ class Store:
                     return a
             return None
 
+    def merge_quota(
+        self,
+        aid: str,
+        patch: dict,
+        *,
+        source: str = "http_action",
+        protect_fresh_sec: int = 0,
+        require_cookies: bool = False,
+    ) -> tuple[bool, dict | None]:
+        """原子合并账号额度（统一规范字段 + 防陈旧被动上报倒退覆盖 + 防并发丢更新）。"""
+        now_ts = int(time.time())
+        with _LOCK:
+            acc = next((a for a in self.accounts if a.get("id") == aid), None)
+            if not acc:
+                return False, None
+            if require_cookies and not acc.get("cookies"):
+                return False, dict(acc.get("quota") or {})
+            q_old = dict(acc.get("quota") or {})
+            old_checked = int(q_old.get("checked_at") or 0)
+            old_source = str(q_old.get("source") or "")
+            old_pct = q_old.get("weekly_used_pct")
+
+            # 防陈旧被动 DOM 覆盖刚通过精准 http_action/cdp 查到的更新值
+            if (
+                source == "passive_dom"
+                and protect_fresh_sec > 0
+                and old_source in ("http_action", "cdp", "browser")
+                and old_checked > 0
+                and (now_ts - old_checked) < protect_fresh_sec
+                and old_pct is not None
+                and patch.get("weekly_used_pct") is not None
+            ):
+                new_reset = str(patch.get("weekly_reset") or "").strip()
+                old_reset = str(q_old.get("weekly_reset") or "").strip()
+                same_cycle = (not new_reset) or (not old_reset) or (new_reset == old_reset)
+                if same_cycle and float(patch["weekly_used_pct"]) < float(old_pct):
+                    return False, q_old
+
+            merged = dict(q_old)
+            changed = False
+            for k, v in patch.items():
+                if v is None or v == "":
+                    continue
+                if merged.get(k) != v:
+                    changed = True
+                merged[k] = v
+            if merged.get("weekly_used_pct") is None:
+                return False, q_old
+            if not changed and q_old.get("found"):
+                return False, q_old
+
+            merged["found"] = True
+            merged["source"] = source
+            merged["checked_at"] = max(now_ts, old_checked)
+            # 重建一致的 raw 摘要，避免保留过期的旧 raw/quota_status
+            raw_parts = []
+            if merged.get("plan"):
+                raw_parts.append(str(merged["plan"]))
+            if merged.get("weekly_used_pct") is not None:
+                raw_parts.append(f"{merged['weekly_used_pct']}% used")
+            if merged.get("weekly_reset"):
+                raw_parts.append(f"resets {merged['weekly_reset']}")
+            extra_lbl = merged.get("extra_remaining") or merged.get("extra_left")
+            if extra_lbl:
+                raw_parts.append(str(extra_lbl))
+            if raw_parts:
+                merged["raw"] = " | ".join(raw_parts)
+            acc["quota"] = merged
+            self._save_accounts_locked()
+            return True, dict(merged)
+
     def update_account(self, aid: str, **kw) -> dict | None:
         """更新标签 / 启用状态 / cookies / 有效期等；值为 None 的字段跳过。
 
@@ -1409,6 +1487,7 @@ class Store:
                 1 if any(q.get(f) is not None for f in ("weekly_used_pct", "used_pct", "extra_remaining", "plan")) else 0,
             )
         with _LOCK:
+            self._load_accounts_locked() if (self._file_mtime(self.cfg.accounts_file) and self._file_mtime(self.cfg.accounts_file) != self._accounts_mtime) else None
             local_deleted = dict(self.settings.get("deleted_accounts") or {})
             merged_deleted = dict(local_deleted)
             for k, ts in (remote_deleted or {}).items():

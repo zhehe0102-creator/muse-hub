@@ -15,12 +15,15 @@ const PromptStudio = {
   _drawerWidthKey: 'muse_ps_drawer_w',
   _wasOpenKey: 'muse_ps_was_open',
   _favStoreKey: 'muse_ps_fav_prompts_v1',
+  _pinnedParamsKey: 'muse_ps_pinned_params_v1',
+  _pinEnabledKey: 'muse_ps_pin_params_enabled',
   _shortcutBound: false,
   _scrollBound: false,
 
   modes: [],
   providers: [],
   defaults: {},
+  defaultParams: null,
   presets: [],
 
   sessions: [],
@@ -113,19 +116,25 @@ const PromptStudio = {
       const startX = e.clientX;
       const startW = drawer.getBoundingClientRect().width;
       const onMove = (ev) => {
-        const nextW = Math.round(Math.max(360, Math.min(window.innerWidth - 360, startW + (startX - ev.clientX))));
+        const maxW = Math.max(360, window.innerWidth - 280);
+        const minW = Math.min(360, maxW);
+        const nextW = Math.round(Math.max(minW, Math.min(maxW, startW + (startX - ev.clientX))));
         drawer.style.width = `${nextW}px`;
         this._syncCanvasOffset();
       };
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('blur', onUp);
         const w = Math.round(drawer.getBoundingClientRect().width);
         localStorage.setItem(this._drawerWidthKey, String(w));
         this._syncCanvasOffset();
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+      window.addEventListener('blur', onUp);
     });
   },
 
@@ -177,20 +186,21 @@ const PromptStudio = {
     const hasVid = selReady.some(n => n.kind === 'video');
     const hasImg = selReady.some(n => n.kind === 'image');
 
+    const anchorTxt = ctx.anchor_count ? ` · <b style="color:#b45309">📌 ${ctx.anchor_count}锚点锁图</b>` : '';
     if (banner) {
       if (selReady.length === 1 && hasVid) {
         const v = selReady[0];
         const modeTxt = ctx.edit_mode === 'extend_last_frame' ? '⏭ 尾帧续拍（自动拼成长视频）' : '✏️ 原视频直改';
-        banner.innerHTML = `<span class="ps-ctx-dot is-vid"></span><span>已联动视频「${esc((v.prompt || v.filename).slice(0, 14))}」· <b>${modeTxt}</b></span>`;
+        banner.innerHTML = `<span class="ps-ctx-dot is-vid"></span><span>已联动视频「${esc((v.prompt || v.filename).slice(0, 14))}」· <b>${modeTxt}</b>${anchorTxt}</span>`;
       } else if (selReady.length === 1 && hasImg) {
         const im = selReady[0];
-        banner.innerHTML = `<span class="ps-ctx-dot is-img"></span><span>已联动图片「${esc((im.prompt || im.filename).slice(0, 14))}」· ${ctx.kind === 'video' ? '🎬 图生视频' : '✏️ 改图参考'}</span>`;
+        banner.innerHTML = `<span class="ps-ctx-dot is-img"></span><span>已联动图片「${esc((im.prompt || im.filename).slice(0, 14))}」· ${ctx.kind === 'video' ? '🎬 图生视频' : '✏️ 改图参考'}${anchorTxt}</span>`;
       } else if (selReady.length > 1) {
-        banner.innerHTML = `<span class="ps-ctx-dot is-img"></span><span>已联动 <b>${selReady.length} 个画布素材</b> · 多素材融合模式</span>`;
+        banner.innerHTML = `<span class="ps-ctx-dot is-img"></span><span>已联动 <b>${selReady.length} 个画布素材</b> · ${ctx.edit_mode === 'start_end_frame' ? '🎯 首尾帧过渡' : '多素材融合'}${anchorTxt}</span>`;
       } else {
         const kTxt = ctx.kind === 'video' ? `🎬 全新视频` : `🎨 全新生图`;
         const meta = [ctx.aspect_ratio || '默认比例', ctx.kind === 'video' && ctx.duration ? `${ctx.duration}s` : ''].filter(Boolean).join(' · ');
-        banner.innerHTML = `<span class="ps-ctx-dot"></span><span>画布同步：${kTxt}（${esc(meta)}）</span>`;
+        banner.innerHTML = `<span class="ps-ctx-dot"></span><span>画布同步：${kTxt}（${esc(meta)}）${anchorTxt}</span>`;
       }
     }
 
@@ -244,6 +254,7 @@ const PromptStudio = {
     if (p) p.hidden = !this.paramsOpen;
     const btn = $('psParamsBtn');
     if (btn) btn.classList.toggle('on', this.paramsOpen);
+    this._renderParamSummaryPill(this._getCurrentParams());
   },
 
   toggleFavPanel() {
@@ -273,21 +284,70 @@ const PromptStudio = {
     }
   },
 
+  _isParamsPinned() {
+    return localStorage.getItem(this._pinEnabledKey) !== '0';
+  },
+
+  _loadPinnedParams() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(this._pinnedParamsKey) || 'null');
+      return (raw && typeof raw === 'object') ? raw : null;
+    } catch (_) {
+      return null;
+    }
+  },
+
+  _savePinnedParams(paramsObj) {
+    try {
+      if (paramsObj && typeof paramsObj === 'object') {
+        localStorage.setItem(this._pinnedParamsKey, JSON.stringify(paramsObj));
+      }
+    } catch (_) {}
+  },
+
+  togglePinParams(flag) {
+    const on = Boolean(flag);
+    localStorage.setItem(this._pinEnabledKey, on ? '1' : '0');
+    if (on) {
+      const cur = this._getCurrentParams();
+      this._savePinnedParams(cur);
+      api('/admin/prompt-studio/default-params', {
+        method: 'PUT',
+        body: JSON.stringify({ params: cur }),
+      }).catch(() => {});
+      toast('📌 已全局固定当前导演参数（刷新、新建对话或切换画布均永久保持）', 'ok');
+    } else {
+      toast('已取消全局固定（各对话将分别独立记忆参数）', 'ok');
+    }
+    this._renderParamSummaryPill(this._getCurrentParams());
+  },
+
   _getCurrentParams() {
-    const base = (this.currentSession && this.currentSession.params) || {};
+    const pinned = this._isParamsPinned() ? this._loadPinnedParams() : null;
+    const base = {
+      ...(this.defaultParams || {}),
+      ...((this.currentSession && this.currentSession.params) || {}),
+      ...(pinned || {}),
+    };
+    const defaultEnh = ['anti_conflict', 'muse_stability', 'optics', 'physics', 'de_ai'];
     return {
       reasoning_effort: base.reasoning_effort || 'auto',
       temperature: base.temperature ?? 0.7,
-      max_tokens: base.max_tokens ?? 4096,
+      max_tokens: base.max_tokens ?? 8192,
       context_turns: base.context_turns ?? 16,
       output_lang: base.output_lang || 'zh',
       prompt_detail: base.prompt_detail || 'standard',
+      target_chars: Number(base.target_chars || 0),
+      variant_count: Number(base.variant_count || 1),
+      prompt_style: base.prompt_style || 'auto',
+      prompt_enhancers: Array.isArray(base.prompt_enhancers) ? [...base.prompt_enhancers] : defaultEnh,
       custom_system: base.custom_system || '',
     };
   },
 
   _syncParamsDom() {
     const pr = this._getCurrentParams();
+    if ($('psPinParamsChk')) $('psPinParamsChk').checked = this._isParamsPinned();
     document.querySelectorAll('#psEffortSeg button').forEach(b => {
       b.classList.toggle('on', b.dataset.eff === pr.reasoning_effort);
     });
@@ -303,56 +363,224 @@ const PromptStudio = {
     if ($('psDetailSel')) $('psDetailSel').value = pr.prompt_detail;
     if ($('psMaxTokSel')) $('psMaxTokSel').value = String(pr.max_tokens);
     if ($('psTurnsSel')) $('psTurnsSel').value = String(pr.context_turns);
+    if ($('psStyleSel')) $('psStyleSel').value = pr.prompt_style || 'auto';
+    if ($('psVariantSel')) $('psVariantSel').value = String(pr.variant_count || 1);
+    if ($('psTargetCharsInput')) $('psTargetCharsInput').value = String(pr.target_chars || 0);
+    document.querySelectorAll('#psCharChips button').forEach(b => {
+      b.classList.toggle('on', Number(b.dataset.chars || 0) === Number(pr.target_chars || 0));
+    });
+    const enhSet = new Set(pr.prompt_enhancers || []);
+    document.querySelectorAll('#psEnhancerChips button').forEach(b => {
+      b.classList.toggle('on', enhSet.has(b.dataset.enh));
+    });
     if ($('psCustomSysInput')) $('psCustomSysInput').value = pr.custom_system || '';
+    this._renderParamSummaryPill(pr);
+  },
+
+  _renderParamSummaryPill(pr) {
+    const pill = $('psParamSummaryPill');
+    if (!pill) return;
+    const detMap = {
+      concise: '简洁(70~140字)',
+      standard: '电影标准(140~260字)',
+      cinematic: '导演详稿(260~520字)',
+      master: '大师精雕(520~850字)',
+      epic: '史诗全案(850~1600字)',
+      custom: `目标 ${pr.target_chars} 字`,
+    };
+    const lenLabel = pr.target_chars > 0 ? `🎯 目标 ${pr.target_chars} 字` : (detMap[pr.prompt_detail] || '电影标准');
+    const tokK = Math.round((pr.max_tokens || 8192) / 1024);
+    const enhCnt = (pr.prompt_enhancers || []).length;
+    const varTxt = pr.variant_count > 1 ? ` · ${pr.variant_count}版` : '';
+    const langTxt = pr.output_lang === 'en' ? ' · EN' : (pr.output_lang === 'bilingual' ? ' · 双语' : '');
+    const pinTxt = this._isParamsPinned() ? '📌 ' : '';
+    pill.innerHTML = `<span>${pinTxt}🎛 ${esc(lenLabel)} · ${tokK}K输出${varTxt}${langTxt} · <b>${enhCnt}项增强</b></span><span>${this.paramsOpen ? '收起 ▲' : '调参数 ▾'}</span>`;
+  },
+
+  async applyParamPreset(name) {
+    if (!this.currentSession) return;
+    const presets = {
+      cinema_steady: {
+        label: '🎬 电影稳拍套组',
+        mode: 'video',
+        params: {
+          reasoning_effort: 'high',
+          temperature: 0.65,
+          max_tokens: 16384,
+          context_turns: 24,
+          output_lang: 'zh',
+          prompt_detail: 'cinematic',
+          target_chars: 0,
+          variant_count: 1,
+          prompt_style: 'film_realistic',
+          prompt_enhancers: ['muse_stability', 'audio_anchor', 'anti_conflict', 'single_cam', 'optics', 'physics', 'de_ai', 'timeline', 'lock_subject'],
+        },
+      },
+      safe_fast: {
+        label: '⚡ 极速零翻车套组',
+        mode: 'video',
+        params: {
+          reasoning_effort: 'low',
+          temperature: 0.45,
+          max_tokens: 8192,
+          context_turns: 16,
+          output_lang: 'zh',
+          prompt_detail: 'concise',
+          target_chars: 0,
+          variant_count: 1,
+          prompt_style: 'auto',
+          prompt_enhancers: ['anti_conflict', 'muse_stability', 'single_cam', 'de_ai'],
+        },
+      },
+      master_detail: {
+        label: '💎 大师800字超详套组',
+        mode: 'video',
+        params: {
+          reasoning_effort: 'high',
+          temperature: 0.72,
+          max_tokens: 32768,
+          context_turns: 24,
+          output_lang: 'zh',
+          prompt_detail: 'custom',
+          target_chars: 800,
+          variant_count: 1,
+          prompt_style: 'auto',
+          prompt_enhancers: ['muse_stability', 'audio_anchor', 'anti_conflict', 'single_cam', 'optics', 'physics', 'de_ai', 'timeline', 'lock_subject'],
+        },
+      },
+      character_lock: {
+        label: '👤 定妆锁脸生图套组',
+        mode: 'image',
+        params: {
+          reasoning_effort: 'medium',
+          temperature: 0.55,
+          max_tokens: 8192,
+          context_turns: 16,
+          output_lang: 'zh',
+          prompt_detail: 'cinematic',
+          target_chars: 0,
+          variant_count: 2,
+          prompt_style: 'film_realistic',
+          prompt_enhancers: ['muse_stability', 'anti_conflict', 'optics', 'physics', 'de_ai', 'lock_subject'],
+        },
+      },
+    };
+    const pick = presets[name];
+    if (!pick) return;
+    const cur = this._getCurrentParams();
+    const merged = { ...cur, ...pick.params };
+    this.currentSession.params = merged;
+    if (pick.mode && $('psModeSel')) {
+      $('psModeSel').value = pick.mode;
+      this.currentSession.mode = pick.mode;
+    }
+    await this._commitParams(merged, false);
+    await this._persistSessionMeta();
+    toast(`✓ 已一键切换并固定「${pick.label}」`, 'ok');
+  },
+
+  onDetailSelChange() {
+    const val = $('psDetailSel')?.value || 'standard';
+    if (val !== 'custom' && $('psTargetCharsInput')) {
+      $('psTargetCharsInput').value = '0';
+    } else if (val === 'custom' && $('psTargetCharsInput') && Number($('psTargetCharsInput').value || 0) <= 0) {
+      $('psTargetCharsInput').value = '400';
+    }
+    this.saveParams(false);
+  },
+
+  setTargetChars(n) {
+    const num = Math.max(0, Math.min(12000, Math.round(Number(n) || 0)));
+    if ($('psTargetCharsInput')) $('psTargetCharsInput').value = String(num);
+    if ($('psDetailSel')) {
+      if (num > 0) $('psDetailSel').value = 'custom';
+      else if ($('psDetailSel').value === 'custom') $('psDetailSel').value = 'standard';
+    }
+    this.saveParams(false);
+  },
+
+  onTargetCharsInput(rawVal) {
+    this.setTargetChars(rawVal);
+  },
+
+  toggleEnhancer(key) {
+    const cur = this._getCurrentParams();
+    const list = new Set(cur.prompt_enhancers || []);
+    if (list.has(key)) list.delete(key);
+    else list.add(key);
+    this._commitParams({ ...cur, prompt_enhancers: Array.from(list) }, false);
   },
 
   async setEffort(eff) {
-    if (!this.currentSession) return;
-    this.currentSession.params = { ...this._getCurrentParams(), reasoning_effort: eff };
-    this._syncParamsDom();
-    await this.saveParams(false);
+    const cur = this._getCurrentParams();
+    await this._commitParams({ ...cur, reasoning_effort: eff }, false);
     const map = { auto: '默认', off: '关闭（极速）', low: '低', medium: '中', high: '高（深度推理）' };
-    toast(`🧠 模型思考强度已切换为：${map[eff] || eff}`, 'ok');
+    toast(`🧠 模型思考强度已固定为：${map[eff] || eff}`, 'ok');
+  },
+
+  async _commitParams(next, showToast = false) {
+    this.defaultParams = { ...next };
+    if (this._isParamsPinned()) {
+      this._savePinnedParams(next);
+    }
+    if (this.currentSession) {
+      this.currentSession.params = { ...next };
+    }
+    this._syncParamsDom();
+    try {
+      if (this.currentSession && this.currentSession.id) {
+        await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ params: next }),
+        });
+      } else {
+        await api('/admin/prompt-studio/default-params', {
+          method: 'PUT',
+          body: JSON.stringify({ params: next }),
+        });
+      }
+      if (showToast) toast('✓ 导演参数已永久固定并保存生效', 'ok');
+    } catch (e) {
+      if (showToast) toast('保存参数失败（已本地记住）：' + e.message, 'warn');
+    }
   },
 
   async saveParams(showToast = false) {
-    if (!this.currentSession) return;
     const cur = this._getCurrentParams();
+    const targetCharsRaw = Number($('psTargetCharsInput')?.value ?? cur.target_chars);
+    const target_chars = targetCharsRaw > 0 ? Math.max(40, Math.min(12000, Math.round(targetCharsRaw))) : 0;
+    const activeEnh = Array.from(document.querySelectorAll('#psEnhancerChips button.on')).map(b => b.dataset.enh).filter(Boolean);
     const next = {
       reasoning_effort: cur.reasoning_effort,
       temperature: Number($('psTempRange')?.value ?? cur.temperature),
       output_lang: $('psLangSel')?.value || cur.output_lang,
-      prompt_detail: $('psDetailSel')?.value || cur.prompt_detail,
+      prompt_detail: target_chars > 0 ? 'custom' : ($('psDetailSel')?.value || cur.prompt_detail),
+      target_chars,
+      variant_count: Number($('psVariantSel')?.value ?? cur.variant_count) || 1,
+      prompt_style: $('psStyleSel')?.value || cur.prompt_style || 'auto',
+      prompt_enhancers: document.querySelectorAll('#psEnhancerChips button').length ? activeEnh : cur.prompt_enhancers,
       max_tokens: Number($('psMaxTokSel')?.value ?? cur.max_tokens),
       context_turns: Number($('psTurnsSel')?.value ?? cur.context_turns),
       custom_system: ($('psCustomSysInput')?.value ?? cur.custom_system).trim(),
     };
-    this.currentSession.params = next;
-    this._syncParamsDom();
-    try {
-      await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}`, {
-        method: 'PUT',
-        body: JSON.stringify({ params: next }),
-      });
-      if (showToast) toast('✓ 思考强度与导演高级参数已保存并持久生效', 'ok');
-    } catch (e) {
-      if (showToast) toast('保存参数失败：' + e.message, 'bad');
-    }
+    await this._commitParams(next, showToast);
   },
 
   async resetParams() {
-    if (!this.currentSession) return;
-    this.currentSession.params = {
+    const def = {
       reasoning_effort: 'auto',
       temperature: 0.7,
-      max_tokens: 4096,
+      max_tokens: 8192,
       context_turns: 16,
       output_lang: 'zh',
       prompt_detail: 'standard',
+      target_chars: 0,
+      variant_count: 1,
+      prompt_style: 'auto',
+      prompt_enhancers: ['anti_conflict', 'muse_stability', 'optics', 'physics', 'de_ai'],
       custom_system: '',
     };
-    this._syncParamsDom();
-    await this.saveParams(true);
+    await this._commitParams(def, true);
   },
 
   /* ========== 常用提示词收藏夹 & 导出 Markdown & 吸取草稿 ========== */
@@ -547,9 +775,13 @@ const PromptStudio = {
       this.modes = d.modes || [];
       this.providers = d.providers || [];
       this.defaults = d.defaults || {};
+      if (d.default_params && typeof d.default_params === 'object') {
+        this.defaultParams = d.default_params;
+      }
       this.presets = d.presets || [];
       this._metaLoaded = true;
       this._renderToolbarSelectors();
+      this._syncParamsDom();
     } catch (e) {
       toast('加载 AI 导演配置失败：' + e.message, 'bad');
     }
@@ -608,6 +840,9 @@ const PromptStudio = {
     this.currentSession.provider_id = provider_id;
     this.currentSession.model = model;
     try {
+      localStorage.setItem('muse_ps_last_toolbar_v1', JSON.stringify({ mode, provider_id, model }));
+    } catch (_) {}
+    try {
       await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}`, {
         method: 'PUT',
         body: JSON.stringify({ mode, provider_id, model }),
@@ -654,9 +889,11 @@ const PromptStudio = {
 
   async createSession() {
     const canvasId = (typeof Canvas !== 'undefined' && Canvas.boardId) ? Canvas.boardId : '';
-    const mode = $('psModeSel')?.value || 'video';
-    const provider_id = $('psProvSel')?.value || this.defaults.chat_provider_id || 'builtin_muse';
-    const model = $('psModelSel')?.value || this.defaults.chat_model || '';
+    let lastTb = {};
+    try { lastTb = JSON.parse(localStorage.getItem('muse_ps_last_toolbar_v1') || '{}') || {}; } catch (_) {}
+    const mode = $('psModeSel')?.value || lastTb.mode || 'video';
+    const provider_id = $('psProvSel')?.value || lastTb.provider_id || this.defaults.chat_provider_id || 'builtin_muse';
+    const model = $('psModelSel')?.value || lastTb.model || this.defaults.chat_model || '';
     try {
       const d = await api('/admin/prompt-studio/sessions', {
         method: 'POST',
@@ -855,12 +1092,14 @@ const PromptStudio = {
           ? Canvas.getSelectedReadyNodes().some(n => n.kind === 'video')
           : false;
         const runBtnLabel = (c.kind === 'video' && isVidParentSelected) ? '⏭ 续接视频生成' : '⚡ 直接生成';
+        const curTc = Number(this._getCurrentParams().target_chars || 0);
+        const lenTxt = curTc > 0 ? `${(c.prompt || '').length}/${curTc}字` : `${(c.prompt || '').length}字`;
         return `
           <div class="ps-prompt-card">
             <div class="ps-pc-head">
               <span>${kLabel} · ${esc(c.title || '成品提示词')}</span>
               <span class="ps-pc-tags">
-                <span>${esc(metaPrefix)}${metaPrefix ? ' · ' : ''}<span class="ps-pc-len">${(c.prompt || '').length}字</span></span>
+                <span>${esc(metaPrefix)}${metaPrefix ? ' · ' : ''}<span class="ps-pc-len ${curTc > 0 ? 'is-target' : ''}">${lenTxt}</span></span>
                 ${isLong ? `<button type="button" class="ps-tiny-op" onclick="PromptStudio.toggleCardExpand(this)" style="margin-left:4px">展开全文</button>` : ''}
               </span>
             </div>
@@ -870,6 +1109,9 @@ const PromptStudio = {
               <button type="button" class="ps-pc-btn" onclick="PromptStudio.useCard(${gIdx}, false)">📥 填入</button>
               <button type="button" class="ps-pc-btn" onclick="PromptStudio.toggleCardInlineEdit(${gIdx}, this)" title="直接在卡片内微调个别字词后即可直接出片">✎ 改词</button>
               <button type="button" class="ps-pc-btn" onclick="PromptStudio.focusRefineCard(${gIdx})">🎯 追改</button>
+              <button type="button" class="ps-pc-btn" onclick="PromptStudio.quickAdjustCard(${gIdx}, 'expand')" title="保留核心主体，把这条提示词扩写得更丰富精准">➕ 扩细</button>
+              <button type="button" class="ps-pc-btn" onclick="PromptStudio.quickAdjustCard(${gIdx}, 'shrink')" title="精简压缩、去冲突，让 Muse 一次稳出片">✂️ 缩稳</button>
+              <button type="button" class="ps-pc-btn" onclick="PromptStudio.appendCardToBible(${gIdx})" title="把这张卡片的角色与画风设定锁定进创作圣经，跨镜头永久防换脸">🔒 锁圣经</button>
               <button type="button" class="ps-pc-btn" onclick="PromptStudio.saveCardToFav(${gIdx})">⭐ 收藏</button>
               <button type="button" class="ps-pc-btn" onclick="PromptStudio.cardToNote(${gIdx})">📝 便签</button>
               <button type="button" class="ps-pc-btn" onclick="PromptStudio.copyCard(${gIdx})">📋 复制</button>
@@ -877,10 +1119,16 @@ const PromptStudio = {
           </div>`;
       }).join('');
       if (cards.length >= 2) {
+        const vidCards = cards.filter(c => c.kind === 'video');
+        const estSec = vidCards.reduce((acc, c) => acc + (Number(c.duration) || 10), 0);
+        const serialBtn = vidCards.length >= 2
+          ? `<button type="button" class="ps-pc-btn serial-star" onclick="PromptStudio.runSerialStoryboard(${startIdx}, ${cards.length})" title="按顺序自动拍完每一镜、自动抽尾帧无缝续拍，全部完成后自动离线拼成 ${estSec} 秒完整长片！">▶ 一键串行连拍并合片（${vidCards.length}镜 · ~${estSec}s）</button>`
+          : '';
         cardsHtml += `
           <div class="ps-batch-bar">
-            <button type="button" class="ps-pc-btn" onclick="PromptStudio.sendCardsBatch(${startIdx}, ${cards.length}, false)">📝 全部 ${cards.length} 个分镜存为画布便签</button>
-            <button type="button" class="ps-pc-btn primary" onclick="PromptStudio.sendCardsBatch(${startIdx}, ${cards.length}, true)">🚀 全部 ${cards.length} 个分镜一键批量生成</button>
+            ${serialBtn}
+            <button type="button" class="ps-pc-btn primary" onclick="PromptStudio.sendCardsBatch(${startIdx}, ${cards.length}, true)">🚀 并行批量抽卡 (${cards.length})</button>
+            <button type="button" class="ps-pc-btn" onclick="PromptStudio.sendCardsBatch(${startIdx}, ${cards.length}, false)">📝 存为画布便签</button>
           </div>`;
       }
     }
@@ -1009,6 +1257,36 @@ const PromptStudio = {
     toast('✓ 已作为便签卡添加到画布', 'ok');
   },
 
+  quickAdjustCard(idx, action) {
+    const card = this._lastCardStore[idx];
+    if (!card || !card.prompt) return;
+    const title = card.title || '该提示词卡片';
+    if (action === 'expand') {
+      this.sendMessage(`请基于卡片「${title}」，严格保留原主角身份块与单一运镜方向，将画面细节、三点布光、材质物理微动态与音画同步层大幅扩写丰富（更精准、更有电影质感），输出新版卡片：\n\n${card.prompt}`);
+    } else {
+      this.sendMessage(`请基于卡片「${title}」，把内容精简压缩至更稳妥的篇幅（约 120~180 字），彻底剔除冗余或可能引发冲突的修饰，保留核心身份锁词与单一主运镜，确保 Muse 一次稳定出片：\n\n${card.prompt}`);
+    }
+  },
+
+  async appendCardToBible(idx) {
+    const card = this._lastCardStore[idx];
+    if (!card || !card.prompt || !this.currentSession) return;
+    const prev = (this.currentSession.style_bible || '').trim();
+    const snippet = `【${card.title || '锁定设定'}】${card.prompt.slice(0, 600)}`;
+    const nextBible = prev ? `${prev}\n\n${snippet}` : snippet;
+    this.currentSession.style_bible = nextBible.slice(0, 12000);
+    if ($('psStyleBibleInput')) $('psStyleBibleInput').value = this.currentSession.style_bible;
+    try {
+      await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ style_bible: this.currentSession.style_bible }),
+      });
+      toast('🔒 已将该卡核心设定追加锁定到「创作圣经」（后续每轮自动携带防换脸）', 'ok');
+    } catch (e) {
+      toast('写入创作圣经失败：' + e.message, 'bad');
+    }
+  },
+
   copyCard(idx) {
     const card = this._lastCardStore[idx];
     if (!card) return;
@@ -1024,6 +1302,33 @@ const PromptStudio = {
     if (!cards.length || typeof Canvas === 'undefined' || !Canvas.importDirectorStoryboard) return;
     await Canvas.importDirectorStoryboard(cards, autoRun);
     if (this.isFullscreen) this.toggleFullscreen();
+  },
+
+  async runSerialStoryboard(startIdx, count) {
+    const cards = this._lastCardStore.slice(startIdx, startIdx + count).filter(c => c.kind === 'video');
+    if (cards.length < 2 || typeof Canvas === 'undefined' || !Canvas.startSerialStoryboard) {
+      return toast('至少需要 2 个视频分镜卡片才能启动串行自动连拍', 'warn');
+    }
+    if (this.isFullscreen) this.toggleFullscreen();
+    await Canvas.startSerialStoryboard(cards);
+  },
+
+  async openForVideoBreakdown(videoNode, frames = [], durationSec = 0) {
+    if (!videoNode || !frames.length) return;
+    await this.open();
+    if ($('psModeSel')) {
+      $('psModeSel').value = 'video_breakdown';
+      await this._persistSessionMeta();
+    }
+    this.attachedImages = frames.slice(0, 6).map((f, i) => ({
+      filename: f.filename,
+      url: f.url || ('/v1/media/' + encodeURIComponent(f.filename)),
+      label: `关键帧${i + 1} (${Number(f.sec || 0).toFixed(1)}s)`,
+    }));
+    this.renderAttachedImages();
+    const durTxt = durationSec > 0 ? `${Number(durationSec).toFixed(1)} 秒` : '原视频';
+    const msg = `我刚对一段参考视频（时长约 ${durTxt}，画幅 ${videoNode.aspectRatio || '16:9'}）按时间顺序抽取了 ${this.attachedImages.length} 张关键帧。\n请帮我做专业拉片拆解：\n1）提炼原片的画风、色调、布光配方与固定角色锁词表；\n2）拆解为 ${Math.max(3, Math.min(6, this.attachedImages.length))} 个首尾严密衔接、每个 10 秒的独立分镜提示词卡片（<<<PROMPT ...>>>），确保我可以直接一键串行连拍复刻成完整长片！`;
+    await this.sendMessage(msg);
   },
 
   async openWithNodeFix(node, parentNode = null, lastFrameInfo = null) {
@@ -1044,9 +1349,9 @@ const PromptStudio = {
     }
     const errTxt = node.museReply || node.error || '生成失败';
     const parentSection = isExtend
-      ? `\n\n【重要：这是基于上一个视频的「尾帧无缝续拍」任务，我已重新选中该父视频并挂载其尾帧画面】\n上一视频原提示词：${(parentNode.prompt || '').slice(0, 600)}\n请务必按图生视频/尾帧续拍规范撰写，承接尾帧的人物外貌、服装、场景与光影，不要重写成无关联的纯文生提示词！`
+      ? `\n\n【重要：这是基于上一个视频的「尾帧无缝续拍」任务，我已重新选中该父视频并挂载其尾帧画面】\n上一视频原提示词：${(parentNode.prompt || '').slice(0, 2000)}\n请务必按图生视频/尾帧续拍规范撰写，承接尾帧的人物外貌、服装、场景与光影，不要重写成无关联的纯文生提示词！`
       : '';
-    const msg = `我刚刚在 Muse 画布里提交了下面这段${node.kind === 'video' ? '视频' : '图片'}提示词（目标画幅：${node.aspectRatio || '默认'}，时长：${node.duration || 5}秒），但任务失败/被拦截：\n\n【Muse 反馈】\n${errTxt.slice(0, 1200)}\n\n【我的原始提示词】\n${(node.prompt || '').slice(0, 2200)}${parentSection}\n\n请帮我消除所有冲突和歧义，重写一份可直接一次成功出片的高质感提示词卡片！`;
+    const msg = `我刚刚在 Muse 画布里提交了下面这段${node.kind === 'video' ? '视频' : '图片'}提示词（目标画幅：${node.aspectRatio || '默认'}，时长：${node.duration || 5}秒），但任务失败/被拦截：\n\n【Muse 反馈】\n${errTxt.slice(0, 1200)}\n\n【我的原始提示词】\n${(node.prompt || '').slice(0, 8000)}${parentSection}\n\n请帮我消除所有冲突和歧义，重写一份可直接一次成功出片的高质感提示词卡片！`;
     await this.sendMessage(msg);
   },
 
@@ -1152,6 +1457,7 @@ const PromptStudio = {
     }
 
     this._abortCtrl = new AbortController();
+    const originSid = this.currentSession.id;
     let accContent = '';
     let accReason = '';
     let serverSavedUser = false;
@@ -1162,7 +1468,7 @@ const PromptStudio = {
       const authKey = (typeof State !== 'undefined' && State.key) || localStorage.getItem('muse_hub_key') || '';
       if (authKey) headers['Authorization'] = 'Bearer ' + authKey;
 
-      const resp = await fetch(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}/chat`, {
+      const resp = await fetch(`/admin/prompt-studio/sessions/${encodeURIComponent(originSid)}/chat`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1190,6 +1496,8 @@ const PromptStudio = {
       this.attachedImages = [];
       this.renderAttachedImages();
 
+      const isSameSession = () => Boolean(this.currentSession && this.currentSession.id === originSid);
+
       const processBlock = async (block) => {
         const lines = block.split('\n');
         let evName = 'message';
@@ -1205,12 +1513,14 @@ const PromptStudio = {
 
         if (evName === 'meta' && payload.user_message) {
           serverSavedUser = true;
+          if (!isSameSession()) return;
           this.currentSession.messages = this.currentSession.messages || [];
           this.currentSession.messages.push(payload.user_message);
           const tmpEl = box?.querySelector('.ps-msg.user[data-mid="tmp_u"]');
           if (tmpEl) tmpEl.setAttribute('data-mid', payload.user_message.id);
         } else if (evName === 'reasoning') {
           accReason += payload.text || '';
+          if (!isSameSession()) return;
           const rw = $('psLiveReasonWrap');
           const rb = $('psLiveReasonBody');
           if (rw) rw.hidden = false;
@@ -1218,6 +1528,7 @@ const PromptStudio = {
           this._scrollMessagesToBottom(false);
         } else if (evName === 'delta') {
           accContent += payload.text || '';
+          if (!isSameSession()) return;
           const lb = $('psLiveBubble');
           const ls = $('psLiveStatus');
           if (ls) ls.textContent = '生成中…';
@@ -1225,12 +1536,14 @@ const PromptStudio = {
           this._scrollMessagesToBottom(false);
         } else if (evName === 'done') {
           receivedDone = true;
-          if (payload.message) {
-            this.currentSession.messages = this.currentSession.messages || [];
-            this.currentSession.messages.push(payload.message);
+          if (isSameSession()) {
+            if (payload.message) {
+              this.currentSession.messages = this.currentSession.messages || [];
+              this.currentSession.messages.push(payload.message);
+            }
+            if (payload.session_title) this.currentSession.title = payload.session_title;
+            this.renderSession();
           }
-          if (payload.session_title) this.currentSession.title = payload.session_title;
-          this.renderSession();
           await this.loadSessions(canvasId);
         } else if (evName === 'error') {
           throw new Error(payload.error || '上游模型返回错误');
@@ -1255,20 +1568,26 @@ const PromptStudio = {
         await processBlock(buf.trim());
       }
       // 兜底：若流已正常关闭但 done 事件缺失，向服务端拉取最新落盘会话并渲染卡片
-      if (!receivedDone) {
-        const d = await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}`);
-        this.currentSession = d.session;
-        this.renderSession();
+      if (!receivedDone && isSameSession()) {
+        const d = await api(`/admin/prompt-studio/sessions/${encodeURIComponent(originSid)}`);
+        if (isSameSession()) {
+          this.currentSession = d.session;
+          this.renderSession();
+        }
         await this.loadSessions(canvasId);
       }
     } catch (e) {
       if (e.name === 'AbortError') {
         toast('已停止本次回复', 'warn');
-        try {
-          const d = await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}`);
-          this.currentSession = d.session;
-          this.renderSession();
-        } catch (_) {}
+        if (this.currentSession && this.currentSession.id === originSid) {
+          try {
+            const d = await api(`/admin/prompt-studio/sessions/${encodeURIComponent(originSid)}`);
+            if (this.currentSession && this.currentSession.id === originSid) {
+              this.currentSession = d.session;
+              this.renderSession();
+            }
+          } catch (_) {}
+        }
       } else {
         toast('对话失败：' + e.message, 'bad');
         if (!serverSavedUser && inp && !inp.value) {
@@ -1318,416 +1637,5 @@ const PromptStudio = {
     const stopBtn = $('psStopBtn');
     if (sendBtn) sendBtn.hidden = running;
     if (stopBtn) stopBtn.hidden = !running;
-  },
-
-  /* ========== 5 维质量诊断与一键自动优化 ========== */
-  async runAutoOptimize() {
-    const inp = $('psInput');
-    const cvInp = $('cvPromptInput');
-    const draft = ((inp?.value || '').trim() || (cvInp?.value || '').trim());
-    if (!draft) return toast('请先在 AI 导演输入框或画布提示词框里写一点想法', 'warn');
-
-    const btn = $('psOptBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '诊断中…'; }
-    const ctx = (typeof Canvas !== 'undefined' && Canvas.getDirectorContext) ? Canvas.getDirectorContext() : {};
-    const provider_id = $('psProvSel')?.value || '';
-    const model = $('psModelSel')?.value || '';
-    const curParams = this._getCurrentParams();
-
-    try {
-      const r = await api('/admin/prompt-studio/optimize', {
-        method: 'POST',
-        body: JSON.stringify({
-          prompt: draft,
-          kind: ctx.kind || 'video',
-          aspect_ratio: ctx.aspect_ratio || '',
-          duration: ctx.duration || null,
-          has_ref: Boolean(ctx.has_ref),
-          edit_mode: ctx.edit_mode || '',
-          provider_id,
-          model,
-          reasoning_effort: curParams.reasoning_effort,
-          temperature: curParams.temperature,
-          max_tokens: curParams.max_tokens,
-        }),
-      });
-      this.lastOptimizeResult = r;
-      this._renderOptimizeCard(r);
-      toast(`✓ 五维诊断完成（综合 ${r.overall_score || 85} 分）`, 'ok');
-    } catch (e) {
-      toast('自动优化失败：' + e.message, 'bad');
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '⚡ 优化'; }
-    }
-  },
-
-  _renderOptimizeCard(r) {
-    const card = $('psOptCard');
-    if (!card) return;
-    card.hidden = false;
-    const dimsHtml = (r.dimensions || []).map(d =>
-      `<div class="ps-opt-dim"><b>${esc(d.score ?? '-') }分</b> · ${esc(d.name || '')}<div class="text-muted">${esc(d.comment || '')}</div></div>`
-    ).join('');
-    const issuesHtml = (r.issues || []).length
-      ? `<div style="margin:5px 0;color:#b45309"><b>发现短板/冲突：</b>${r.issues.map(esc).join('；')}</div>`
-      : '';
-    card.innerHTML = `
-      <div class="ps-opt-score-row">
-        <div><b>⚡ 五维自动优化结果</b> <span class="text-muted" style="font-size:11px">(${esc(r.provider || '')} · ${esc(r.model || '')})</span></div>
-        <div style="display:flex;align-items:center;gap:8px">
-          <span class="ps-opt-score-badge">${esc(r.overall_score ?? 85)} / 100</span>
-          <button type="button" class="ps-tiny-op" onclick="$('psOptCard').hidden=true">✕</button>
-        </div>
-      </div>
-      ${dimsHtml ? `<div class="ps-opt-dims">${dimsHtml}</div>` : ''}
-      ${issuesHtml}
-      <div class="ps-pc-body" style="background:var(--bg-card,#fff);border:1px solid var(--border);border-radius:8px;margin:6px 0">${esc(r.optimized_prompt || '')}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px">
-        <button type="button" class="ps-pc-btn primary" onclick="PromptStudio.applyOptimized(true)">⚡ 直接在画布生成</button>
-        <button type="button" class="ps-pc-btn" onclick="PromptStudio.applyOptimized(false)">📥 填入画布</button>
-        ${r.optimized_prompt_en ? `<button type="button" class="ps-pc-btn" onclick="PromptStudio.applyOptimized(false, true)">🌐 填入英文版</button>` : ''}
-        <button type="button" class="ps-pc-btn" onclick="PromptStudio.sendQuick('基于刚优化的版本继续帮我细化运镜与氛围：\n' + (PromptStudio.lastOptimizeResult?.optimized_prompt || ''))">💬 送进对话续改</button>
-      </div>`;
-  },
-
-  applyOptimized(autoRun = false, useEn = false) {
-    const r = this.lastOptimizeResult;
-    if (!r) return;
-    const text = useEn ? (r.optimized_prompt_en || r.optimized_prompt) : r.optimized_prompt;
-    if (!text) return;
-    const ctx = (typeof Canvas !== 'undefined' && Canvas.getDirectorContext) ? Canvas.getDirectorContext() : {};
-    if (typeof Canvas !== 'undefined' && Canvas.applyDirectorPrompt) {
-      Canvas.applyDirectorPrompt(text, { kind: ctx.kind, aspect_ratio: ctx.aspect_ratio, duration: ctx.duration }, autoRun);
-    }
-  },
-
-  /* ========== 创作圣经 & 长期记忆压缩 ========== */
-  async saveStyleBible() {
-    if (!this.currentSession) return;
-    const val = ($('psStyleBibleInput')?.value || '').trim();
-    try {
-      const d = await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}`, {
-        method: 'PUT',
-        body: JSON.stringify({ style_bible: val }),
-      });
-      this.currentSession = d.session;
-      toast('✓ 创作圣经已永久锁定，后续每轮自动遵守', 'ok');
-    } catch (e) {
-      toast('保存失败：' + e.message, 'bad');
-    }
-  },
-
-  async compactMemoryNow() {
-    if (!this.currentSession) return;
-    const btn = $('psCompactBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '提炼中…'; }
-    try {
-      const d = await api(`/admin/prompt-studio/sessions/${encodeURIComponent(this.currentSession.id)}/compact`, {
-        method: 'POST',
-        body: JSON.stringify({
-          provider_id: $('psProvSel')?.value || '',
-          model: $('psModelSel')?.value || '',
-          keep_recent: 4,
-        }),
-      });
-      this.currentSession = d.session;
-      this.renderSession();
-      toast('✓ 已将早期对话浓缩进长期记忆与创作圣经', 'ok');
-    } catch (e) {
-      toast('提炼记忆失败：' + e.message, 'bad');
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '🧠 立即提炼记忆'; }
-    }
-  },
-
-  /* =========================================================================
-     外部大模型 API 管理（设置页卡片 + 导演抽屉快捷弹窗共用）
-     ========================================================================= */
-  async renderSettingsProviders(targetId = 'llmProvidersRoot') {
-    const root = $(targetId);
-    if (!root) return;
-    await this.loadMeta(true);
-
-    const enabledProvs = this.providers.filter(p => p.enabled !== false);
-    const buildModelOpts = (pid, selectedModel) => {
-      const p = enabledProvs.find(x => x.id === pid) || enabledProvs[0];
-      const list = (p && p.models && p.models.length) ? [...p.models] : ['muse-spark'];
-      if (selectedModel && !list.includes(selectedModel)) list.unshift(selectedModel);
-      return list.map(m => `<option value="${esc(m)}" ${m === selectedModel ? 'selected' : ''}>${esc(m)}</option>`).join('');
-    };
-    const chatP = this.defaults.chat_provider_id || 'builtin_muse';
-    const chatM = this.defaults.chat_model || 'muse-spark';
-    const enhP = this.defaults.enhance_provider_id || 'builtin_muse';
-    const enhM = this.defaults.enhance_model || 'muse-spark';
-
-    root.innerHTML = `
-      <div class="llm-defaults-bar">
-        <div class="form-group" style="margin:0">
-          <label>💬 默认对话导演模型</label>
-          <div style="display:flex;gap:6px">
-            <select id="llmDefChatProv" onchange="PromptStudio._onDefProvChange('Chat')">
-              ${enabledProvs.map(p => `<option value="${esc(p.id)}" ${p.id === chatP ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-            </select>
-            <select id="llmDefChatModel">${buildModelOpts(chatP, chatM)}</select>
-          </div>
-        </div>
-        <div class="form-group" style="margin:0">
-          <label>✨ 默认「一键扩写 / 五维优化 / AI 纠错」模型</label>
-          <div style="display:flex;gap:6px">
-            <select id="llmDefEnhProv" onchange="PromptStudio._onDefProvChange('Enh')">
-              ${enabledProvs.map(p => `<option value="${esc(p.id)}" ${p.id === enhP ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-            </select>
-            <select id="llmDefEnhModel">${buildModelOpts(enhP, enhM)}</select>
-          </div>
-        </div>
-        <div style="display:flex;align-items:flex-end;gap:6px">
-          <button type="button" class="btn-primary btn-sm" onclick="PromptStudio.saveDefaults('${esc(targetId)}')">保存默认模型分配</button>
-          <button type="button" class="btn-ghost btn-sm" onclick="PromptStudio.openProviderModal(null, '${esc(targetId)}')">＋ 新增外部 API</button>
-        </div>
-      </div>
-
-      <div class="llm-prov-grid">
-        ${this.providers.map(p => `
-          <div class="llm-prov-card">
-            <div class="llm-prov-head">
-              <span class="llm-prov-name">${p.builtin ? '🛡 ' : '🤖 '}${esc(p.name)}</span>
-              <span class="llm-proto-tag">${esc(p.protocol)}</span>
-            </div>
-            <div class="mono text-muted" style="font-size:11px;word-break:break-all">${esc(p.base_url)}</div>
-            <div class="text-muted" style="font-size:11px">密钥：${esc(p.api_key_masked || '未设置（本地模型可空）')}${p.use_proxy ? ' · 走前置代理' : ''}</div>
-            <div class="llm-model-tags">
-              ${(p.models || []).slice(0, 8).map(m => `<span class="llm-model-tag">${esc(m)}</span>`).join('')}
-              ${(p.models || []).length > 8 ? `<span class="llm-model-tag">+${p.models.length - 8}</span>` : ''}
-            </div>
-            ${p.builtin ? `<div class="hint" style="margin-top:auto">${esc(p.note || '')}</div>` : `
-              <div class="llm-prov-ops">
-                <button type="button" class="btn-ghost btn-xs" onclick="PromptStudio.testProvider(${escJsAttr(p.id)})">⚡ 测速</button>
-                <button type="button" class="btn-ghost btn-xs" onclick="PromptStudio.fetchAndAppendModels(${escJsAttr(p.id)}, '${esc(targetId)}')">🔄 拉取模型</button>
-                <button type="button" class="btn-ghost btn-xs" onclick="PromptStudio.openProviderModal(${escJsAttr(p.id)}, '${esc(targetId)}')">✎ 编辑/加模型</button>
-                <button type="button" class="btn-danger btn-xs" onclick="PromptStudio.deleteProvider(${escJsAttr(p.id)}, '${esc(targetId)}')">删除</button>
-              </div>`}
-          </div>`).join('')}
-      </div>`;
-  },
-
-  _onDefProvChange(kind) {
-    const pSel = $(`llmDef${kind}Prov`);
-    const mSel = $(`llmDef${kind}Model`);
-    if (!pSel || !mSel) return;
-    const p = this.providers.find(x => x.id === pSel.value);
-    const list = (p && p.models && p.models.length) ? p.models : ['muse-spark'];
-    mSel.innerHTML = list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
-  },
-
-  async saveDefaults(targetId = 'llmProvidersRoot') {
-    const payload = {
-      chat_provider_id: $('llmDefChatProv')?.value || 'builtin_muse',
-      chat_model: $('llmDefChatModel')?.value || 'muse-spark',
-      enhance_provider_id: $('llmDefEnhProv')?.value || 'builtin_muse',
-      enhance_model: $('llmDefEnhModel')?.value || 'muse-spark',
-    };
-    try {
-      await api('/admin/llm/defaults', { method: 'PUT', body: JSON.stringify(payload) });
-      await this.loadMeta(true);
-      if ($(targetId)) await this.renderSettingsProviders(targetId);
-      toast('✓ 默认对话与自动优化模型已更新', 'ok');
-    } catch (e) {
-      toast('保存失败：' + e.message, 'bad');
-    }
-  },
-
-  openProvidersQuickModal() {
-    openModal({
-      title: '🤖 外部大模型 API 与多模型管理',
-      wide: true,
-      body: `<div id="llmModalProvidersRoot"><div class="hint">加载中…</div></div>`,
-      footer: `<button type="button" class="btn-primary" data-close>完成</button>`,
-      onMount: (ov, closeFn) => {
-        ov.querySelector('[data-close]').onclick = closeFn;
-        this.renderSettingsProviders('llmModalProvidersRoot');
-      },
-    });
-  },
-
-  openProviderModal(pid = null, refreshTargetId = 'llmProvidersRoot') {
-    const existing = pid ? this.providers.find(x => x.id === pid) : null;
-    const presetsHtml = !existing ? `
-      <div class="hint mb-1">点击一键填入常见厂商模板：</div>
-      <div class="llm-preset-strip">
-        ${this.presets.map((pr, idx) =>
-          `<button type="button" class="llm-preset-chip" data-preset="${idx}">${esc(pr.name)}</button>`
-        ).join('')}
-      </div>` : '';
-
-    openModal({
-      title: existing ? `编辑外部 API · ${existing.name}` : '新增外部大模型 API 渠道',
-      body: `
-        ${presetsHtml}
-        <div class="form-row">
-          <div class="form-group" style="flex:1.4">
-            <label>渠道名称</label>
-            <input type="text" id="llmInName" value="${esc(existing?.name || '')}" placeholder="例如：DeepSeek 官方 / 我的中转站">
-          </div>
-          <div class="form-group" style="flex:1">
-            <label>接口协议</label>
-            <select id="llmInProto">
-              <option value="openai" ${(existing?.protocol || 'openai') === 'openai' ? 'selected' : ''}>OpenAI 兼容 (/v1/chat/completions)</option>
-              <option value="anthropic" ${existing?.protocol === 'anthropic' ? 'selected' : ''}>Anthropic Claude 原生 (/v1/messages)</option>
-              <option value="gemini" ${existing?.protocol === 'gemini' ? 'selected' : ''}>Google Gemini 原生</option>
-            </select>
-          </div>
-        </div>
-        <div class="form-group mt-2">
-          <label>API Base URL</label>
-          <input type="text" id="llmInBase" class="mono" value="${esc(existing?.base_url || '')}" placeholder="https://api.deepseek.com/v1">
-        </div>
-        <div class="form-group mt-2">
-          <label>API Key ${existing ? '（留空保持原密钥不变，本地 Ollama 可留空）' : '（本地 Ollama 可留空）'}</label>
-          <input type="password" id="llmInKey" autocomplete="new-password" placeholder="${existing ? esc(existing.api_key_masked || '已设置') : 'sk-...'}">
-        </div>
-        <div class="form-group mt-2">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-            <label style="margin:0">可用模型列表（每行一个或逗号分隔，支持自由添加任意新模型）</label>
-            <button type="button" class="btn-ghost btn-xs" id="llmBtnProbeModels">🔄 立即拉取远程模型</button>
-          </div>
-          <textarea id="llmInModels" rows="4" class="mono" placeholder="deepseek-chat&#10;deepseek-reasoner&#10;gpt-4o">${esc((existing?.models || []).join('\n'))}</textarea>
-        </div>
-        <div class="ab-toggle-row mt-2">
-          <label class="ab-check"><input type="checkbox" id="llmInVision" ${existing ? (existing.supports_vision ? 'checked' : '') : 'checked'}><span>支持多模态看图反推（Vision）</span></label>
-          <label class="ab-check"><input type="checkbox" id="llmInProxy" ${existing?.use_proxy ? 'checked' : ''}><span>走全局前置代理</span></label>
-        </div>`,
-      footer: `
-        <button type="button" class="btn-ghost" data-no>取消</button>
-        <button type="button" class="btn-primary" data-yes>${existing ? '保存修改' : '添加渠道'}</button>`,
-      onMount: (ov, closeFn) => {
-        ov.querySelectorAll('[data-preset]').forEach(btn => {
-          btn.onclick = () => {
-            const pr = this.presets[Number(btn.dataset.preset)];
-            if (!pr) return;
-            ov.querySelector('#llmInName').value = pr.name;
-            ov.querySelector('#llmInProto').value = pr.protocol;
-            ov.querySelector('#llmInBase').value = pr.base_url;
-            ov.querySelector('#llmInModels').value = (pr.models || []).join('\n');
-          };
-        });
-        const probeBtn = ov.querySelector('#llmBtnProbeModels');
-        if (probeBtn) {
-          probeBtn.onclick = async () => {
-            const bu = (ov.querySelector('#llmInBase').value || '').trim();
-            if (!bu) return toast('请先填写 API Base URL', 'warn');
-            probeBtn.disabled = true;
-            probeBtn.textContent = '拉取中…';
-            try {
-              const r = await api('/admin/llm/probe-models', {
-                method: 'POST',
-                body: JSON.stringify({
-                  provider_id: existing?.id || '',
-                  protocol: ov.querySelector('#llmInProto').value,
-                  base_url: bu,
-                  api_key: (ov.querySelector('#llmInKey').value || '').trim(),
-                  use_proxy: ov.querySelector('#llmInProxy').checked,
-                }),
-              });
-              const cur = (ov.querySelector('#llmInModels').value || '').split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
-              const merged = Array.from(new Set([...cur, ...(r.models || [])]));
-              ov.querySelector('#llmInModels').value = merged.join('\n');
-              toast(`✓ 已拉取 ${r.count || (r.models || []).length} 个可用模型`, 'ok');
-            } catch (e) {
-              toast('拉取模型失败：' + e.message, 'bad');
-            } finally {
-              probeBtn.disabled = false;
-              probeBtn.textContent = '🔄 立即拉取远程模型';
-            }
-          };
-        }
-        ov.querySelector('[data-no]').onclick = closeFn;
-        ov.querySelector('[data-yes]').onclick = async () => {
-          const payload = {
-            name: (ov.querySelector('#llmInName').value || '').trim(),
-            protocol: ov.querySelector('#llmInProto').value,
-            base_url: (ov.querySelector('#llmInBase').value || '').trim(),
-            api_key: (ov.querySelector('#llmInKey').value || '').trim(),
-            models: ov.querySelector('#llmInModels').value || '',
-            supports_vision: ov.querySelector('#llmInVision').checked,
-            use_proxy: ov.querySelector('#llmInProxy').checked,
-          };
-          try {
-            if (existing) {
-              await api(`/admin/llm/providers/${encodeURIComponent(existing.id)}`, {
-                method: 'PUT',
-                body: JSON.stringify(payload),
-              });
-              toast('✓ API 渠道配置已更新', 'ok');
-            } else {
-              await api('/admin/llm/providers', {
-                method: 'POST',
-                body: JSON.stringify(payload),
-              });
-              toast('✓ 已添加外部大模型 API', 'ok');
-            }
-            closeFn();
-            await this.loadMeta(true);
-            if ($(refreshTargetId)) await this.renderSettingsProviders(refreshTargetId);
-            if ($('llmProvidersRoot') && refreshTargetId !== 'llmProvidersRoot') {
-              await this.renderSettingsProviders('llmProvidersRoot');
-            }
-          } catch (e) {
-            toast('保存失败：' + e.message, 'bad');
-          }
-        };
-      },
-    });
-  },
-
-  async fetchAndAppendModels(pid, refreshTargetId = 'llmProvidersRoot') {
-    toast('正在从远程 API 拉取可用模型列表…', 'ok');
-    try {
-      const r = await api(`/admin/llm/providers/${encodeURIComponent(pid)}/fetch-models`, { method: 'POST' });
-      const fetched = r.models || [];
-      if (!fetched.length) return toast('远程接口未返回任何模型', 'warn');
-      const existing = this.providers.find(x => x.id === pid);
-      const merged = Array.from(new Set([...(existing?.models || []), ...fetched]));
-      await api(`/admin/llm/providers/${encodeURIComponent(pid)}`, {
-        method: 'PUT',
-        body: JSON.stringify({ models: merged }),
-      });
-      await this.loadMeta(true);
-      if ($(refreshTargetId)) await this.renderSettingsProviders(refreshTargetId);
-      toast(`✓ 成功拉取并同步 ${fetched.length} 个模型`, 'ok');
-    } catch (e) {
-      toast('拉取模型失败：' + e.message, 'bad');
-    }
-  },
-
-  async testProvider(pid) {
-    toast('正在测试外部 API 连通性…', 'ok');
-    try {
-      const r = await api(`/admin/llm/providers/${encodeURIComponent(pid)}/test`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      toast(`✓ 连通正常（${r.latency_ms}ms · ${r.model || ''}）：${r.reply || 'OK'}`, 'ok');
-    } catch (e) {
-      toast('连通性测试失败：' + e.message, 'bad');
-    }
-  },
-
-  async deleteProvider(pid, refreshTargetId = 'llmProvidersRoot') {
-    const ok = await confirmDialog('确认删除该外部 API 渠道配置吗？', { title: '删除外部 API', danger: true });
-    if (!ok) return;
-    try {
-      await api(`/admin/llm/providers/${encodeURIComponent(pid)}`, { method: 'DELETE' });
-      await this.loadMeta(true);
-      if ($(refreshTargetId)) await this.renderSettingsProviders(refreshTargetId);
-      toast('已删除外部 API 渠道', 'ok');
-    } catch (e) {
-      toast('删除失败：' + e.message, 'bad');
-    }
-  },
-};
-
-document.addEventListener('DOMContentLoaded', () => {
-  if (typeof PromptStudio !== 'undefined' && PromptStudio._bindGlobalShortcut) {
-    PromptStudio._bindGlobalShortcut();
   }
-});
+};

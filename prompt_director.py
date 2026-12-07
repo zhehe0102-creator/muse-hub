@@ -40,6 +40,11 @@ DIRECTOR_MODES: list[dict[str, str]] = [
         "label": "👁 看图反推 / 纠错",
         "desc": "分析挂载参考图反推提示词，或诊断废片穿帮并改写",
     },
+    {
+        "id": "video_breakdown",
+        "label": "📽 参考片拉片拆镜",
+        "desc": "分析参考视频多张关键帧，反推完整可拍分镜表与运镜布光公式",
+    },
 ]
 
 _OUTPUT_PROTOCOL = """
@@ -96,7 +101,57 @@ _MODE_GUIDES: dict[str, str] = {
         "- 若用户要**看图反推**：精准拆解图中构图、人物特征、服饰纹理、光源方向、色调与镜头感，输出高度还原且可直接微调的 <<<PROMPT ...>>> 卡片；\n"
         "- 若用户要**废片纠错**：一针见血指出画面问题（如手部畸变、塑料肤感、构图拥挤、光线平淡、运动模糊穿帮），说明导致问题的提示词盲区，然后直接给出修复后的新版 <<<PROMPT ...>>> 卡片。"
     ),
+    "video_breakdown": (
+        "你是一位专业广告/电影拉片导演。用户会挂载一段参考视频按时间顺序抽取的多张关键帧截图。\n"
+        "你的任务是：\n"
+        "1) 先用 3~5 行总结原片的视觉基调、色调配方、核心布光与剪辑节奏；\n"
+        "2) 提炼一份可直接复用在「创作圣经」里的【角色与画风锚定词】；\n"
+        "3) 按时间顺序将整段参考片拆解为 3~6 个首尾连贯、可直接一键串行拍成完整长片的 <<<PROMPT title=\"镜头 X · ...\" kind=\"video\" ...>>> 分镜卡片；\n"
+        "4) 每张分镜卡片都必须写清首帧承接、主体锁词、单一主运镜与光影衔接，确保可直接点「一键串行连拍」复刻成片！"
+    ),
 }
+
+_STYLE_PRESET_PROMPTS: dict[str, str] = {
+    "film_realistic": "写实院线电影胶片风格：35mm 柯达胶片颗粒、真实自然肤质与微弱环境瑕疵、电影级宽容度与自然景深过渡，杜绝 CG 塑料感。",
+    "commercial": "高端商业广告棚拍风格：精准控光、主轮廓光清晰、产品/材质微距高光与反射锐利、干净高级构图与丝滑机械臂运镜。",
+    "cyberpunk": "赛博朋克雨夜霓虹风格：湿润地面镜面反射、冷青/品红/琥珀多色温霓虹层次、空气薄雾与体积光散射、暗部保留细节不死黑。",
+    "guofeng": "东方新国风美学风格：工笔写意光影、丝绸/玉石/宣纸质感层次、云雾竹林或古建飞檐意境、低饱和雅致国画配色。",
+    "anime": "顶级剧场版日系动漫风格：通透赛璐璐高光、细腻发丝光影与大气透视云层、灵动镜头构图与清澈色彩分级。",
+    "noir": "暗黑悬疑电影风格：高反差低压调布光（Low-key lighting）、硬朗阴影切割、冷静克制的缓推机位、紧绷情绪氛围。",
+    "macro_doc": "BBC 自然与微距纪录片风格：长焦/微距极浅景深、水珠/尘埃/织物纤维等微观物理动态、完全真实自然光照明。",
+}
+
+_ENHANCER_RULES: dict[str, str] = {
+    "anti_conflict": "【防冲突自检】严禁出现互相打架的运镜（如同时写“固定机位”和“推近”或“匀速前推+手持晃动”）；严禁在正文里塞入与目标秒数冲突的时间码/总帧数；无参考图时严禁提及“参考我上传的原图/原片”。",
+    "single_cam": "【单一主运镜】每个镜头只设计 1 条清晰、稳定、符合真实物理轨迹的运镜主轴（如仅缓慢推进 dolly-in 或仅平稳侧移 tracking），严禁中途突兀切镜或变焦跳变。",
+    "optics": "【光学与布光精细化】明确写出等效焦段与景深（如 35mm / 50mm / 85mm 浅景深）、主光/侧逆轮廓光/补光方向与冷暖色温层次，让画面具备真实摄影机光学质感。",
+    "physics": "【物理动态与微表情】细化重力感、衣料受风与受力褶皱、发丝飘动、水滴/烟雾/灰尘的真实运动，以及人物眼神转动、呼吸起伏等克制自然的微表情。",
+    "de_ai": "【去 AI 塑料味】彻底剔除“超高清、8K、杰作、极致震撼、唯美大片”等空洞形容词，全部替换为具体的物理材质、真实光影衰减、胶片微颗粒与自然肌理。",
+    "timeline": "【分段起承转合】按「开场首帧定调 → 中段动作与运镜推进 → 尾帧情绪与构图落幅」的自然流顺序编排，确保尾帧画面清晰稳重，极利于后续尾帧无缝续拍。",
+    "lock_subject": "【强锁主体一致性（不可变身份块铁律）】将主角的年龄、脸型骨骼、五官特征、发型发色、服装款式与面料质感写成一个固定不变的【核心身份块】，置于每张卡片开头且**跨镜头逐字原样复用**，严禁换同义词（如不要把“深灰羊毛风衣”改称“灰色外套”），防止 Muse 重抽人物身份。",
+    "muse_stability": "【Muse 防变形与机位解耦稳定器】1) 严格将[主体动作]与[摄影机运镜]分开独立描述（绝不把人物大幅跑跳和复杂甩镜混在一起），人物动作克制小幅度，用平稳缓推/固定机位/匀速跟拍制造电影感；2) 明确固定光源角度与恒定曝光，杜绝频闪与色温漂移；3) 卡片末尾加入简洁防崩约束（面部五官拓扑恒定、服装材质不变、背景透视稳定、无畸变多指与跳切）。",
+    "audio_anchor": "【Muse 音画同步物理锚定】充分利用 Meta Muse 原生音画同步特性：在视频卡片末尾补写「环境底噪 + 与可见物理动作精确对齐的同步拟音」（如湿润路面清脆脚步声、细雨滴落、衣料轻擦、明确无背景音乐），用声音时间线反向锁死画面物理连续性，显著减少飘浮与变形。",
+}
+
+
+def _length_rule_text(prompt_detail: str, target_chars: int = 0) -> str:
+    tc = int(target_chars or 0)
+    if tc >= 40:
+        low = max(30, int(round(tc * 0.88)))
+        high = int(round(tc * 1.12))
+        return (
+            f"- 提示词字数硬性控制【自定义目标约 {tc} 字】：每张提示词卡片正文务必精准控制在 **{low}~{high} 字** 左右"
+            f"（目标 {tc} 字），既不要严重缩水，也不要空洞凑废话；用高信息密度的结构化画面、主体身份锁词、机位解耦、光影材质与音画细节填满该字数。"
+        )
+    if prompt_detail == "concise":
+        return "- 提示词篇幅要求【简洁稳妥】：每张提示词卡片控制在 70~140 字，突出最核心主体、动作与单一运镜，避免过度堆砌导致模型理解冲突。"
+    if prompt_detail == "cinematic":
+        return "- 提示词篇幅要求【导演级详稿】：每张提示词卡片展开至 260~520 字，完整细化首帧构图锚点、景别焦段、光源方向、材质肌理、动作起承转合与物理细节。"
+    if prompt_detail == "master":
+        return "- 提示词篇幅要求【大师精雕长稿】：每张提示词卡片深度展开至 520~850 字，逐层刻画前景/中景/背景空间层次、不可变角色身份块、主/辅/轮廓三点布光、物理粒子动态、运镜速率与胶片色调细节，同时保持逻辑自洽零冲突。"
+    if prompt_detail == "epic":
+        return "- 提示词篇幅要求【史诗电影全案稿】：每张提示词卡片深度展开至 850~1600 字，按「核心身份锁词块 → 空间前中后景 → 物理动作起承转合 → 独立机位运镜轨迹 → 光学焦段与三点布光色温 → 同步环境音与拟音层 → 严格一致性防崩约束」七段式写透，信息极度饱满且绝不自相矛盾。"
+    return "- 提示词篇幅要求【电影标准】：每张提示词卡片控制在 140~260 字，兼顾画面细节、运镜节奏与执行稳定性。"
 
 
 def build_director_system_prompt(
@@ -107,6 +162,10 @@ def build_director_system_prompt(
     output_lang: str = "zh",
     prompt_detail: str = "standard",
     custom_system: str = "",
+    target_chars: int = 0,
+    variant_count: int = 1,
+    prompt_style: str = "auto",
+    prompt_enhancers: list[str] | None = None,
 ) -> str:
     base = _MODE_GUIDES.get(mode) or _MODE_GUIDES["video"]
     parts = [base, _OUTPUT_PROTOCOL]
@@ -119,14 +178,27 @@ def build_director_system_prompt(
     else:
         pref_lines.append("- 提示词输出语言：卡片正文默认使用精炼、画面感强的简体中文描述。")
 
-    if prompt_detail == "concise":
-        pref_lines.append("- 提示词篇幅要求【简洁稳妥】：每张提示词卡片控制在 70~140 字，突出最核心主体、动作与单一运镜，避免过度堆砌导致模型理解冲突。")
-    elif prompt_detail == "cinematic":
-        pref_lines.append("- 提示词篇幅要求【导演级详稿】：每张提示词卡片展开至 260~520 字，完整细化首帧构图锚点、景别焦段、光源方向、材质肌理、动作起承转合与物理细节。")
-    else:
-        pref_lines.append("- 提示词篇幅要求【电影标准】：每张提示词卡片控制在 140~260 字，兼顾画面细节、运镜节奏与执行稳定性。")
+    pref_lines.append(_length_rule_text(prompt_detail, target_chars))
 
-    parts.append("【输出风格与篇幅偏好】\n" + "\n".join(pref_lines))
+    vc = max(1, min(6, int(variant_count or 1)))
+    if vc >= 2:
+        if mode in ("storyboard", "video_breakdown"):
+            pref_lines.append(f"- 输出分镜数量：默认直接拆解并输出 **{vc} 个**首尾连贯的独立 <<<PROMPT ...>>> 分镜卡片。")
+        else:
+            pref_lines.append(f"- 输出方案数量：每次回复默认提供 **{vc} 套**差异化的高质量 <<<PROMPT ...>>> 方案卡片（例如不同景别/情绪/运镜角度供挑选对比），除非用户本轮明确只要 1 版。")
+
+    st_txt = _STYLE_PRESET_PROMPTS.get((prompt_style or "auto").strip().lower())
+    if st_txt:
+        pref_lines.append(f"- 锁定视觉风格基调：{st_txt}")
+
+    parts.append("【输出风格、数量与字数控制】\n" + "\n".join(pref_lines))
+
+    enh_list = [e for e in (prompt_enhancers or []) if e in _ENHANCER_RULES]
+    if enh_list:
+        parts.append(
+            "【已启用的精准导演增强开关（必须逐条落实到每张提示词卡片中）】\n"
+            + "\n".join(f"- {_ENHANCER_RULES[e]}" for e in enh_list)
+        )
 
     if custom_system and custom_system.strip():
         parts.append(f"【用户自定义全局导演补充规则（高优先级遵守）】\n{custom_system.strip()}")
@@ -141,6 +213,11 @@ def build_director_system_prompt(
         ctx_lines.append(f"- 画布已选画幅比例：{ar}（{orient}）—— 提示词构图必须与此完全一致")
     if ctx.get("kind") == "video" and ctx.get("duration"):
         ctx_lines.append(f"- 画布已选视频时长：{ctx['duration']} 秒 —— 单镜头动作编排必须严格适配此秒数，切勿写冲突秒数")
+    if ctx.get("anchor_count"):
+        ctx_lines.append(
+            f"- 画布已开启【📌 视觉角色/场景锚点锁定】（共 {int(ctx['anchor_count'])} 张锚点定妆图将在生成时自动附带）："
+            "提示词中请自然保持与锚点图一致的人物与场景基调，避免写出与锚点矛盾的新外貌。"
+        )
     if ctx.get("has_ref"):
         ref_n = int(ctx.get("ref_count") or 1)
         edit_mode = str(ctx.get("edit_mode") or "")
@@ -151,9 +228,10 @@ def build_director_system_prompt(
         else:
             ctx_lines.append(f"- 画布已选中 {ref_n} 个参考素材：提示词应围绕参考素材特征延展，保持主体与风格一致")
     else:
-        ctx_lines.append("- 画布当前未选参考素材（纯文生创作）：严禁在提示词里提及“上传的原片/参考 PNG/对齐原视频”等不存在的外部素材指令")
+        if not ctx.get("anchor_count"):
+            ctx_lines.append("- 画布当前未选参考素材（纯文生创作）：严禁在提示词里提及“上传的原片/参考 PNG/对齐原视频”等不存在的外部素材指令")
     if ctx.get("draft_prompt"):
-        ctx_lines.append(f"- 画布输入框当前草稿：{str(ctx['draft_prompt'])[:600]}")
+        ctx_lines.append(f"- 画布输入框当前草稿：{str(ctx['draft_prompt'])[:4000]}")
 
     if ctx_lines:
         parts.append("【当前画布实时上下文约束】\n" + "\n".join(ctx_lines))
@@ -232,15 +310,34 @@ def build_optimize_messages(
     has_ref: bool = False,
     edit_mode: str = "",
     goal: str = "",
+    prompt_detail: str = "standard",
+    target_chars: int = 0,
+    output_lang: str = "zh",
+    prompt_style: str = "auto",
+    prompt_enhancers: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """构建「5 维质量诊断评分 + 自动优化改写」请求，输出严格 JSON。"""
+    """构建「5 维质量诊断评分 + 自动优化改写」请求，支持自定义字数、风格与增强开关，输出严格 JSON。"""
+    len_rule = _length_rule_text(prompt_detail, target_chars)
+    st_txt = _STYLE_PRESET_PROMPTS.get((prompt_style or "auto").strip().lower(), "")
+    enh_txt = "\n".join(
+        f"- {_ENHANCER_RULES[e]}" for e in (prompt_enhancers or []) if e in _ENHANCER_RULES
+    )
+    lang_note = (
+        "最终版 optimized_prompt 请输出地道好莱坞英文提示词"
+        if output_lang == "en"
+        else "最终版 optimized_prompt 请输出高画面感、零套话的简体中文提示词"
+    )
     system_prompt = (
-        "你是顶级 AI 视频与图像提示词优化专家（对标 prompt-optimizer 与电影级运镜标准）。\n"
+        "你是顶级 AI 视频与图像提示词优化专家（对标电影级运镜与摄影标准）。\n"
         "请对用户的原始提示词进行深度诊断、打分，并改写为可直接出片、零参数冲突、画面感极强的最终提示词。\n"
         "【特别检查防冲突规则】：\n"
         "- 若草稿中出现了与目标时长/画幅矛盾的描述（例如目标 10 秒却写了 15.37 秒或 922 帧），必须自动改写对齐；\n"
         "- 若当前无参考图，草稿却写了“参考上传的原片/对齐首帧 PNG”，必须自动清理冲突指令转为纯文本可直接执行的描述；\n"
-        "- 去除空洞堆砌词，补足主体材质锁词、物理动作节奏、精确运镜与光源方向。\n\n"
+        "- 去除空洞堆砌词，补足主体材质锁词、物理动作节奏、精确运镜与光源方向；\n"
+        f"{len_rule}\n"
+        + (f"- 视觉风格基调：{st_txt}\n" if st_txt else "")
+        + (f"【启用的精准增强规则】\n{enh_txt}\n" if enh_txt else "")
+        + f"- 语言要求：{lang_note}。\n\n"
         "请严格仅输出如下 JSON 对象（不要输出额外 Markdown 说明）：\n"
         "{\n"
         '  "overall_score": 85,\n'
@@ -253,7 +350,7 @@ def build_optimize_messages(
         "  ],\n"
         '  "issues": ["发现的具体问题1", "发现的具体问题2"],\n'
         '  "improvements": ["本次优化做了哪些关键增强"],\n'
-        '  "optimized_prompt": "这里放可直接用于生成的最终版纯净中文提示词",\n'
+        '  "optimized_prompt": "这里放可直接用于生成的最终版纯净提示词",\n'
         '  "optimized_prompt_en": "Optional concise English cinematic version"\n'
         "}"
     )

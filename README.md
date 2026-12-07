@@ -4,15 +4,18 @@
 
 # Muse Hub
 
-**桌面内置多号实时工作台 · 原生 Noise 协议直连 · 全链路防关联隔离 · OpenAI 兼容多模态 API 网关 · 三端实时互通**
+**全终端多号创作工作台 · 全自动同对话制片台 · OpenAI 兼容防封网关 · 无限创意画布（Canvas Studio v2）· AI 导演工坊**
 
-[![Version](https://img.shields.io/badge/version-2.2.0-2563eb.svg)](#)
+[![Version](https://img.shields.io/badge/version-2.5.0-2563eb.svg)](./CHANGELOG.md)
+[![CI](https://github.com/zhehe0102-creator/muse-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/zhehe0102-creator/muse-hub/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776ab.svg)](#)
-[![macOS App](https://img.shields.io/badge/macOS-Native%20App-0ea5a5.svg)](#七macos-原生桌面端与内置多号工作台)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20iPad%2011%22%20%7C%20Android%20Tablet-0ea5a5.svg)](#七多终端软件形态与-11-英寸-ipad-横竖屏适配)
 [![Cloudflare](https://img.shields.io/badge/Cloudflare-Pages%20%2B%20D1-f38020.svg)](#方式-ccloudflare-pages--d1-全球云端同步中枢)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-*一套代码覆盖 **macOS 原生多号工作台桌面软件**、**Linux 7×24 云端 API 服务器** 与 **Cloudflare 全球边缘同步中枢**；支持软件内实时秒切不同 Muse 账号（与独立浏览器 100% 共享指纹与代理）、Noise 加密原生协议直连、纯 HTTP 秒查额度、多语言无头自动登录、防封护盾与 OpenAI 兼容多模态调用。*
+*一套代码覆盖 **macOS 原生桌面端**、**Windows 原生桌面端（Edge WebView2）**、**iPad 11 英寸（横竖双屏原生 App + 全屏 PWA）**、**Android 平板端（Kotlin + PWA）**、**Linux 7×24 云端 API 服务器** 与 **Cloudflare 全球边缘同步中枢**；内置物理隔离多号工作台、全自动同对话顺延制片台、Muse 一致性防崩引擎、无限创意画布、AI 导演提示词工坊与 OpenAI 兼容多模态网关。*
+
+[📖 系统架构地图 (ARCHITECTURE.md)](./ARCHITECTURE.md) · [📱 多端客户端指南 (clients/README.md)](./clients/README.md) · [📝 完整更新日志 (CHANGELOG.md)](./CHANGELOG.md)
 
 </div>
 
@@ -39,14 +42,32 @@
   - [方式 D：Docker 一键部署](#方式-ddocker-一键部署)
 - [五、OpenAI 兼容 API 接口速查](#五openai-兼容-api-接口速查)
 - [六、环境变量配置参考](#六环境变量配置参考)
-- [七、macOS 原生桌面端与内置多号工作台](#七macos-原生桌面端与内置多号工作台)
-- [八、项目目录结构与空壳安全说明](#八项目目录结构与空壳安全说明)
+- [七、多终端软件形态与 11 英寸 iPad 横竖屏适配](#七多终端软件形态与-11-英寸-ipad-横竖屏适配)
+- [八、项目目录结构、模块化架构与空壳安全说明](#八项目目录结构模块化架构与空壳安全说明)
+
+---
+
+## 最新核心能力（v2.5.0 重磅升级）
+
+- **🎬 全自动同对话制片台（交上场景 → 一键连拍并合成）**：
+  - 直接贴上几句话场景想法或带【画幅/胶片/调色/角色硬锁】的专业长脚本，点「🚀 一键自动拆镜 · 同对话连拍并合成」全自动跑完；
+  - 后端 `POST /admin/canvas/parse-script` 自动将全局摄影机/胶片/调色/角色硬锁剥离到通用尾巴，只提取真正要拍的连贯镜头（并自带离线智能切分兜底）；
+  - **真·同一 Muse 对话线程连拍（`muse_thread_url`）+ 尾帧顺延衔接**：整部片留在同一个 Muse 对话上下文中逐镜出片，画风、角色与光线高度一致；中途遇 Muse 反问/选项自动确认续接；单号满额 100% 时自动无感切健康号并携上一镜尾帧 + 全局风格锁接力；
+  - 全部镜头拍完**自动裁去 0.12s 接缝合成完整长片**，且支持随时输入新场景点 **「⏭ 顺延接着拍」** 在原对话里顺延续拍并重新合成。
+- **🧲 Muse 一致性深度强化 & AI 导演 Pro（64K / 史诗全案 / 全局固定参数）**：
+  - 放宽生成与推理上限：最大输出 **64K Tokens**、上下文记忆 **50 轮**、自定义目标字数 **40–12000 字**、创作圣经 **12000 字**；新增「史诗全案 (850–1600字)」、9 项专业增强开关与 4 套一键场景套组；
+  - 新增 **「📌 全局固定参数」** 双层持久化（刷新页面、新建对话、切换画布不再恢复默认）；画布新增 **「📌 视觉锚点锁图」**、**「🧲 防崩锁」**、**「🎯 首尾帧过渡」**、提交前零延迟防雷体检、**「📽 一键拉片拆镜（4 关键帧反推）」** 与 **最高 50 段可视化合片时间轴**（支持 `#1/#2/#3` 自定义标号命名、单镜裁剪秒数、BGM 混音与淡入淡出）。
+- **📱 全终端软件形态 & 11 英寸 iPad 横竖双屏精配**：
+  - 除 macOS 原生客户端外，全新提供 **Windows 原生桌面版**（Edge WebView2 + 系统托盘 + 一键打包 `MuseHub.exe`）、**iPadOS 原生版与全屏 PWA**（专配 11 英寸横屏 `1194×834` & 竖屏 `834×1194`）、**Android 平板原生版与 PWA**；
+  - 画布新增平板**双指捏合缩放/双指平移**、**长按 520ms 唤出右键菜单**、**软键盘 `visualViewport` 自动避让**，并彻底重构悬浮栏布局（左侧 42px 竖向缩放条 + 右上角小地图 + 单行防折行顶栏），杜绝任何尺寸窗口重叠。
+- **🧩 零回归模块化架构重构 & GitHub Actions CI**：
+  - 后端按业务域拆分为 `routers/`（5 大模块）、`schemas.py`、`prompt_builders.py`；前端拆分为 `canvas_actions.js` / `canvas_studio.js` / `canvas_batch.js` / `prompt_studio_tools.js` / `accounts_ops.js` / `platform.js` / `responsive.css`，配套完整 [ARCHITECTURE.md](./ARCHITECTURE.md) 与自动化 CI 检查。
 
 ---
 
 ## 一、界面预览
 
-> 以下全部 8 张 2× Retina 高清截图均在**完全隔离的虚拟沙盒环境**中使用 RFC 2606 / RFC 5737 脱敏演示数据实时渲染，零个人隐私信息，完整呈现最新 `v2.2.0` 的真实界面、交互细节与全部核心能力。
+> 以下全部 8 张 2× Retina 高清截图均在**完全隔离的虚拟沙盒环境**中使用 RFC 2606 / RFC 5737 脱敏演示数据实时渲染，零个人隐私信息，呈现 Muse Hub 核心工作台与管理界面（当前最新版本已升级至 `v2.5.0`）。
 
 ### 1. macOS 原生「Muse 多号实时工作台」（全新独立模块）
 在 `Muse Hub.app` 中直接内嵌真实 `https://muse.ai/` 网页，无需在多个浏览器窗口之间来回切换：
@@ -130,10 +151,10 @@ Muse Hub 支持单机运行，也支持将 **本机 Mac 桌面端**、**Linux 24
 
 ```mermaid
 flowchart LR
-    A["Mac 桌面端 Muse Hub.app<br/>独立防关联 Chrome 窗口 + 菜单栏快控"] <-->|字段级双向增量同步| C["Cloudflare Pages + D1<br/>全球 7×24 云端账号库 / 2FA / 接码"]
-    B["Linux 云服务器 (HTTPS)<br/>7×24 API 网关 + 无头自动登录 + 定时巡检"] <-->|字段级双向增量同步| C
-    D["手机 / 平板 / 任意浏览器<br/>扫码免密直达 + PWA 响应式管理台"] --> B
-    D --> C
+    A["Mac / Windows 原生桌面端<br/>多号隔离工作台 + 无限画布 + 本地后端"] <-->|字段级双向增量同步| C["Cloudflare Pages + D1<br/>全球 7×24 云端账号库 / PWA"]
+    B["Linux 云服务器 (HTTPS)<br/>7×24 API 网关 + 同对话制片引擎 + 巡检"] <-->|字段级双向增量同步| C
+    D["iPad 11 英寸 (横/竖双屏) & Android 平板<br/>原生客户端 / 全屏 PWA · 捏合缩放触控"] --> A
+    D --> B
     E["AI 客户端<br/>Codex / Cherry Studio / Cursor / Open WebUI"] -->|Bearer 专用子 Key /v1/*| B
     B -->|异常 / 低额度 / 巡检日报| F["手机告警推送<br/>Bark / Telegram / 飞书 / 企微"]
 ```
@@ -392,7 +413,18 @@ docker compose up -d --build
 
 ---
 
-## 七、macOS 原生桌面端与内置多号工作台
+## 七、多终端软件形态与 11 英寸 iPad 横竖屏适配
+
+Muse Hub 现已覆盖 4 大原生终端形态与全平台独立 PWA，详细构建与安装命令见 [clients/README.md](./clients/README.md)：
+
+| 终端形态 | 源码与启动方式 | 专属能力与屏幕适配 |
+| :--- | :--- | :--- |
+| **🍎 macOS 原生桌面版** | `desktop/`（`bash desktop/build_app.sh`） | 原生 Swift `WKWebView` + 物理隔离多号实时工作台（`⌘⇧M` / `⌘⇧A`）+ 菜单栏快控 |
+| **🪟 Windows 原生桌面版** | `clients/windows/`（`start_windows.bat` / `build_windows_exe.ps1`） | Edge WebView2 原生窗口 + 系统托盘守护本地后端 + `Ctrl+` 快捷键自动适配 + 一键打包 `MuseHub.exe` |
+| **📱 iPad 版（专配 11" 横竖屏）** | 原生：`clients/ipad/`（`xcodegen generate`）<br>免编译：Safari「添加到主屏幕」全屏 PWA | 专配 11 英寸横屏（`1194×834`）与竖屏（`834×1194`）：双指捏合缩放/平移、长按唤出右键菜单、软键盘自动避让、防锁屏连拍、Split View / Stage Manager 与妙控键盘 `⌘R / ⌘,` |
+| **🤖 Android 平板版** | 原生：`clients/android-tablet/`（Android Studio）<br>免编译：Chrome/Edge「安装应用」PWA | 适配 10"–13" 平板横竖屏无重载旋转、Edge-to-Edge 手势条安全区、相册多选直传与成片直存 `Downloads/MuseHub` |
+
+### macOS 原生桌面端内置多号工作台亮点
 
 源码位于 [desktop/MuseHubApp.swift](./desktop/MuseHubApp.swift)、[desktop/MuseWorkspaceController.swift](./desktop/MuseWorkspaceController.swift) 与矢量图标生成器 [desktop/generate_icon.swift](./desktop/generate_icon.swift)，执行 `bash desktop/build_app.sh` 即可无外部依赖直接编译安装为 `/Applications/Muse Hub.app`：
 
@@ -400,41 +432,41 @@ docker compose up -d --build
   - 左侧极简图标轨 + 可拉伸记忆宽度账号面板（272–580px，双击恢复默认）+ 右侧全幅内嵌真实 `https://muse.ai/` 网页，点任意账号 0ms 秒切；
   - 每个账号独占持久化 `WKWebsiteDataStore`，与独立 Chrome 浏览器 100% 共享指纹、时区、语言与代理路由（支持原生 SOCKS5 直通与前置二级中转），支持同沙盒 OAuth 登录弹窗与自动 Cookie 回写；
   - `⌘⇧M` / `⌘⇧A` 一键在「多号工作台」与「完整管理后台」间丝滑互切，启动按需懒加载提速 2~3 倍。
-- **原生高清 Squircle 应用图标 & 自适应菜单栏图标**：自动生成全 10 套 Retina `.icns` 尺寸；菜单栏实时显示当前运行中的独立浏览器窗口数量；
-- **菜单栏 & 程序坞右键快捷操作**：
-  - ✨ 打开 Muse 多号实时工作台 / ⚙️ 切换完整管理后台
-  - ⚡ 一键打开最佳可用号 / 切换前台 / 关闭全部独立窗口
-  - 📋 从剪贴板一键免登录入库卡密
-  - 🔑 一键复制管理密钥 & 🔗 一键复制免密直达链接（存书签永久免登）
-  - 📱 生成多端扫码访问二维码（`⌘⇧Q`）
-  - 🔄 一键切换本机服务（`⌘1`）与云端节点（`⌘2`）
-  - 🖥 原生全屏（`⌘F`）、页面缩放（`⌘+`/`⌘-`/`⌘0`）与启动磨砂加载过渡
+- **菜单栏 & 程序坞右键快捷操作**：一键打开最佳可用号、剪贴板免登录入库卡密、复制管理密钥与免密直达链接、生成多端扫码访问二维码（`⌘⇧Q`）、一键切换本机服务（`⌘1`）与云端节点（`⌘2`）。
 
 ---
 
-## 八、项目目录结构与空壳安全说明
+## 八、项目目录结构、模块化架构与空壳安全说明
+
+完整模块职责与二次开发速查见 [ARCHITECTURE.md](./ARCHITECTURE.md)：
 
 ```text
 muse-hub/
-├── app.py                   # FastAPI 主应用：OpenAI 兼容网关、管理接口、共用代理编排、鉴权防爆破、告警巡检
-├── muse_protocol.py         # Muse 原生 Noise_XX_25519_AESGCM_SHA256 + Protobuf 直连协议、纯 HTTP 查额度与 .meta.com 邮箱提取
-├── desktop_workspace.py     # 桌面端多号工作台后端模块：WebView 隔离会话、统一指纹下发、托管代理中转与 Cookie 回写
-├── engine.py                # 无头 Chromium CDP 驱动引擎（对话 / 生图 / 视频 / 额度解析 / 会话续签）
-├── store.py                 # 账号池与任务原子存储、智能额度路由、防封与保活配置、前置代理、双向增量合并、7 天快照
-├── browser_profiles.py      # 独立防关联 Chrome 窗口管理 + 多语言无头智能自动登录状态机
-├── browser_fingerprint.py   # 独立 Chrome 与桌面工作台共享的唯一确定性指纹生成器（UA/时区/WebGL/Canvas/Audio/WebRTC）
-├── card_parser.py           # 多格式混合卡密解析去噪、TOTP 2FA 算法与接码验证码提取器
-├── vault_crypto.py          # PBKDF2-HMAC-SHA256 + HMAC 认证加密保险库（.musevault）
-├── config.py / proxy.py     # 环境变量配置、Resin {account} 动态会话模板与全局前置二级链式代理中继
-├── web/                     # 响应式管理台（index.html）+ 三栏多号工作台侧栏（workspace.html / css / js）
-├── cloud/                   # Cloudflare Pages Functions + D1 云端同步版本与部署模板
-├── desktop/                 # macOS 原生 App（MuseHubApp.swift + MuseWorkspaceController.swift + 图标生成器）
-├── deploy/                  # Linux systemd 服务与 Nginx 纯 TCP 443 HTTP/2 反向代理模板
+├── app.py                   # FastAPI 主入口：鉴权防爆破、调度器、核心生命周期与路由挂载
+├── schemas.py               # 全部 Pydantic 请求/响应模型定义（含 muse_thread_url 同对话透传）
+├── prompt_builders.py       # 生图/生视频/防崩锁/首尾帧双约束与多模态提示词封装
+├── routers/                 # 5 大业务域 FastAPI 路由模块（openai_gateway / accounts_admin / media_canvas / prompt_studio / sync_ops）
+├── engine.py                # 无头 Chromium CDP 驱动引擎（对话 / 同线程续拍 / 生图 / 视频 / 额度解析）
+├── muse_protocol.py         # Muse 原生 Noise_XX_25519_AESGCM_SHA256 + Protobuf 直连协议与纯 HTTP 查额度
+├── media_continuity.py      # 离线尾帧提取、4 关键帧拉片、最高 50 段无缝合片/单镜裁剪/BGM 混音
+├── prompt_director.py       # AI 导演 5 大模式、64K 长稿参数、五维优化与创作圣经记忆引擎
+├── llm_providers.py         # 外部多模型 API 适配器（OpenAI / DeepSeek / Claude / Gemini / Ollama）
+├── store.py / *_store.py    # 账号池、任务、画布、对话线程与 AI 导演持久化原子存储层
+├── browser_profiles.py      # 独立防关联 Chrome 窗口管理 + 多语言无头智能自动登录
+├── browser_fingerprint.py   # 独立 Chrome 与桌面工作台共享的唯一确定性指纹生成器
+├── desktop_workspace.py     # macOS 多号工作台后端隔离会话与托管代理中继
+├── card_parser.py / vault_crypto.py / config.py / proxy.py
+├── web/                     # 零构建响应式前端（含 canvas_batch.js / platform.js / responsive.css / sw.js）
+├── desktop/                 # macOS 原生 Swift 客户端（MuseHubApp.swift + MuseWorkspaceController.swift）
+├── clients/                 # 多端原生客户端（windows/ Edge WebView2 · ipad/ 11" SwiftUI · android-tablet/ Kotlin）
+├── cloud/                   # Cloudflare Pages Functions + D1 云端同步版本（由 bash cloud/sync_web.sh 同步）
+├── .github/                 # GitHub Actions 自动化 CI 检查 + Issue / PR 模板
+├── deploy/                  # Linux systemd 服务与 Nginx HTTP/2 反向代理模板
 ├── docs/screenshots/        # 脱敏演示截图（零个人隐私数据）
-├── tools/ & extension/      # 油猴脚本与浏览器 Cookie 导入扩展（v1.0.4，可选 .meta.com 自动识别邮箱）
-├── data/                    # 运行时数据目录（仓库仅含 .gitkeep 与脱敏示例文件）
+├── ARCHITECTURE.md          # 开发者架构与扩展地图
+├── CHANGELOG.md             # 完整版本更新日志
 ├── start.sh                 # 本地一键启停管理脚本
-└── deploy-all.sh            # 本机 + Linux 服务器 + Cloudflare 三端同步发布脚本
+└── deploy-all.sh            # 本机 + Linux 服务器 + Cloudflare 三端一键同步发布脚本
 ```
 
 ### 空壳仓库与安全承诺

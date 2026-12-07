@@ -105,23 +105,23 @@
   border-radius: 7px;
 }
 
-/* 抽屉打开时，画布底部创作台自动平滑左移避让，彻底告别遮挡！ */
+/* 抽屉打开时，宽屏画布底部创作台自动平滑左移并留足左侧缩放条安全距，彻底告别遮挡！ */
 #page-canvas.ps-open .cv-composer {
-  left: calc((100vw - var(--ps-drawer-w, 440px) - 14px) / 2);
-  width: min(860px, calc(100vw - var(--ps-drawer-w, 440px) - 38px));
+  left: calc(64px + (100vw - var(--ps-drawer-w, 440px) - 82px) / 2);
+  width: min(860px, calc(100vw - var(--ps-drawer-w, 440px) - 96px));
   transition: left 0.18s ease, width 0.18s ease;
 }
 
 /* ---------- 2. 画布右侧滑出 AI 导演抽屉 & 一键全屏三栏工坊 ---------- */
 .ps-drawer {
   position: fixed;
-  top: 66px;
-  right: 14px;
-  bottom: 84px;
+  top: calc(62px + env(safe-area-inset-top, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  bottom: calc(var(--dock-safe-h, 74px) + var(--kb-inset, 0px));
   width: 440px;
-  min-width: 360px;
-  max-width: calc(100vw - 32px);
-  z-index: 65;
+  min-width: 340px;
+  max-width: calc(100vw - 28px);
+  z-index: 68;
   display: flex;
   flex-direction: column;
   border-radius: 16px;
@@ -141,13 +141,13 @@
 
 /* 全屏沉浸三栏模式 */
 .ps-drawer.ps-fullscreen {
-  top: 14px;
-  left: 14px;
-  right: 14px;
-  bottom: 78px;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  left: calc(14px + env(safe-area-inset-left, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  bottom: calc(var(--dock-safe-h, 74px) + var(--kb-inset, 0px));
   width: auto !important;
   max-width: none;
-  z-index: 80;
+  z-index: 82;
 }
 
 /* 左侧拖拽调宽手柄 */
@@ -408,8 +408,123 @@
   flex-direction: column;
   gap: 8px;
   flex-shrink: 0;
-  max-height: 310px;
+  max-height: 410px;
   overflow-y: auto;
+}
+.ps-char-ctrl,
+.ps-enh-ctrl {
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+.ps-char-input {
+  width: 72px;
+  height: 25px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-card, #fff);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-align: center;
+}
+.ps-char-input:focus {
+  outline: none;
+  border-color: var(--primary, #2563eb);
+}
+.ps-char-chips,
+.ps-enh-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+.ps-char-chips button,
+.ps-enh-chips button {
+  border: 1px solid var(--border);
+  background: var(--bg-card, #fff);
+  color: var(--text-2, var(--text-muted));
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all .14s ease;
+}
+.ps-char-chips button:hover,
+.ps-enh-chips button:hover {
+  border-color: var(--primary, #2563eb);
+  color: var(--primary, #2563eb);
+}
+.ps-char-chips button.on,
+.ps-enh-chips button.on {
+  background: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  color: #fff;
+}
+.ps-pc-len.is-target {
+  color: var(--primary, #2563eb);
+  font-weight: 700;
+}
+.ps-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ps-batch-bar .ps-pc-btn.serial-star {
+  background: linear-gradient(135deg, #2563eb, #7c3aed);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 700;
+}
+.ps-batch-bar .ps-pc-btn.serial-star:hover {
+  filter: brightness(1.06);
+}
+.ps-preset-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-bottom: 5px;
+  border-bottom: 1px dashed var(--border);
+}
+.ps-preset-row button {
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  background: var(--bg-card, #fff);
+  color: var(--text-1, #0f172a);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all .14s ease;
+}
+.ps-preset-row button:hover {
+  background: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  color: #fff;
+}
+.ps-param-summary-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px dashed rgba(37, 99, 235, 0.26);
+  background: rgba(37, 99, 235, 0.05);
+  color: var(--text-2, var(--text-muted));
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.ps-param-summary-pill:hover {
+  border-color: var(--primary, #2563eb);
+  color: var(--primary, #2563eb);
 }
 .ps-params-panel[hidden],
 .ps-fav-panel[hidden] { display: none !important; }

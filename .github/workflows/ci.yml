@@ -1,0 +1,47 @@
+name: Muse Hub CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  python-check:
+    name: Python 语法与单元测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: 语法编译检查
+        run: python -m py_compile app.py schemas.py prompt_builders.py engine.py store.py media_continuity.py prompt_director.py prompt_studio_store.py routers/*.py
+      - name: 运行 pytest 单元测试
+        run: pytest -q
+
+  frontend-and-mirror-check:
+    name: 前端 JS 语法与云端镜像一致性检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 检查全部前端 JS 语法
+        run: |
+          for f in web/js/*.js web/sw.js; do
+            node --check "$f"
+          done
+      - name: 校验 web/ 与 cloud/public/ 同步一致性
+        run: |
+          diff -u web/index.html cloud/public/index.html
+          diff -u web/workspace.html cloud/public/workspace.html
+          diff -u web/manifest.json cloud/public/manifest.json
+          diff -u web/sw.js cloud/public/sw.js
+          diff -ru web/css cloud/public/static/css
+          diff -ru web/js cloud/public/static/js

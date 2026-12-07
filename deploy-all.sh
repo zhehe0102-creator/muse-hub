@@ -17,6 +17,7 @@ echo "==> [1/4] 同步前端静态资源到 cloud/public/"
 cp -f "$ROOT/web/index.html" "$ROOT/cloud/public/index.html"
 cp -f "$ROOT/web/workspace.html" "$ROOT/cloud/public/workspace.html"
 cp -f "$ROOT/web/manifest.json" "$ROOT/cloud/public/manifest.json"
+cp -f "$ROOT/web/sw.js" "$ROOT/cloud/public/sw.js"
 mkdir -p "$ROOT/cloud/public/static/css" "$ROOT/cloud/public/static/js"
 cp -f "$ROOT/web/icon.svg" "$ROOT/cloud/public/static/icon.svg"
 cp -f "$ROOT/web/css/"*.css "$ROOT/cloud/public/static/css/"
@@ -28,7 +29,7 @@ echo "==> [2/4] 重启本机 Muse Hub 服务"
 if [ -n "$VPS_HOST" ]; then
   echo "==> [3/4] 同步核心代码到远程服务器 ($VPS_HOST:$VPS_DIR) 并重启 muse-hub.service"
   COPYFILE_DISABLE=1 tar -C "$ROOT" -czf - \
-    app.py store.py engine.py browser_profiles.py browser_fingerprint.py \
+    app.py schemas.py prompt_builders.py routers store.py engine.py browser_profiles.py browser_fingerprint.py \
     card_parser.py vault_crypto.py config.py cdp.py proxy.py muse_protocol.py desktop_workspace.py thumbnails.py \
     generation_timing.py media_continuity.py thread_store.py canvas_store.py \
     llm_providers.py prompt_director.py prompt_studio_store.py requirements.txt version.json web \

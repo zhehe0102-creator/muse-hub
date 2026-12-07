@@ -5,9 +5,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     MUSE2API_HOME=/app \
     MUSE2API_HOST=0.0.0.0 \
-    MUSE2API_PORT=18610 \
+    MUSE2API_PORT=18620 \
     MUSE2API_CHROMIUM=/usr/bin/chromium \
-    MUSE2API_CDP_PORT=19210
+    MUSE2API_CDP_PORT=19220
 
 ARG BUILD_SHA=
 ENV MUSE2API_BUILD_SHA=$BUILD_SHA
@@ -33,7 +33,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制代码与必要目录
-COPY admin.html app.py browser_fingerprint.py browser_profiles.py card_parser.py cdp.py config.py engine.py store.py proxy.py muse_protocol.py desktop_workspace.py generation_timing.py thumbnails.py vault_crypto.py media_continuity.py thread_store.py canvas_store.py llm_providers.py prompt_director.py prompt_studio_store.py version.json ./
+COPY admin.html app.py schemas.py prompt_builders.py browser_fingerprint.py browser_profiles.py card_parser.py cdp.py config.py engine.py store.py proxy.py muse_protocol.py desktop_workspace.py generation_timing.py thumbnails.py vault_crypto.py media_continuity.py thread_store.py canvas_store.py llm_providers.py prompt_director.py prompt_studio_store.py version.json ARCHITECTURE.md ./
+COPY routers/ ./routers/
 COPY web/ ./web/
 COPY deploy/ ./deploy/
 COPY extension/ ./extension/
@@ -44,7 +45,10 @@ RUN mkdir -p /app/data/media /app/data/downloads /root/muse2api-profiles
 
 VOLUME ["/app/data"]
 
-EXPOSE 18610
+EXPOSE 18620
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${MUSE2API_PORT:-18620}/healthz" || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "18610"]
+CMD ["sh", "-c", "exec python -m uvicorn app:app --host \"${MUSE2API_HOST:-0.0.0.0}\" --port \"${MUSE2API_PORT:-18620}\" --timeout-keep-alive 75"]

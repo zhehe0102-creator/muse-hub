@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -98,7 +99,7 @@ func extractFrame(videoPath: String, outPath: String, pos: String) {
     exitErr("提取视频帧失败")
 }
 
-func exportComposition(_ comp: AVMutableComposition, to outPath: String) {
+func exportComposition(_ comp: AVMutableComposition, to outPath: String, audioMix: AVAudioMix? = nil, videoComp: AVVideoComposition? = nil) {
     let outURL = URL(fileURLWithPath: outPath)
     try? FileManager.default.removeItem(at: outURL)
     let preset = AVAssetExportPresetHighestQuality
@@ -108,6 +109,8 @@ func exportComposition(_ comp: AVMutableComposition, to outPath: String) {
     exporter.outputURL = outURL
     exporter.outputFileType = .mp4
     exporter.shouldOptimizeForNetworkUse = true
+    if let am = audioMix { exporter.audioMix = am }
+    if let vc = videoComp { exporter.videoComposition = vc }
     // 清空全部容器元数据，防止跨账号文件元数据关联
     exporter.metadata = []
     let sem = DispatchSemaphore(value: 0)
@@ -134,7 +137,7 @@ func stripMetadata(inPath: String, outPath: String) {
     exportComposition(comp, to: outPath)
 }
 
-func concatClips(outPath: String, inputs: [String]) {
+func concatClips(outPath: String, inputs: [String], trimSeamSec: Double = 0.0, bgmPath: String = "", bgmVol: Float = 0.35, fadeSec: Double = 0.0, clipTrims: [Double] = []) {
     if inputs.count < 2 { exitErr("至少需要 2 段视频进行拼接") }
     let comp = AVMutableComposition()
     guard let compV = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -144,16 +147,30 @@ func concatClips(outPath: String, inputs: [String]) {
     var compA: AVMutableCompositionTrack? = nil
     var cursor = CMTime.zero
     var firstTransformSet = false
-    for p in inputs {
+    var renderSize = CGSize(width: 1280, height: 720)
+    var nominalFPS: Float = 30.0
+    for (idx, p) in inputs.enumerated() {
         let asset = AVURLAsset(url: URL(fileURLWithPath: p))
         let dur = asset.duration
-        if !CMTimeGetSeconds(dur).isFinite || CMTimeGetSeconds(dur) <= 0.02 { continue }
-        let range = CMTimeRange(start: .zero, duration: dur)
+        let durSec = CMTimeGetSeconds(dur)
+        if !durSec.isFinite || durSec <= 0.05 { continue }
+        let skipSec = (idx > 0 && trimSeamSec > 0.0) ? min(trimSeamSec, durSec * 0.2) : 0.0
+        let startT = CMTime(seconds: skipSec, preferredTimescale: 600)
+        let availSec = max(0.0, durSec - skipSec)
+        let reqTrim = (idx < clipTrims.count && clipTrims[idx] > 0.1) ? min(clipTrims[idx], availSec) : availSec
+        let segDur = CMTime(seconds: reqTrim, preferredTimescale: 600)
+        if CMTimeGetSeconds(segDur) <= 0.05 { continue }
+        let range = CMTimeRange(start: startT, duration: segDur)
         if let vt = asset.tracks(withMediaType: .video).first {
             do {
                 try compV.insertTimeRange(range, of: vt, at: cursor)
                 if !firstTransformSet {
                     compV.preferredTransform = vt.preferredTransform
+                    let tSize = vt.naturalSize.applying(vt.preferredTransform)
+                    renderSize = CGSize(width: max(64, abs(tSize.width)), height: max(64, abs(tSize.height)))
+                    if vt.nominalFrameRate > 5 && vt.nominalFrameRate <= 120 {
+                        nominalFPS = vt.nominalFrameRate
+                    }
                     firstTransformSet = true
                 }
             } catch {
@@ -168,23 +185,119 @@ func concatClips(outPath: String, inputs: [String]) {
                 try? ca.insertTimeRange(range, of: at, at: cursor)
             }
         }
-        cursor = CMTimeAdd(cursor, dur)
+        cursor = CMTimeAdd(cursor, segDur)
     }
-    exportComposition(comp, to: outPath)
+
+    var audioMix: AVMutableAudioMix? = nil
+    var mixParams: [AVMutableAudioMixInputParameters] = []
+    let totalSec = CMTimeGetSeconds(cursor)
+    if !bgmPath.isEmpty && FileManager.default.fileExists(atPath: bgmPath) && totalSec > 0.2 {
+        let bgmAsset = AVURLAsset(url: URL(fileURLWithPath: bgmPath))
+        let bgmDurSec = CMTimeGetSeconds(bgmAsset.duration)
+        if let bgmTrack = bgmAsset.tracks(withMediaType: .audio).first,
+           bgmDurSec.isFinite && bgmDurSec > 0.1,
+           let compBgm = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            var bgmCursor = CMTime.zero
+            while CMTimeGetSeconds(bgmCursor) < totalSec - 0.02 {
+                let remain = CMTimeSubtract(cursor, bgmCursor)
+                let take = CMTimeMinimum(bgmAsset.duration, remain)
+                if CMTimeGetSeconds(take) <= 0.02 { break }
+                try? compBgm.insertTimeRange(CMTimeRange(start: .zero, duration: take), of: bgmTrack, at: bgmCursor)
+                bgmCursor = CMTimeAdd(bgmCursor, take)
+            }
+            let p = AVMutableAudioMixInputParameters(track: compBgm)
+            let clampedVol = max(0.02, min(1.0, bgmVol))
+            p.setVolume(clampedVol, at: .zero)
+            let audioFade = min(max(fadeSec, 0.8), totalSec * 0.25)
+            if audioFade > 0.1 {
+                let fadeStart = CMTime(seconds: max(0, totalSec - audioFade), preferredTimescale: 600)
+                p.setVolumeRamp(fromStartVolume: clampedVol, toEndVolume: 0.0, timeRange: CMTimeRange(start: fadeStart, duration: CMTime(seconds: audioFade, preferredTimescale: 600)))
+            }
+            mixParams.append(p)
+        }
+    }
+    if !mixParams.isEmpty {
+        let am = AVMutableAudioMix()
+        am.inputParameters = mixParams
+        audioMix = am
+    }
+
+    var videoComp: AVMutableVideoComposition? = nil
+    if fadeSec > 0.05 && totalSec > fadeSec * 2.2 {
+        let vc = AVMutableVideoComposition()
+        vc.renderSize = renderSize
+        vc.frameDuration = CMTime(value: 1, timescale: Int32(max(24, min(60, round(nominalFPS)))))
+        let instr = AVMutableVideoCompositionInstruction()
+        instr.timeRange = CMTimeRange(start: .zero, duration: cursor)
+        let layerInstr = AVMutableVideoCompositionLayerInstruction(assetTrack: compV)
+        layerInstr.setTransform(compV.preferredTransform, at: .zero)
+        let fd = CMTime(seconds: min(fadeSec, 1.5), preferredTimescale: 600)
+        layerInstr.setOpacityRamp(fromStartOpacity: 0.0, toEndOpacity: 1.0, timeRange: CMTimeRange(start: .zero, duration: fd))
+        let outStart = CMTimeSubtract(cursor, fd)
+        layerInstr.setOpacityRamp(fromStartOpacity: 1.0, toEndOpacity: 0.0, timeRange: CMTimeRange(start: outStart, duration: fd))
+        instr.layerInstructions = [layerInstr]
+        vc.instructions = [instr]
+        videoComp = vc
+    }
+
+    exportComposition(comp, to: outPath, audioMix: audioMix, videoComp: videoComp)
+}
+
+func extractKeyframes(videoPath: String, outDir: String, prefix: String, count: Int) {
+    let asset = AVURLAsset(url: URL(fileURLWithPath: videoPath))
+    let durSec = CMTimeGetSeconds(asset.duration)
+    if !durSec.isFinite || durSec <= 0.05 {
+        exitErr("无法读取视频时长")
+    }
+    let n = max(2, min(10, count))
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.2, preferredTimescale: 600)
+    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
+
+    var lines: [String] = []
+    for i in 0..<n {
+        let ratio = (n == 1) ? 0.5 : (Double(i) / Double(n - 1))
+        let sec = max(0.05, min(max(0.05, durSec - 0.08), durSec * (0.04 + ratio * 0.92)))
+        let t = CMTime(seconds: sec, preferredTimescale: 600)
+        if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+            let fname = "\(prefix)_\(i + 1).png"
+            let outURL = URL(fileURLWithPath: outDir).appendingPathComponent(fname)
+            do {
+                try savePNG(cg, to: outURL)
+                lines.append("\(fname)\t\(String(format: "%.2f", sec))")
+            } catch {
+                continue
+            }
+        }
+    }
+    if lines.isEmpty { exitErr("批量提取关键帧失败") }
+    print(lines.joined(separator: "\n"))
 }
 
 let args = CommandLine.arguments
-if args.count < 2 { exitErr("用法: muse-media-tool <extract-frame|concat|strip-meta> ...") }
+if args.count < 2 { exitErr("用法: muse-media-tool <extract-frame|extract-keyframes|concat|concat-adv|strip-meta> ...") }
 switch args[1] {
 case "extract-frame":
     guard args.count >= 4 else { exitErr("参数不足") }
     extractFrame(videoPath: args[2], outPath: args[3], pos: args.count >= 5 ? args[4] : "last")
+case "extract-keyframes":
+    guard args.count >= 6 else { exitErr("参数不足") }
+    extractKeyframes(videoPath: args[2], outDir: args[3], prefix: args[4], count: Int(args[5]) ?? 4)
 case "strip-meta":
     guard args.count >= 4 else { exitErr("参数不足") }
     stripMetadata(inPath: args[2], outPath: args[3])
 case "concat":
     guard args.count >= 5 else { exitErr("参数不足") }
     concatClips(outPath: args[2], inputs: Array(args[3...]))
+case "concat-adv":
+    guard args.count >= 10 else { exitErr("参数不足") }
+    let trimS = Double(args[3]) ?? 0.0
+    let bgmP = args[4] == "-" ? "" : args[4]
+    let bgmV = Float(args[5]) ?? 0.35
+    let fadeS = Double(args[6]) ?? 0.0
+    let trimsSpec = args[7] == "-" ? [] : args[7].split(separator: ",").map { Double($0) ?? 0.0 }
+    concatClips(outPath: args[2], inputs: Array(args[8...]), trimSeamSec: trimS, bgmPath: bgmP, bgmVol: bgmV, fadeSec: fadeS, clipTrims: trimsSpec)
 default:
     exitErr("未知命令: \(args[1])")
 }
@@ -560,8 +673,131 @@ def extract_video_frame(media_dir: str, data_dir: str, video_filename: str, posi
     }
 
 
-def concat_video_clips(media_dir: str, data_dir: str, filenames: list[str]) -> dict:
-    """将多段视频按顺序无缝拼接成完整长视频并原子落盘到 media_dir（全程离线，零上游请求）。"""
+def probe_video_duration(path: str) -> float:
+    """快速本地读取 MP4/MOV 视频真实时长（秒），纯 Python 零外部依赖优先，失败时回退 ffprobe。"""
+    if not path or not os.path.isfile(path):
+        return 0.0
+    try:
+        fsize = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(min(fsize, 524288))
+            tail = b""
+            if fsize > 524288:
+                f.seek(max(0, fsize - 524288))
+                tail = f.read(524288)
+        for chunk in (head, tail):
+            idx = chunk.find(b"mvhd")
+            if idx >= 0 and idx + 36 <= len(chunk):
+                ver = chunk[idx + 4]
+                if ver == 0:
+                    ts, dur = struct.unpack(">II", chunk[idx + 16 : idx + 24])
+                elif ver == 1:
+                    ts, dur = struct.unpack(">IQ", chunk[idx + 24 : idx + 36])
+                else:
+                    ts, dur = 0, 0
+                if ts > 0 and dur > 0:
+                    return round(dur / ts, 2)
+    except Exception:  # noqa: BLE001
+        pass
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            r = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", path],
+                capture_output=True, text=True, timeout=8, check=False,
+            )
+            val = float((r.stdout or "").strip())
+            if val > 0:
+                return round(val, 2)
+        except Exception:  # noqa: BLE001
+            pass
+    return 0.0
+
+
+def extract_video_keyframes(media_dir: str, data_dir: str, filename: str, count: int = 4) -> dict:
+    """离线等距抽取参考视频的 N 张关键帧 PNG（用于一键拉片拆镜，零上游风控请求）。"""
+    fname = safe_media_filename(filename)
+    if not fname:
+        raise ValueError("无效视频文件名")
+    real_root = os.path.realpath(media_dir)
+    src_path = os.path.realpath(os.path.join(real_root, fname))
+    if not src_path.startswith(real_root + os.sep) or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"视频文件不存在: {fname}")
+
+    n = max(2, min(8, int(count or 4)))
+    dur_sec = probe_video_duration(src_path)
+    prefix = f"kf_{int(time.time())}_{secrets.token_hex(3)}"
+    frames: list[dict] = []
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg and dur_sec > 0.2:
+        for i in range(n):
+            ratio = 0.5 if n == 1 else (i / (n - 1))
+            sec = max(0.05, min(max(0.05, dur_sec - 0.08), dur_sec * (0.04 + ratio * 0.92)))
+            out_name = f"{prefix}_{i + 1}.png"
+            out_path = os.path.realpath(os.path.join(real_root, out_name))
+            if not out_path.startswith(real_root + os.sep):
+                continue
+            r = subprocess.run(
+                [ffmpeg, "-nostdin", "-y", "-ss", f"{sec:.3f}", "-i", src_path,
+                 "-frames:v", "1", "-map_metadata", "-1", out_path],
+                capture_output=True, text=True, timeout=25, check=False,
+            )
+            if r.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 128:
+                frames.append({
+                    "filename": out_name,
+                    "sec": round(sec, 2),
+                    "size": os.path.getsize(out_path),
+                })
+    else:
+        tool = _ensure_macos_media_tool(data_dir)
+        if not tool:
+            raise RuntimeError("当前环境缺少 ffmpeg 且不支持原生 AVFoundation 抽帧；Linux 请安装 ffmpeg")
+        r = subprocess.run(
+            [tool, "extract-keyframes", src_path, real_root, prefix, str(n)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"原生关键帧批量提取失败: {(r.stderr or '')[:200]}")
+        for line in (r.stdout or "").splitlines():
+            parts = line.strip().split("\t")
+            if not parts:
+                continue
+            out_name = safe_media_filename(parts[0])
+            if not out_name:
+                continue
+            out_path = os.path.realpath(os.path.join(real_root, out_name))
+            if out_path.startswith(real_root + os.sep) and os.path.isfile(out_path):
+                sec = float(parts[1]) if len(parts) > 1 else 0.0
+                frames.append({
+                    "filename": out_name,
+                    "sec": round(sec, 2),
+                    "size": os.path.getsize(out_path),
+                })
+
+    if not frames:
+        raise RuntimeError("未能从该视频抽取到有效关键帧")
+    return {
+        "frames": frames,
+        "duration_sec": dur_sec,
+        "source_video": fname,
+    }
+
+
+def concat_video_clips(
+    media_dir: str,
+    data_dir: str,
+    filenames: list[str],
+    trim_seam_sec: float = 0.0,
+    bgm_filename: str = "",
+    bgm_volume: float = 0.35,
+    fade_sec: float = 0.0,
+    clip_trims: list[float] | None = None,
+) -> dict:
+    """将多段视频按顺序无缝拼接成完整长视频并原子落盘到 media_dir（全程离线，零上游请求）。
+    支持去接缝重复尾帧（trim_seam_sec）、单镜脚本时长裁剪（clip_trims）、混入本地 BGM（bgm_filename）与淡入淡出（fade_sec）。
+    """
     real_root = os.path.realpath(media_dir)
     paths: list[str] = []
     clean_names: list[str] = []
@@ -577,6 +813,28 @@ def concat_video_clips(media_dir: str, data_dir: str, filenames: list[str]) -> d
     if len(paths) < 2:
         raise ValueError("至少需要 2 段视频才能拼接")
 
+    trim_seam_sec = max(0.0, min(1.0, float(trim_seam_sec or 0.0)))
+    bgm_volume = max(0.05, min(1.0, float(bgm_volume if bgm_volume is not None else 0.35)))
+    fade_sec = max(0.0, min(2.0, float(fade_sec or 0.0)))
+    norm_trims: list[float] = []
+    if isinstance(clip_trims, list):
+        for i in range(len(paths)):
+            try:
+                tv = float(clip_trims[i]) if i < len(clip_trims) and clip_trims[i] is not None else 0.0
+            except (TypeError, ValueError):
+                tv = 0.0
+            norm_trims.append(round(max(0.0, min(300.0, tv)), 2))
+    has_clip_trims = any(t > 0.1 for t in norm_trims)
+    bgm_path = ""
+    if bgm_filename and str(bgm_filename).strip():
+        bfn = safe_media_filename(bgm_filename)
+        if not bfn:
+            raise ValueError(f"无效背景音乐文件名: {bgm_filename}")
+        bfull = os.path.realpath(os.path.join(real_root, bfn))
+        if not bfull.startswith(real_root + os.sep) or not os.path.isfile(bfull):
+            raise FileNotFoundError(f"背景音乐文件不存在: {bfn}")
+        bgm_path = bfull
+
     out_name = f"merged_{int(time.time())}_{secrets.token_hex(3)}.mp4"
     out_path = os.path.realpath(os.path.join(real_root, out_name))
     if not out_path.startswith(real_root + os.sep):
@@ -584,41 +842,92 @@ def concat_video_clips(media_dir: str, data_dir: str, filenames: list[str]) -> d
 
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=".merged-", suffix=".mp4", dir=real_root)
     os.close(tmp_fd)
+    need_adv = bool(trim_seam_sec > 0.01 or bgm_path or fade_sec > 0.05 or has_clip_trims)
     try:
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg:
-            list_fd, list_path = tempfile.mkstemp(suffix=".txt", prefix="muse-concat-")
-            try:
-                with os.fdopen(list_fd, "w", encoding="utf-8") as f:
-                    for p in paths:
-                        escaped = p.replace("'", "'\\''")
-                        f.write(f"file '{escaped}'\n")
-                r = subprocess.run(
-                    [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", list_path,
-                     "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", tmp_path],
-                    capture_output=True, text=True, timeout=90, check=False,
-                )
-                if r.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 1024:
-                    r2 = subprocess.run(
-                        [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", list_path,
-                         "-map_metadata", "-1", "-c:v", "libx264", "-preset", "fast",
-                         "-c:a", "aac", "-movflags", "+faststart", tmp_path],
-                        capture_output=True, text=True, timeout=180, check=False,
-                    )
-                    if r2.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 1024:
-                        raise RuntimeError(f"ffmpeg 拼接失败: {(r2.stderr or r.stderr or '')[:220]}")
-            finally:
+            if not need_adv:
+                list_fd, list_path = tempfile.mkstemp(suffix=".txt", prefix="muse-concat-")
                 try:
-                    if os.path.exists(list_path):
-                        os.remove(list_path)
-                except OSError:
-                    pass
+                    with os.fdopen(list_fd, "w", encoding="utf-8") as f:
+                        for p in paths:
+                            escaped = p.replace("'", "'\\''")
+                            f.write(f"file '{escaped}'\n")
+                    r = subprocess.run(
+                        [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", list_path,
+                         "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", tmp_path],
+                        capture_output=True, text=True, timeout=120, check=False,
+                    )
+                    if r.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 1024:
+                        r2 = subprocess.run(
+                            [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", list_path,
+                             "-map_metadata", "-1", "-c:v", "libx264", "-preset", "fast",
+                             "-c:a", "aac", "-movflags", "+faststart", tmp_path],
+                            capture_output=True, text=True, timeout=240, check=False,
+                        )
+                        if r2.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 1024:
+                            raise RuntimeError(f"ffmpeg 拼接失败: {(r2.stderr or r.stderr or '')[:220]}")
+                finally:
+                    try:
+                        if os.path.exists(list_path):
+                            os.remove(list_path)
+                    except OSError:
+                        pass
+            else:
+                cmd = [ffmpeg, "-nostdin", "-y"]
+                for idx, p in enumerate(paths):
+                    if idx > 0 and trim_seam_sec > 0.01:
+                        cmd.extend(["-ss", f"{trim_seam_sec:.3f}"])
+                    if idx < len(norm_trims) and norm_trims[idx] > 0.1:
+                        cmd.extend(["-t", f"{norm_trims[idx]:.3f}"])
+                    cmd.extend(["-i", p])
+                if bgm_path:
+                    cmd.extend(["-stream_loop", "-1", "-i", bgm_path])
+                n_clips = len(paths)
+                v_inputs = "".join(f"[{i}:v:0]" for i in range(n_clips))
+                est_total = 0.0
+                for i, p in enumerate(paths):
+                    avail = max(0.5, probe_video_duration(p) - (trim_seam_sec if i > 0 else 0.0))
+                    est_total += min(avail, norm_trims[i]) if (i < len(norm_trims) and norm_trims[i] > 0.1) else avail
+                fc_parts = [f"{v_inputs}concat=n={n_clips}:v=1:a=0[vcat]"]
+                v_label = "[vcat]"
+                if fade_sec > 0.05 and est_total > fade_sec * 2.2:
+                    fade_out_st = max(0.1, est_total - fade_sec)
+                    fc_parts.append(f"[vcat]fade=t=in:st=0:d={fade_sec:.2f},fade=t=out:st={fade_out_st:.2f}:d={fade_sec:.2f}[vout]")
+                    v_label = "[vout]"
+                if bgm_path:
+                    bgm_idx = n_clips
+                    af_fade = min(max(fade_sec, 0.8), max(0.5, est_total * 0.25))
+                    af_st = max(0.1, est_total - af_fade)
+                    fc_parts.append(f"[{bgm_idx}:a:0]volume={bgm_volume:.2f},afade=t=out:st={af_st:.2f}:d={af_fade:.2f}[aout]")
+                    cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", v_label, "-map", "[aout]",
+                                "-shortest", "-map_metadata", "-1", "-c:v", "libx264", "-preset", "fast",
+                                "-c:a", "aac", "-movflags", "+faststart", tmp_path])
+                else:
+                    cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", v_label,
+                                "-map_metadata", "-1", "-c:v", "libx264", "-preset", "fast",
+                                "-movflags", "+faststart", tmp_path])
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+                if r.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 1024:
+                    raise RuntimeError(f"ffmpeg 高级合片失败: {(r.stderr or '')[:220]}")
         else:
             tool = _ensure_macos_media_tool(data_dir)
             if not tool:
                 raise RuntimeError("当前环境缺少 ffmpeg 且不支持原生 AVFoundation 拼接；Linux 请安装 ffmpeg")
-            r = subprocess.run([tool, "concat", tmp_path, *paths],
-                               capture_output=True, text=True, timeout=180, check=False)
+            if need_adv:
+                trims_arg = ",".join(f"{t:.2f}" for t in norm_trims) if has_clip_trims else "-"
+                cmd = [
+                    tool, "concat-adv", tmp_path,
+                    f"{trim_seam_sec:.3f}",
+                    bgm_path or "-",
+                    f"{bgm_volume:.3f}",
+                    f"{fade_sec:.3f}",
+                    trims_arg,
+                    *paths,
+                ]
+            else:
+                cmd = [tool, "concat", tmp_path, *paths]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
             if r.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 1024:
                 raise RuntimeError(f"原生视频拼接失败: {(r.stderr or '')[:220]}")
         os.replace(tmp_path, out_path)
@@ -629,6 +938,7 @@ def concat_video_clips(media_dir: str, data_dir: str, filenames: list[str]) -> d
             except OSError:
                 pass
 
+    real_dur = probe_video_duration(out_path)
     return {
         "filename": out_name,
         "path": out_path,
@@ -636,4 +946,6 @@ def concat_video_clips(media_dir: str, data_dir: str, filenames: list[str]) -> d
         "kind": "video",
         "mime": "video/mp4",
         "clips": clean_names,
+        "clip_count": len(clean_names),
+        "duration_sec": real_dur,
     }

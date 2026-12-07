@@ -1,0 +1,19 @@
+name: ✨ 功能建议 (Feature Request)
+description: 提出新功能想法、导演提示词增强、画布工作流或新终端适配需求
+title: "[Feature] "
+labels: [ "enhancement" ]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      placeholder: 你希望解决什么创作或运维问题？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方式
+      placeholder: 描述交互方式、涉及终端（macOS / Windows / iPad / Android 平板）与预期体验
+    validations:
+      required: true

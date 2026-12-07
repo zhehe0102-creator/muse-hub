@@ -215,20 +215,27 @@ const Media = {
   openLightbox(list, startIdx) {
     let idx = startIdx;
     let keyHandler = null;
+    let stopVideoRef = null;
 
     const modal = openModal({
       title: '媒体预览',
       wide: true,
       body: `<div id="lbContent"></div>`,
       footer: `<div id="lbFooter" style="display:flex;gap:8px;flex-wrap:wrap;width:100%;justify-content:flex-end"></div>`,
+      onClose() {
+        if (stopVideoRef) stopVideoRef();
+        if (keyHandler) {
+          document.removeEventListener('keydown', keyHandler);
+          keyHandler = null;
+        }
+      },
       onMount(ov, closeFn) {
         const stopVideo = () => {
           const v = ov.querySelector('video');
           if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
         };
+        stopVideoRef = stopVideo;
         const cleanupClose = () => {
-          stopVideo();
-          if (keyHandler) document.removeEventListener('keydown', keyHandler);
           closeFn();
         };
         ov.querySelector('[data-close]').onclick = cleanupClose;
@@ -276,7 +283,7 @@ const Media = {
             ${isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbExtendVid">⏭ 尾帧续拍</button>` : ''}
             ${isVideo ? `<button type="button" class="btn-ghost btn-sm" id="lbFrameImg">🖼 抽尾帧去改图</button>` : ''}
             <button type="button" class="btn-ghost btn-sm" id="lbToCanvas">🧩 发送到画布</button>
-            <a href="${url}" download="${esc(name)}"><button type="button" class="btn-ghost btn-sm">下载原文件</button></a>
+            <a class="btn-ghost btn-sm" href="${url}" download="${esc(name)}" style="text-decoration:none;display:inline-flex;align-items:center">下载原文件</a>
             <button type="button" class="btn-danger btn-sm" id="lbDel">删除</button>
             <button type="button" class="btn-primary btn-sm" id="lbDone">关闭</button>`;
 
@@ -321,6 +328,7 @@ const Media = {
         };
 
         keyHandler = (e) => {
+          if (!document.body.contains(ov)) return;
           const overlays = document.querySelectorAll('.modal-overlay');
           if (overlays.length && overlays[overlays.length - 1] !== ov) return;
           if (e.key === 'ArrowLeft' && list.length > 1) {
@@ -393,13 +401,30 @@ const Media = {
 };
 
 document.addEventListener('DOMContentLoaded', () => {
+  const MEDIA_PREFS_KEY = 'muse_media_prefs_v1';
+  const loadMediaPrefs = () => {
+    try { return JSON.parse(localStorage.getItem(MEDIA_PREFS_KEY) || '{}') || {}; } catch (_) { return {}; }
+  };
+  const saveMediaPrefs = () => {
+    try { localStorage.setItem(MEDIA_PREFS_KEY, JSON.stringify({ filter: Media.filter, sortMode: Media.sortMode })); } catch (_) {}
+  };
+  const saved = loadMediaPrefs();
+  if (saved.filter && ['all', 'image', 'video'].includes(saved.filter)) {
+    Media.filter = saved.filter;
+  }
+  if (saved.sortMode) {
+    Media.sortMode = saved.sortMode;
+  }
+
   const fbar = $('mediaFilterBar');
   if (fbar) {
+    $$('button[data-mf]', fbar).forEach(b => b.classList.toggle('on', b.dataset.mf === Media.filter));
     fbar.onclick = (e) => {
       const btn = e.target.closest('button[data-mf]');
       if (!btn) return;
       Media.filter = btn.dataset.mf;
       $$('button[data-mf]', fbar).forEach(b => b.classList.toggle('on', b === btn));
+      saveMediaPrefs();
       Media.render();
     };
   }
@@ -413,8 +438,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const sortSel = $('mediaSort');
   if (sortSel) {
+    if (Media.sortMode) sortSel.value = Media.sortMode;
     sortSel.onchange = () => {
       Media.sortMode = sortSel.value;
+      saveMediaPrefs();
       Media.render();
     };
   }

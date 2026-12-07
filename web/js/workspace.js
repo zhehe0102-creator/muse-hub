@@ -221,7 +221,9 @@
     return `${state.filter}|${state.query}|${alSig}|${loSig}|` + list.map((a) => {
       const q = a.quota || {};
       const p = a.proxy || {};
-      return `${a.id}:${a.email || ''}:${a.label || ''}:${a.ok}:${a.cookie_count}:${a.expires_at || 0}:${q.weekly_used_pct ?? ''}:${q.weekly_reset || ''}:${q.extra_left || q.extra_remaining || ''}:${p.server || ''}:${state.liveIds.has(a.id) ? 1 : 0}`;
+      const fp = (a.fingerprint && a.fingerprint.fp_id) || '';
+      const iso = a.isolation || {};
+      return `${a.id}:${a.email || ''}:${a.label || ''}:${a.remark || ''}:${a.pending ? 1 : 0}:${a.ok}:${a.cookie_count}:${a.expires_at || 0}:${q.plan || ''}:${q.weekly_used_pct ?? ''}:${q.weekly_reset || ''}:${q.extra_left || q.extra_remaining || ''}:${p.server || ''}:${fp}:${iso.exit_country || ''}:${state.liveIds.has(a.id) ? 1 : 0}`;
     }).join(';');
   }
 
@@ -321,6 +323,11 @@
     if ($('cntPending')) $('cntPending').textContent = String(pendingCnt);
     if ($('cntBad')) $('cntBad').textContent = String(badCnt);
     if ($('wsToolbar')) $('wsToolbar').hidden = total < 4;
+    // 账号总数 < 4 隐藏筛选栏时，自动复位缓存的非 all 筛选条件，防止列表被锁死为空
+    if (total < 4 && state.filter !== 'all') {
+      state.filter = 'all';
+      try { localStorage.setItem(FILTER_KEY, 'all'); } catch (e) {}
+    }
     renderGuardBar();
     renderAutoLoginBanner();
 

@@ -1,18 +1,42 @@
 {
-  "name": "Muse Hub · 多账号管理与网关",
+  "id": "/admin",
+  "name": "Muse Hub · 多账号创作工作台与 API 网关",
   "short_name": "Muse Hub",
-  "description": "Muse 多账号统一管理、2FA 实时算码、接码凭证与 OpenAI 兼容网关",
+  "description": "Muse 多账号统一管理、无限创意画布、AI 导演提示词工坊与 OpenAI 兼容多模态网关",
   "start_url": "/admin",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "orientation": "any",
   "background_color": "#0b1120",
   "theme_color": "#1d4ed8",
+  "categories": ["productivity", "photo", "video", "utilities"],
   "icons": [
     {
       "src": "/static/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "无限创意画布",
+      "short_name": "画布",
+      "url": "/admin#canvas",
+      "icons": [{ "src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "账号库管理",
+      "short_name": "账号库",
+      "url": "/admin#accounts",
+      "icons": [{ "src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "媒体库素材",
+      "short_name": "媒体库",
+      "url": "/admin#media",
+      "icons": [{ "src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
     }
   ]
 }

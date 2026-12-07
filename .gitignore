@@ -63,7 +63,8 @@ muse2api-profiles/
 .DS_Store
 Thumbs.db
 
-# Archives
+# Archives & Large Demo Videos
 *.zip
 *.tar.gz
 *.tar
+docs/*.mp4

@@ -4,17 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Muse Hub">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#1d4ed8">
 <title>Muse Hub · 多账号管理与 API 网关</title>
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/static/icon.svg">
-<link rel="stylesheet" href="/static/css/base.css">
-<link rel="stylesheet" href="/static/css/layout.css">
-<link rel="stylesheet" href="/static/css/components.css">
-<link rel="stylesheet" href="/static/css/pages.css">
-<link rel="stylesheet" href="/static/css/canvas.css?v=7">
-<link rel="stylesheet" href="/static/css/prompt_studio.css?v=4">
+<link rel="stylesheet" href="/static/css/base.css?v=22">
+<link rel="stylesheet" href="/static/css/layout.css?v=22">
+<link rel="stylesheet" href="/static/css/components.css?v=22">
+<link rel="stylesheet" href="/static/css/pages.css?v=22">
+<link rel="stylesheet" href="/static/css/canvas.css?v=22">
+<link rel="stylesheet" href="/static/css/prompt_studio.css?v=22">
+<link rel="stylesheet" href="/static/css/responsive.css?v=22">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 </head>
 <body>
@@ -107,11 +110,15 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
             OpenAI 兼容快捷接入
           </div>
-          <div class="seg" id="apiSnippetSeg">
-            <button type="button" class="on" data-lang="curl">curl</button>
-            <button type="button" data-lang="python">Python SDK</button>
-            <button type="button" data-lang="node">Node.js</button>
-            <button type="button" data-lang="client">Codex / Cherry</button>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span id="gwPingResult" class="badge mute" hidden></span>
+            <button type="button" class="btn-ghost btn-xs" id="gwPingBtn" onclick="Dashboard.testGatewayPing()" title="实时请求 /v1/models 验证当前 API Base URL 与密钥连通性及延迟">⚡ 一键测通</button>
+            <div class="seg" id="apiSnippetSeg">
+              <button type="button" class="on" data-lang="curl">curl</button>
+              <button type="button" data-lang="python">Python SDK</button>
+              <button type="button" data-lang="node">Node.js</button>
+              <button type="button" data-lang="client">Codex / Cherry</button>
+            </div>
           </div>
         </div>
         <div class="form-row">
@@ -167,6 +174,11 @@
               <input type="file" id="pgChatFile" accept="image/*" hidden onchange="Dashboard.onChatRefChange(this)">
             </label>
             <span id="pgChatRefPreview" class="pg-ref-chip" hidden></span>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;margin-left:auto">
+              <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.fillChatPreset('你好，请用一句话确认当前网关连通正常。')">⚡ 测连通</button>
+              <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.fillChatPreset('帮我构思一段 10 秒电影级赛博雨夜街头运镜提示词（16:9，35mm 镜头，突出冷暖霓虹倒影）。')">🎬 写视频词</button>
+              <button type="button" class="btn-ghost btn-xs" onclick="Dashboard.fillChatPreset('请用 Python OpenAI SDK 给我写一个带重试的流式调用示例。')">🐍 SDK 示例</button>
+            </div>
           </div>
           <div class="pg-input-row mt-2">
             <textarea id="pgChatInput" rows="2" placeholder="输入测试消息（Cmd/Ctrl + Enter 发送）…"></textarea>
@@ -248,7 +260,7 @@
             </div>
             <div class="form-group" style="flex:2;display:flex;align-items:flex-end;padding-bottom:6px">
               <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;font-weight:500">
-                <input type="checkbox" id="pgVidAutoConcat" checked>
+                <input type="checkbox" id="pgVidAutoConcat">
                 <span>尾帧续拍完成后自动离线拼接完整长视频</span>
               </label>
             </div>
@@ -1017,6 +1029,11 @@
       </div>
 
       <div class="card">
+        <div class="card-head"><div class="card-title">📱 多端软件形态与自适应状态（Win / iPad 11" 横竖屏 / 安卓平板）</div></div>
+        <div id="multiDevicePanel" class="hint">正在识别当前终端…</div>
+      </div>
+
+      <div class="card">
         <div class="card-head"><div class="card-title">运行状态</div></div>
         <div id="settingsStatus" class="hint"></div>
       </div>
@@ -1035,6 +1052,8 @@
           <button type="button" class="cv-tool-btn icon-only" id="cvUndoBtn" onclick="Canvas.undo()" title="撤销 (⌘Z)" disabled>↶</button>
           <button type="button" class="cv-tool-btn icon-only" id="cvRedoBtn" onclick="Canvas.redo()" title="重做 (⌘⇧Z)" disabled>↷</button>
           <span class="cv-queue-badge" id="cvQueueBadge" hidden></span>
+          <span class="cv-serial-pill" id="cvSerialPill" hidden></span>
+          <span class="cv-serial-pill" id="cvBatchPill" hidden></span>
         </div>
 
         <div class="cv-bar-pill">
@@ -1045,15 +1064,22 @@
           <button type="button" class="cv-tool-btn" onclick="Canvas.toggleMediaDrawer()" title="从历史媒体库挑选素材加入画布">🗂 媒体库</button>
           <button type="button" class="cv-tool-btn" onclick="Canvas.exportStoryboard()" title="将画布全部分镜与提示词导出为离线 HTML 故事板">📑 故事板</button>
           <span class="cv-tool-sep"></span>
-          <button type="button" class="cv-tool-btn primary" onclick="Canvas.mergeVideos()" title="将选中（或画布中全部）视频按顺序离线无缝拼成完整成片">🎞 合并成片</button>
+          <button type="button" class="cv-tool-btn" onclick="Canvas.openBatchStudio()" title="批量分镜制片台：一次导入多镜脚本、分批多号并发出片、质检续拍并一键按序合成长片">📋 批量制片</button>
+          <button type="button" class="cv-tool-btn primary" onclick="Canvas.mergeVideos()" title="打开可视化合片时间轴，按 #标号 或自由排序离线合成长片">🎞 合并成片</button>
           <button type="button" class="cv-tool-btn" onclick="Canvas.autoLayout()" title="按创作血缘树自动整齐排版">✨ 排版</button>
-          <span class="cv-tool-sep"></span>
-          <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.toggleMiniMap()" title="切换右下角缩略小地图">🗺</button>
-          <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.zoomStep(-0.15)" title="缩小画布">－</button>
-          <span class="cv-zoom-txt" id="cvZoomTxt" onclick="Canvas.resetZoom()" title="点击重置为 100%">100%</span>
-          <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.zoomStep(0.15)" title="放大画布">＋</button>
-          <button type="button" class="cv-tool-btn" onclick="Canvas.fitView()" title="自适应居中显示全部节点">⊡ 适配</button>
+          <input type="search" id="cvNodeFilter" class="cv-node-filter" placeholder="🔍 定位节点…" title="按 #序号、自定义名称或提示词高亮定位节点（回车聚焦）" oninput="Canvas.filterNodes(this.value)" onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();Canvas.focusNextFilteredNode();}">
         </div>
+      </div>
+
+      <!-- 左侧居中竖向视图缩放与快捷控制浮条（彻底杜绝与底部创作台和顶栏重叠） -->
+      <div class="cv-zoom-dock" id="cvZoomDock">
+        <button type="button" class="cv-tool-btn icon-only" onclick="typeof CommandPalette!=='undefined'&&CommandPalette.open()" title="打开全局快捷命令面板 (⌘K)">⌘K</button>
+        <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.toggleMiniMap()" title="切换右上角缩略小地图">🗺</button>
+        <span class="cv-tool-sep"></span>
+        <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.zoomStep(0.15)" title="放大画布">＋</button>
+        <span class="cv-zoom-txt" id="cvZoomTxt" onclick="Canvas.resetZoom()" title="点击重置为 100%">100%</span>
+        <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.zoomStep(-0.15)" title="缩小画布">－</button>
+        <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.fitView()" title="自适应居中显示全部节点">⊡</button>
       </div>
 
       <!-- 多选 / 连线批量浮动工具条 -->
@@ -1129,10 +1155,20 @@
             <div class="ps-params-panel" id="psParamsPanel" hidden>
               <div class="ps-memory-head">
                 <span>🎛 模型思考强度与高级导演参数</span>
-                <div style="display:flex;gap:5px">
+                <div style="display:flex;gap:5px;align-items:center">
+                  <label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;color:var(--primary,#2563eb);cursor:pointer;white-space:nowrap" title="开启后参数将全局永久固定：刷新页面、新建对话或切换画布都不会恢复默认">
+                    <input type="checkbox" id="psPinParamsChk" checked onchange="PromptStudio.togglePinParams(this.checked)">📌 全局固定
+                  </label>
                   <button type="button" class="ps-pc-btn" onclick="PromptStudio.resetParams()">重置默认</button>
                   <button type="button" class="ps-pc-btn primary" onclick="PromptStudio.saveParams(true)">保存生效</button>
                 </div>
+              </div>
+              <div class="ps-preset-row" id="psPresetRow">
+                <span class="ps-param-label">⚡ 场景套组</span>
+                <button type="button" onclick="PromptStudio.applyParamPreset('cinema_steady')" title="电影级稳拍：防变形+音画锚定+不可变身份块+单一运镜+导演详稿">🎬 电影稳拍</button>
+                <button type="button" onclick="PromptStudio.applyParamPreset('safe_fast')" title="防报错极速模式：简洁稳妥+低温度+防冲突+防变形">⚡ 极速不翻车</button>
+                <button type="button" onclick="PromptStudio.applyParamPreset('master_detail')" title="超详精雕长稿：32K输出+自定义800字+光学/物理/音画全开">💎 大师800字</button>
+                <button type="button" onclick="PromptStudio.applyParamPreset('character_lock')" title="角色定妆/改图模式：生图摄影+不可变身份块+光学布光+去AI味">👤 定妆锁脸</button>
               </div>
               <div class="ps-param-row">
                 <label class="ps-param-label">🧠 思考强度</label>
@@ -1159,20 +1195,25 @@
                 </div>
                 <div class="ps-param-item">
                   <label class="ps-param-label">📝 提示词详细度</label>
-                  <select id="psDetailSel" class="ps-sel" onchange="PromptStudio.saveParams(false)">
+                  <select id="psDetailSel" class="ps-sel" onchange="PromptStudio.onDetailSelChange()">
                     <option value="concise">简洁稳妥 (70~140字)</option>
                     <option value="standard" selected>电影标准 (140~260字)</option>
                     <option value="cinematic">导演详稿 (260~520字)</option>
+                    <option value="master">大师精雕 (520~850字)</option>
+                    <option value="epic">史诗全案 (850~1600字)</option>
+                    <option value="custom">🎯 自定义目标字数</option>
                   </select>
                 </div>
                 <div class="ps-param-item">
                   <label class="ps-param-label">🔢 最大输出 / 记忆轮数</label>
                   <div style="display:flex;gap:4px">
-                    <select id="psMaxTokSel" class="ps-sel" onchange="PromptStudio.saveParams(false)" title="单次最大输出 Token">
+                    <select id="psMaxTokSel" class="ps-sel" onchange="PromptStudio.saveParams(false)" title="单次最大输出 Token（支持最高 64K 长分镜与深度推理）">
                       <option value="2048">2K</option>
-                      <option value="4096" selected>4K</option>
-                      <option value="8192">8K</option>
+                      <option value="4096">4K</option>
+                      <option value="8192" selected>8K</option>
                       <option value="16384">16K</option>
+                      <option value="32768">32K</option>
+                      <option value="65536">64K</option>
                     </select>
                     <select id="psTurnsSel" class="ps-sel" onchange="PromptStudio.saveParams(false)" title="每次携带最近对话轮数">
                       <option value="6">6轮</option>
@@ -1180,13 +1221,70 @@
                       <option value="16" selected>16轮</option>
                       <option value="24">24轮</option>
                       <option value="36">36轮</option>
+                      <option value="50">50轮</option>
                     </select>
                   </div>
                 </div>
+                <div class="ps-param-item">
+                  <label class="ps-param-label">🎨 视觉风格基调</label>
+                  <select id="psStyleSel" class="ps-sel" onchange="PromptStudio.saveParams(false)">
+                    <option value="auto" selected>自动跟随需求</option>
+                    <option value="film_realistic">🎞 写实电影胶片</option>
+                    <option value="commercial">💎 高端商业广告</option>
+                    <option value="cyberpunk">🌃 赛博雨夜霓虹</option>
+                    <option value="guofeng">🏮 东方新国风美学</option>
+                    <option value="anime">🌸 剧场版日系动漫</option>
+                    <option value="noir">🕵️ 暗黑悬疑电影</option>
+                    <option value="macro_doc">🌿 自然微距纪录片</option>
+                  </select>
+                </div>
+                <div class="ps-param-item">
+                  <label class="ps-param-label">🗂 每次输出方案 / 镜头数</label>
+                  <select id="psVariantSel" class="ps-sel" onchange="PromptStudio.saveParams(false)">
+                    <option value="1" selected>1 版（精准单稿）</option>
+                    <option value="2">2 版（A/B 对比挑选）</option>
+                    <option value="3">3 版（3 镜头 / 3 方案）</option>
+                    <option value="4">4 版（4 镜头 40s 短片）</option>
+                    <option value="6">6 版（6 镜头 60s 长片）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="ps-char-ctrl">
+                <div class="ps-param-row" style="gap:6px">
+                  <label class="ps-param-label">📏 指定提示词字数 <span class="text-muted" style="font-weight:500">(填 0 按档位自动，支持 40~12000 字)</span></label>
+                  <div style="display:inline-flex;align-items:center;gap:4px">
+                    <input type="number" id="psTargetCharsInput" class="ps-char-input" min="0" max="12000" step="50" value="0" placeholder="0=自动" onchange="PromptStudio.onTargetCharsInput(this.value)">
+                    <span class="text-muted" style="font-size:11px">字</span>
+                  </div>
+                </div>
+                <div class="ps-char-chips" id="psCharChips">
+                  <button type="button" data-chars="0" onclick="PromptStudio.setTargetChars(0)">自动</button>
+                  <button type="button" data-chars="150" onclick="PromptStudio.setTargetChars(150)">150字</button>
+                  <button type="button" data-chars="300" onclick="PromptStudio.setTargetChars(300)">300字</button>
+                  <button type="button" data-chars="500" onclick="PromptStudio.setTargetChars(500)">500字</button>
+                  <button type="button" data-chars="800" onclick="PromptStudio.setTargetChars(800)">800字</button>
+                  <button type="button" data-chars="1500" onclick="PromptStudio.setTargetChars(1500)">1500字</button>
+                  <button type="button" data-chars="3000" onclick="PromptStudio.setTargetChars(3000)">3000字</button>
+                  <button type="button" data-chars="5000" onclick="PromptStudio.setTargetChars(5000)">5000字</button>
+                </div>
+              </div>
+              <div class="ps-enh-ctrl">
+                <label class="ps-param-label" style="display:block;margin-bottom:5px">⚙️ 提示词精准增强开关（多选自由组合，每轮自动注入）</label>
+                <div class="ps-enh-chips" id="psEnhancerChips">
+                  <button type="button" data-enh="muse_stability" onclick="PromptStudio.toggleEnhancer('muse_stability')" title="专为 Meta Muse 优化：机位与主体动作解耦、固定光照防频闪、五官服装防变形约束">🧲 Muse防变形锁</button>
+                  <button type="button" data-enh="audio_anchor" onclick="PromptStudio.toggleEnhancer('audio_anchor')" title="利用 Muse 原生音画同步特性，补全环境底噪与动作拟音，反向锚定物理时序一致性">🔊 音画物理锚定</button>
+                  <button type="button" data-enh="anti_conflict" onclick="PromptStudio.toggleEnhancer('anti_conflict')" title="消除运镜打架、秒数冲突和虚假参考图指令，大幅降低报错与反问">🛡 防冲突自检</button>
+                  <button type="button" data-enh="single_cam" onclick="PromptStudio.toggleEnhancer('single_cam')" title="每个镜头只锁定 1 条丝滑物理运镜主轴，杜绝画面抽搐跳切">🎥 单一主运镜</button>
+                  <button type="button" data-enh="optics" onclick="PromptStudio.toggleEnhancer('optics')" title="自动补充真实焦段、浅景深散景、主/轮廓布光方向与色温对比">📷 光学焦段布光</button>
+                  <button type="button" data-enh="physics" onclick="PromptStudio.toggleEnhancer('physics')" title="细化重力、发丝衣摆气流、皮肤真实肌理与眼神微表情">💨 物理微表情</button>
+                  <button type="button" data-enh="de_ai" onclick="PromptStudio.toggleEnhancer('de_ai')" title="剔除空洞AI套话，转为真实胶片颗粒与材质细节">✨ 去AI塑料味</button>
+                  <button type="button" data-enh="timeline" onclick="PromptStudio.toggleEnhancer('timeline')" title="按首帧定调→中段推进→尾帧落幅编排，极利于尾帧续拍">⏱ 起承转合节奏</button>
+                  <button type="button" data-enh="lock_subject" onclick="PromptStudio.toggleEnhancer('lock_subject')" title="在每张卡片里逐字复用不可变角色身份块，防止多镜换脸漂移">🔒 不可变身份块</button>
+                </div>
               </div>
               <div>
-                <label class="ps-param-label" style="display:block;margin-bottom:4px">🧾 自定义全局导演补充规则（可选，每轮自动遵守）</label>
-                <textarea id="psCustomSysInput" class="ps-memory-textarea" style="min-height:46px" placeholder="例如：偏好 35mm 柯达胶片冷暖对比、全程杜绝慢动作剪辑、主体人脸保持自然真实纹理…"></textarea>
+                <label class="ps-param-label" style="display:block;margin-bottom:4px">🧾 自定义全局导演补充规则（可选，每轮自动遵守，最高 10000 字）</label>
+                <textarea id="psCustomSysInput" class="ps-memory-textarea" style="min-height:46px" placeholder="例如：偏好 35mm 柯达胶片冷暖对比、全程杜绝慢动作剪辑、主体人脸保持自然真实纹理…" onchange="PromptStudio.saveParams(false)" onblur="PromptStudio.saveParams(false)"></textarea>
               </div>
             </div>
 
@@ -1217,11 +1315,15 @@
 
             <div class="ps-composer">
               <div class="ps-ctx-banner" id="psCtxBanner"><span class="ps-ctx-dot"></span><span>画布实时联动已就绪</span></div>
+              <button type="button" class="ps-param-summary-pill" id="psParamSummaryPill" onclick="PromptStudio.toggleParamsPanel()" title="点击快速展开/收起高级导演参数与字数设置"></button>
               <div class="ps-quick-pills">
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('请根据当前主角设定，帮我生成一张「纯净中性灰背景的角色三视图定妆表（正面 + 3/4 侧面 + 背面，平光无遮挡，清晰展示五官骨骼、发型与服装面料）」生图提示词卡片，方便我生成后设为画布视觉锚点锁定全片一致性')">👤 角色三视图定妆</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('为上一版视频提示词补充「音画物理锚定层」（明确环境底噪、与动作同步的拟音、明确有无配乐）和「机位与主体动作解耦」防漂移锁词，大幅提升 Muse 视频稳定性')">🔊 音画防崩加固</button>
                 <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('把上一版提示词的运镜放慢放稳，增加电影级物理真实感与景深层次')">🎥 运镜更稳</button>
                 <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('加强人物外貌、服装面料与光线一致性锁词，防止画面中途变形穿帮')">🔒 锁人物一致</button>
                 <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('去除空洞堆砌词和AI塑料味，替换为真实的光学焦段、材质肌理与物理细节')">✨ 去AI味</button>
-                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('按这个设定帮我拆成 3 个首尾衔接的连贯分镜，每个镜头独立给出卡片')">🎞 拆3分镜</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('按这个设定帮我拆成 4 个首尾严密衔接的 10 秒连贯分镜（总长 40 秒），每个镜头独立给出卡片，确保可直接一键串行连拍成片')">🎞 拆4镜(40s)</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('在保留核心主体与单一主运镜的前提下，把上一版提示词扩写得更加丰富、精准、充满电影级光影与物理细节')">💎 丰富加细节</button>
                 <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('把上一版压缩精简到 120 字以内，只留最核心主体与单一运镜，提高出片稳定性')">✂️ 精简稳出片</button>
                 <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('帮我再出一版精炼地道的英文影视提示词卡片')">🌐 英文版</button>
                 <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('把画布输入框里目前的草稿检查一遍，消除所有时长/参考图冲突并重写成可直接出片版本')">🛠 消草稿冲突</button>
@@ -1269,7 +1371,9 @@
             <button type="button" class="cv-prompt-clear" id="cvPromptClear" onclick="Canvas.clearPromptInput()" title="清空提示词" hidden>×</button>
           </div>
         </div>
+        <div class="cv-anchor-bar" id="cvAnchorBar" hidden></div>
         <div class="cv-ctx-row" id="cvCtxRow" hidden></div>
+        <div class="cv-lint-bar" id="cvLintBar" hidden></div>
         <div class="cv-style-row" id="cvStyleRow" hidden>
           <button type="button" class="cv-style-chip" onclick="Canvas.appendStylePreset('电影级 35mm 胶片质感，柔和丁达尔光影，浅景深自然散景')">🎬 电影胶片</button>
           <button type="button" class="cv-style-chip" onclick="Canvas.appendStylePreset('极简商业棚拍，柔和漫反射布光，干净质感细节，8K 超清')">📸 商业棚拍</button>
@@ -1299,6 +1403,12 @@
               <option value="8">8 秒</option>
               <option value="10">10 秒</option>
             </select>
+            <label id="cvConsistWrap" title="自动注入 Muse 专精防变形、身份拓扑锁与抗频闪时序约束（推荐保持开启）" hidden style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;color:var(--text-2);cursor:pointer;white-space:nowrap;padding:0 4px">
+              <input type="checkbox" id="cvConsistChk" checked onchange="Canvas.setConsistencyLock(this.checked)">🧲 防崩锁
+            </label>
+            <label id="cvAutoConcatWrap" title="开启后尾帧续拍完成会自动生成合并成片；关闭后仅保留独立片段，方便用「🎞 合并成片」按序自选合成" hidden style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;color:var(--text-2);cursor:pointer;white-space:nowrap;padding:0 4px">
+              <input type="checkbox" id="cvAutoConcatChk" onchange="Canvas.setAutoConcat(this.checked)">🔗 自动合片
+            </label>
             <select id="cvBatchSel" class="cv-mini-sel" title="单次并行抽卡数量（自动走多号轮换防封池并发）" onchange="Canvas.setBatchCount(this.value)">
               <option value="1">×1</option>
               <option value="2">×2 并行</option>
@@ -1326,15 +1436,21 @@
 <div id="modalRoot"></div>
 <div class="cv-ctx-menu" id="cvCtxMenu" hidden></div>
 
-<script defer src="/static/js/core.js"></script>
-<script defer src="/static/js/dashboard.js"></script>
-<script defer src="/static/js/accounts.js"></script>
-<script defer src="/static/js/import.js"></script>
-<script defer src="/static/js/tasks.js"></script>
-<script defer src="/static/js/media.js"></script>
-<script defer src="/static/js/canvas.js?v=10"></script>
-<script defer src="/static/js/prompt_studio.js?v=5"></script>
-<script defer src="/static/js/settings.js?v=2"></script>
-<script defer src="/static/js/app.js"></script>
+<script defer src="/static/js/core.js?v=22"></script>
+<script defer src="/static/js/platform.js?v=22"></script>
+<script defer src="/static/js/dashboard.js?v=22"></script>
+<script defer src="/static/js/accounts.js?v=22"></script>
+<script defer src="/static/js/accounts_ops.js?v=22"></script>
+<script defer src="/static/js/import.js?v=22"></script>
+<script defer src="/static/js/tasks.js?v=22"></script>
+<script defer src="/static/js/media.js?v=22"></script>
+<script defer src="/static/js/canvas.js?v=22"></script>
+<script defer src="/static/js/canvas_actions.js?v=22"></script>
+<script defer src="/static/js/canvas_studio.js?v=22"></script>
+<script defer src="/static/js/canvas_batch.js?v=23"></script>
+<script defer src="/static/js/prompt_studio.js?v=22"></script>
+<script defer src="/static/js/prompt_studio_tools.js?v=22"></script>
+<script defer src="/static/js/settings.js?v=22"></script>
+<script defer src="/static/js/app.js?v=22"></script>
 </body>
 </html>

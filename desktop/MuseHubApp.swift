@@ -48,6 +48,10 @@ final class AppConfig {
             if parts.count == 2 {
                 let k = String(parts[0]).trimmingCharacters(in: .whitespaces)
                 var v = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                // 去除非引号包裹时的行尾注释（如 18620 # port）
+                if !v.hasPrefix("'") && !v.hasPrefix("\""), let hashIdx = v.firstIndex(of: "#") {
+                    v = String(v[..<hashIdx]).trimmingCharacters(in: .whitespaces)
+                }
                 v = v.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
                 map[k] = v
             }
@@ -57,8 +61,9 @@ final class AppConfig {
 
     static func localBaseURL() -> String {
         let env = readDotEnv()
-        let port = env["MUSE2API_PORT"] ?? "18620"
-        return "http://127.0.0.1:\(port)"
+        let rawPort = (env["MUSE2API_PORT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let portNum = Int(rawPort).flatMap { (1...65535).contains($0) ? $0 : nil } ?? 18620
+        return "http://127.0.0.1:\(portNum)"
     }
 
     static func localAPIKey() -> String {
@@ -664,7 +669,10 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     private func ensureLocalServiceRunning(completion: @escaping (Bool) -> Void) {
-        let healthURL = URL(string: "\(AppConfig.localBaseURL())/healthz")!
+        guard let healthURL = URL(string: "\(AppConfig.localBaseURL())/healthz") else {
+            completion(false)
+            return
+        }
         checkHealth(url: healthURL) { alive in
             if alive {
                 completion(true)

@@ -10,17 +10,63 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import secrets
+import socket
 import tempfile
 import threading
 import time
+import urllib.parse
 from typing import Any, Iterator
 
 import requests
+
+
+_BLOCKED_METADATA_HOSTS = {
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "100.100.100.200",
+}
+
+
+def _validate_provider_url(url: str) -> str:
+    """拦截云元数据地址（169.254.0.0/16、fe80::/10、metadata.*）与非法协议，防范 SSRF。"""
+    u = (url or "").strip()
+    parsed = urllib.parse.urlsplit(u)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("API Base URL 必须为合法的 http:// 或 https:// 地址")
+    host = parsed.hostname.strip().lower()
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+        raise ValueError("已拦截受保护的云元数据或内部地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError("已拦截链路本地或保留网段地址")
+    except ValueError as exc:
+        if "已拦截" in str(exc):
+            raise
+        # 域名解析预检，防止解析至 169.254.0.0/16 等云元数据段
+        try:
+            for info in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM):
+                addr = info[4][0]
+                ip = ipaddress.ip_address(addr)
+                if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+                    raise ValueError("目标域名解析至受保护的链路本地/云元数据地址，已拒绝请求")
+        except socket.gaierror:
+            pass
+    return u
+
+
+def _safe_model_segment(model: str) -> str:
+    m = (model or "").strip()
+    if not m or ".." in m or "/" in m or "\\" in m or "?" in m or "#" in m:
+        raise ValueError("无效的模型名称")
+    return urllib.parse.quote(m, safe=".-_:")
 
 
 BUILTIN_MUSE_PROVIDER_ID = "builtin_muse"
@@ -489,7 +535,7 @@ def _extract_delta_text(val: Any) -> str:
 def fetch_provider_models(provider: dict[str, Any], proxy_url: str | None = None) -> list[str]:
     """向外部 API 拉取可用模型列表。"""
     protocol = (provider.get("protocol") or "openai").lower()
-    base_url = _normalize_base_url(provider.get("base_url") or "", protocol)
+    base_url = _validate_provider_url(_normalize_base_url(provider.get("base_url") or "", protocol))
     api_key = (provider.get("api_key") or "").strip()
     proxies = _proxies_dict(proxy_url if provider.get("use_proxy") else None)
     timeout = min(30, int(provider.get("timeout") or 30))
@@ -501,7 +547,7 @@ def fetch_provider_models(provider: dict[str, Any], proxy_url: str | None = None
         last_err = ""
         resp = None
         for url in _openai_url_candidates(base_url, "/models"):
-            resp = requests.get(url, headers=headers, timeout=timeout, proxies=proxies)
+            resp = requests.get(url, headers=headers, timeout=timeout, proxies=proxies, allow_redirects=False)
             if resp.status_code < 400:
                 break
             last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
@@ -520,8 +566,10 @@ def fetch_provider_models(provider: dict[str, Any], proxy_url: str | None = None
 
     if protocol == "gemini":
         url = f"{base_url}/v1beta/models"
-        params = {"key": api_key} if api_key else {}
-        resp = requests.get(url, params=params, timeout=timeout, proxies=proxies)
+        headers = {"Accept": "application/json"}
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+        resp = requests.get(url, headers=headers, timeout=timeout, proxies=proxies, allow_redirects=False)
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
         data = resp.json()
@@ -542,7 +590,7 @@ def fetch_provider_models(provider: dict[str, Any], proxy_url: str | None = None
             "anthropic-version": "2023-06-01",
             "Accept": "application/json",
         }
-        resp = requests.get(url, headers=headers, timeout=timeout, proxies=proxies)
+        resp = requests.get(url, headers=headers, timeout=timeout, proxies=proxies, allow_redirects=False)
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
         data = resp.json()
@@ -661,10 +709,11 @@ def stream_external_llm(
     max_tokens: int = 4096,
     reasoning_effort: str = "auto",
     proxy_url: str | None = None,
+    stop_event: threading.Event | None = None,
 ) -> Iterator[dict[str, str]]:
     """流式调用外部大模型，逐块产出 {"type": "delta"|"reasoning", "text": "..."}。"""
     protocol = (provider.get("protocol") or "openai").lower()
-    base_url = _normalize_base_url(provider.get("base_url") or "", protocol)
+    base_url = _validate_provider_url(_normalize_base_url(provider.get("base_url") or "", protocol))
     api_key = (provider.get("api_key") or "").strip()
     supports_vision = bool(provider.get("supports_vision", True))
     proxies = _proxies_dict(proxy_url if provider.get("use_proxy") else None)
@@ -701,7 +750,7 @@ def stream_external_llm(
         for idx_u, url in enumerate(urls):
             retried_strip = False
             while True:
-                with requests.post(url, headers=headers, json=body, stream=True, timeout=timeout, proxies=proxies) as resp:
+                with requests.post(url, headers=headers, json=body, stream=True, timeout=timeout, proxies=proxies, allow_redirects=False) as resp:
                     if resp.status_code >= 400:
                         err_body = resp.content[:600].decode("utf-8", errors="replace")
                         last_err = f"上游返回 HTTP {resp.status_code}: {err_body[:360]}"
@@ -731,7 +780,44 @@ def stream_external_llm(
                         return
 
                     in_think = False
+                    think_buf = ""
+
+                    def _flush_think_text(chunk_str: str, final: bool = False):
+                        nonlocal in_think, think_buf
+                        s = think_buf + chunk_str
+                        think_buf = ""
+                        out_events: list[dict[str, str]] = []
+                        while s:
+                            tag = "</think>" if in_think else "<think>"
+                            idx = s.find(tag)
+                            if idx >= 0:
+                                head = s[:idx]
+                                if head:
+                                    out_events.append({"type": "reasoning" if in_think else "delta", "text": head})
+                                in_think = not in_think
+                                s = s[idx + len(tag):]
+                                continue
+                            # 若末尾可能是未闭合的 <think> / </think> 前缀，暂存至下一 chunk 合并判定
+                            if not final:
+                                keep = 0
+                                max_k = min(len(tag) - 1, len(s))
+                                for k in range(max_k, 0, -1):
+                                    if tag.startswith(s[-k:]):
+                                        keep = k
+                                        break
+                                if keep:
+                                    emit = s[:-keep]
+                                    if emit:
+                                        out_events.append({"type": "reasoning" if in_think else "delta", "text": emit})
+                                    think_buf = s[-keep:]
+                                    break
+                            out_events.append({"type": "reasoning" if in_think else "delta", "text": s})
+                            break
+                        return out_events
+
                     for raw_line in _iter_utf8_lines(resp):
+                        if stop_event is not None and stop_event.is_set():
+                            return
                         line = raw_line.strip()
                         if not line or not line.startswith("data:"):
                             continue
@@ -755,30 +841,11 @@ def stream_external_llm(
                             yield {"type": "reasoning", "text": rc}
                         txt = _extract_delta_text(delta.get("content"))
                         if txt:
-                            s = str(txt)
-                            if "<think>" in s:
-                                in_think = True
-                                before, _, after = s.partition("<think>")
-                                if before:
-                                    yield {"type": "delta", "text": before}
-                                if "</think>" in after:
-                                    in_think = False
-                                    th, _, rest = after.partition("</think>")
-                                    if th:
-                                        yield {"type": "reasoning", "text": th}
-                                    if rest:
-                                        yield {"type": "delta", "text": rest}
-                                elif after:
-                                    yield {"type": "reasoning", "text": after}
-                            elif "</think>" in s and in_think:
-                                in_think = False
-                                th, _, rest = s.partition("</think>")
-                                if th:
-                                    yield {"type": "reasoning", "text": th}
-                                if rest:
-                                    yield {"type": "delta", "text": rest}
-                            else:
-                                yield {"type": "reasoning" if in_think else "delta", "text": s}
+                            for ev in _flush_think_text(str(txt), final=False):
+                                yield ev
+                    if think_buf:
+                        for ev in _flush_think_text("", final=True):
+                            yield ev
                     return
         raise RuntimeError(last_err or "请求外部模型失败")
 
@@ -810,7 +877,7 @@ def stream_external_llm(
             body["system"] = system_prompt
         retried = False
         while True:
-            with requests.post(url, headers=headers, json=body, stream=True, timeout=timeout, proxies=proxies) as resp:
+            with requests.post(url, headers=headers, json=body, stream=True, timeout=timeout, proxies=proxies, allow_redirects=False) as resp:
                 if resp.status_code >= 400:
                     err_body = resp.content[:600].decode("utf-8", errors="replace")
                     if resp.status_code == 400 and has_thinking and not retried:
@@ -821,6 +888,8 @@ def stream_external_llm(
                         continue
                     raise RuntimeError(f"Anthropic 返回 HTTP {resp.status_code}: {err_body[:360]}")
                 for raw_line in _iter_utf8_lines(resp):
+                    if stop_event is not None and stop_event.is_set():
+                        return
                     if not raw_line:
                         continue
                     line = raw_line.strip()
@@ -844,10 +913,12 @@ def stream_external_llm(
                 return
 
     if protocol == "gemini":
-        url = f"{base_url}/v1beta/models/{model}:streamGenerateContent"
+        safe_m = _safe_model_segment(model)
+        url = f"{base_url}/v1beta/models/{safe_m}:streamGenerateContent"
         params = {"alt": "sse"}
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if api_key:
-            params["key"] = api_key
+            headers["x-goog-api-key"] = api_key
         gen_cfg: dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens or 4096}
         gem_budget = {"off": 0, "low": 2048, "medium": 8192, "high": 16384}
         has_thinking = False
@@ -862,7 +933,7 @@ def stream_external_llm(
             body["system_instruction"] = {"parts": [{"text": system_prompt}]}
         retried = False
         while True:
-            with requests.post(url, params=params, json=body, stream=True, timeout=timeout, proxies=proxies) as resp:
+            with requests.post(url, headers=headers, params=params, json=body, stream=True, timeout=timeout, proxies=proxies, allow_redirects=False) as resp:
                 if resp.status_code >= 400:
                     err_body = resp.content[:600].decode("utf-8", errors="replace")
                     if resp.status_code == 400 and has_thinking and not retried:
@@ -872,6 +943,8 @@ def stream_external_llm(
                         continue
                     raise RuntimeError(f"Gemini 返回 HTTP {resp.status_code}: {err_body[:360]}")
                 for raw_line in _iter_utf8_lines(resp):
+                    if stop_event is not None and stop_event.is_set():
+                        return
                     if not raw_line:
                         continue
                     line = raw_line.strip()

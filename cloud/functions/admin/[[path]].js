@@ -96,12 +96,28 @@ function parseCookieText(text) {
   return out;
 }
 
-function checkAuth(request, env) {
+async function timingSafeEqualStr(a, b) {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(a || ""))),
+    crypto.subtle.digest("SHA-256", enc.encode(String(b || ""))),
+  ]);
+  const ua = new Uint8Array(ha);
+  const ub = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < ua.length; i++) diff |= ua[i] ^ ub[i];
+  return diff === 0;
+}
+
+async function checkAuth(request, env) {
   const expected = String(env.MUSE2API_KEY || "").trim();
-  if (!expected) return true;
+  // Fail-Closed：云端公网节点未配置 MUSE2API_KEY 时严禁裸奔放行
+  if (!expected) return { ok: false, status: 503, message: "云端节点未配置 MUSE2API_KEY，已拒绝访问（Fail-Closed 安全保护）" };
   const auth = request.headers.get("Authorization") || "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  return token === expected;
+  const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  if (!token) return { ok: false, status: 401, message: "缺少 Authorization: Bearer <key>" };
+  const matched = await timingSafeEqualStr(token, expected);
+  return matched ? { ok: true } : { ok: false, status: 401, message: "API Key 无效或未输入" };
 }
 
 async function readJsonBody(request) {
@@ -121,8 +137,9 @@ export async function onRequest(context) {
     return new Response(null, { status: 204 });
   }
 
-  if (!checkAuth(request, env)) {
-    return errResp("API Key 无效或未输入", 401);
+  const authRes = await checkAuth(request, env);
+  if (!authRes.ok) {
+    return errResp(authRes.message, authRes.status);
   }
 
   const db = env.DB;

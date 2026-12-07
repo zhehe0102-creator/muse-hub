@@ -4,6 +4,18 @@
    ============================================ */
 
 const CV_PROMPT_H_STORE = 'muse_cv_prompt_h';
+const CV_AUTO_CONCAT_STORE = 'muse_cv_auto_concat';
+const CV_PREFS_STORE = 'muse_cv_prefs_v1';
+
+function _loadCanvasPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CV_PREFS_STORE) || 'null');
+    return (raw && typeof raw === 'object') ? raw : {};
+  } catch (_) {
+    return {};
+  }
+}
+const _INIT_CV_PREFS = _loadCanvasPrefs();
 
 const Canvas = {
   _inited: false,
@@ -22,19 +34,46 @@ const Canvas = {
   edges: [],
   selectedIds: new Set(),
   selectedEdgeId: null,
-  showMiniMap: false,
+  showMiniMap: Boolean(_INIT_CV_PREFS.showMiniMap),
   _readyAccounts: [],
 
   // 撤销 / 重做历史栈
   _undoStack: [],
   _redoStack: [],
 
-  // 底部魔法创作台状态
-  kind: 'image',             // 'image' | 'video'
-  vidEditMode: 'extend_last_frame', // 默认优先最稳的尾帧无缝续拍，支持随时切换 'video_edit'
-  autoConcat: true,
-  batchCount: 1,             // 1 | 2 | 4
+  // 底部魔法创作台状态（全部持久化记住，刷新页面或切画布绝不重置默认）
+  kind: _INIT_CV_PREFS.kind === 'video' ? 'video' : 'image',
+  vidEditMode: _INIT_CV_PREFS.vidEditMode === 'video_edit' ? 'video_edit' : 'extend_last_frame',
+  img2vidMode: _INIT_CV_PREFS.img2vidMode === 'start_end_frame' ? 'start_end_frame' : 'auto',
+  autoConcat: localStorage.getItem(CV_AUTO_CONCAT_STORE) === '1',
+  consistencyLock: _INIT_CV_PREFS.consistencyLock !== false,
+  autoAttachAnchors: _INIT_CV_PREFS.autoAttachAnchors !== false,
+  batchCount: Math.max(1, Math.min(4, Number(_INIT_CV_PREFS.batchCount || 1))),
+  _savedAccountId: String(_INIT_CV_PREFS.accountId || ''),
   enhancing: false,
+  _serialState: null,        // 一键串行自动连拍状态机 {active, stopped, cards, idx, shotNodes, boardId, failedIdx}
+
+  _savePrefs(patch = {}) {
+    try {
+      const cur = _loadCanvasPrefs();
+      const next = {
+        ...cur,
+        kind: this.kind,
+        vidEditMode: this.vidEditMode,
+        img2vidMode: this.img2vidMode,
+        consistencyLock: Boolean(this.consistencyLock),
+        autoAttachAnchors: Boolean(this.autoAttachAnchors),
+        batchCount: this.batchCount,
+        showMiniMap: Boolean(this.showMiniMap),
+        aspectRatio: $('cvRatioSel')?.value ?? cur.aspectRatio ?? '',
+        duration: $('cvDurSel')?.value ?? cur.duration ?? '5',
+        accountId: ($('cvAccSel')?.value ?? this._savedAccountId ?? ''),
+        lastBoardId: this.boardId || cur.lastBoardId || '',
+        ...patch,
+      };
+      localStorage.setItem(CV_PREFS_STORE, JSON.stringify(next));
+    } catch (_) {}
+  },
 
   // 交互状态
   _pan: null,
@@ -55,13 +94,27 @@ const Canvas = {
     const vp = $('cvViewport');
     if (!vp) return;
 
-    // 恢复上次拉伸后的提示词输入框高度
+    // 恢复上次拉伸后的提示词输入框高度 & 全部创作台控件偏好
     const savedH = Number(localStorage.getItem(CV_PROMPT_H_STORE) || 0);
     const pInp = $('cvPromptInput');
     if (pInp && savedH >= 36 && savedH <= 380) {
       pInp.style.height = `${Math.round(savedH)}px`;
       this._syncExpandBtn(savedH);
     }
+    const prefs = _loadCanvasPrefs();
+    if ($('cvRatioSel') && prefs.aspectRatio !== undefined) $('cvRatioSel').value = String(prefs.aspectRatio);
+    if ($('cvDurSel') && prefs.duration) $('cvDurSel').value = String(prefs.duration);
+    if ($('cvBatchSel') && prefs.batchCount) $('cvBatchSel').value = String(this.batchCount);
+    if ($('cvConsistChk')) $('cvConsistChk').checked = Boolean(this.consistencyLock);
+    if ($('cvAutoConcatChk')) $('cvAutoConcatChk').checked = Boolean(this.autoConcat);
+    $('cvRatioSel')?.addEventListener('change', () => { this._savePrefs(); this.renderComposerContext(); });
+    $('cvDurSel')?.addEventListener('change', () => { this._savePrefs(); this.renderComposerContext(); });
+    $('cvAccSel')?.addEventListener('change', () => {
+      this._savedAccountId = $('cvAccSel')?.value || '';
+      this._savePrefs({ accountId: this._savedAccountId });
+    });
+    this.setKind(this.kind, true);
+    this.setBatchCount(this.batchCount, true);
     this._syncPromptCounter();
 
     // 顶部可拖拽拉伸把手（自由拉伸提示词高度）
@@ -90,9 +143,66 @@ const Canvas = {
       this.zoomAt(this.viewport.zoom * factor, mx, my);
     }, { passive: false });
 
-    // 画布空白处平移 或 Shift 框选
+    // 画布触控多指状态（iPad / 安卓平板双指捏合缩放 + 双指平移 + 长按右键菜单）
+    this._touchPts = new Map();
+    this._pinch = null;
+    this._longPressTimer = null;
+    const clearLongPress = () => {
+      if (this._longPressTimer) {
+        clearTimeout(this._longPressTimer);
+        this._longPressTimer = null;
+      }
+    };
+
+    // 画布空白处平移 / Shift 框选 / 平板双指捏合缩放与长按菜单
     vp.addEventListener('pointerdown', (e) => {
       this.hideContextMenu();
+      if (e.pointerType === 'touch') {
+        this._touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this._touchPts.size === 2) {
+          // 进入双指捏合缩放 + 双指平移模式，中断单指拖动与长按
+          clearLongPress();
+          this._pan = null;
+          this._drag = null;
+          this._marquee = null;
+          const pts = Array.from(this._touchPts.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+          const midX = (pts[0].x + pts[1].x) / 2;
+          const midY = (pts[0].y + pts[1].y) / 2;
+          const rect = vp.getBoundingClientRect();
+          this._pinch = {
+            startDist: dist,
+            startZoom: this.viewport.zoom,
+            lastMidX: midX,
+            lastMidY: midY,
+            rectLeft: rect.left,
+            rectTop: rect.top,
+          };
+          return;
+        }
+        if (this._touchPts.size === 1) {
+          const sx = e.clientX;
+          const sy = e.clientY;
+          const nodeEl = e.target.closest('.cv-node');
+          const nid = nodeEl ? nodeEl.dataset.nid : null;
+          clearLongPress();
+          this._longPressTimer = setTimeout(() => {
+            this._longPressTimer = null;
+            if (this._pinch || this._touchPts.size !== 1) return;
+            if (this._drag && this._drag.moved) return;
+            this._pan = null;
+            this._drag = null;
+            if (nid && !this.selectedIds.has(nid)) {
+              this.selectedIds = new Set([nid]);
+              this.syncSelectionDom();
+              this.renderComposerContext();
+              this.renderMultiBar();
+            }
+            this.showContextMenu(sx, sy, nid);
+          }, 520);
+        }
+      }
+
       if (e.target.closest('.cv-node') || e.target.closest('.cv-empty-guide') || e.target.closest('.cv-edge-hit')) return;
       if (e.button === 1 || (e.button === 0 && !e.shiftKey)) {
         if (e.button === 0 && !this._spaceDown) {
@@ -104,7 +214,7 @@ const Canvas = {
         }
         this._pan = { startX: e.clientX, startY: e.clientY, origX: this.viewport.x, origY: this.viewport.y };
         vp.classList.add('is-panning');
-        vp.setPointerCapture(e.pointerId);
+        try { vp.setPointerCapture(e.pointerId); } catch (_) {}
       } else if (e.button === 0 && e.shiftKey) {
         this._marquee = { startX: e.clientX, startY: e.clientY };
         const mq = $('cvMarquee');
@@ -115,7 +225,7 @@ const Canvas = {
           mq.style.width = '0px';
           mq.style.height = '0px';
         }
-        vp.setPointerCapture(e.pointerId);
+        try { vp.setPointerCapture(e.pointerId); } catch (_) {}
       }
     });
 
@@ -138,6 +248,27 @@ const Canvas = {
     });
 
     window.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch' && this._touchPts.has(e.pointerId)) {
+        const prev = this._touchPts.get(e.pointerId);
+        if (prev && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) > 8) {
+          clearLongPress();
+        }
+        this._touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this._pinch && this._touchPts.size >= 2) {
+          const pts = Array.from(this._touchPts.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+          const midX = (pts[0].x + pts[1].x) / 2;
+          const midY = (pts[0].y + pts[1].y) / 2;
+          // 先跟随双指中点平移，再按两指距离比以中点为中心缩放
+          this.viewport.x = Math.round(this.viewport.x + (midX - this._pinch.lastMidX));
+          this.viewport.y = Math.round(this.viewport.y + (midY - this._pinch.lastMidY));
+          this._pinch.lastMidX = midX;
+          this._pinch.lastMidY = midY;
+          const nextZoom = this._pinch.startZoom * (dist / this._pinch.startDist);
+          this.zoomAt(nextZoom, midX - this._pinch.rectLeft, midY - this._pinch.rectTop);
+          return;
+        }
+      }
       if (this._resizeComposer) {
         const inp = $('cvPromptInput');
         if (inp) {
@@ -206,6 +337,14 @@ const Canvas = {
     });
 
     window.addEventListener('pointerup', (e) => {
+      if (e.pointerType === 'touch') {
+        clearLongPress();
+        this._touchPts.delete(e.pointerId);
+        if (this._pinch && this._touchPts.size < 2) {
+          this._pinch = null;
+          this.scheduleSave();
+        }
+      }
       if (this._resizeComposer) {
         this._resizeComposer = null;
         $('cvComposer')?.classList.remove('is-resizing');
@@ -243,7 +382,8 @@ const Canvas = {
         vp.classList.remove('is-wiring');
         const targetNodeEl = document.elementFromPoint(e.clientX, e.clientY)?.closest('.cv-node');
         const toId = targetNodeEl ? targetNodeEl.dataset.nid : '';
-        if (toId && toId !== fromId) {
+        const targetNode = toId ? this.nodes.find(x => x.id === toId) : null;
+        if (toId && toId !== fromId && targetNode && targetNode.kind !== 'note') {
           this.pushHistory();
           this.addEdge(fromId, toId, 'link', '关联参考');
           this.selectedIds.add(fromId);
@@ -287,6 +427,9 @@ const Canvas = {
 
     // 指针意外中断或窗口失焦时兜底释放交互态，防止卡片粘附光标
     const cancelAllPointers = () => {
+      clearLongPress();
+      this._touchPts.clear();
+      this._pinch = null;
       this._pan = null;
       this._drag = null;
       this._resizeNode = null;
@@ -403,6 +546,7 @@ const Canvas = {
     // 魔法创作条交互：Enter 发送、Shift+Enter 换行、字数统计、原生 resize 同步记忆
     if (pInp) {
       pInp.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter' && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
           e.preventDefault();
           this.generate();
@@ -431,29 +575,38 @@ const Canvas = {
     this._syncHistoryBtns();
   },
 
+  _restoreHistoryState(snap) {
+    if (this._noteUndoTimer) {
+      clearTimeout(this._noteUndoTimer);
+      this._noteUndoTimer = null;
+    }
+    this.stopAllPolls();
+    this.nodes = snap.nodes || [];
+    this.edges = snap.edges || [];
+    this.selectedIds.clear();
+    this.selectedEdgeId = null;
+    this.renderAll();
+    this._backfillVideoDurations(this.boardId);
+    this.nodes.forEach(n => {
+      if ((n.status === 'queued' || n.status === 'processing') && n.taskId) {
+        this.startPollNode(n.id, n.kind, n.taskId, this.boardId);
+      }
+    });
+    this.scheduleSave();
+    this._syncHistoryBtns();
+  },
+
   undo() {
     if (!this._undoStack.length) return;
     this._redoStack.push(this._snapshot());
-    const prev = JSON.parse(this._undoStack.pop());
-    this.nodes = prev.nodes || [];
-    this.edges = prev.edges || [];
-    this.selectedIds.clear();
-    this.renderAll();
-    this.scheduleSave();
-    this._syncHistoryBtns();
+    this._restoreHistoryState(JSON.parse(this._undoStack.pop()));
     toast('已撤销上一步操作');
   },
 
   redo() {
     if (!this._redoStack.length) return;
     this._undoStack.push(this._snapshot());
-    const next = JSON.parse(this._redoStack.pop());
-    this.nodes = next.nodes || [];
-    this.edges = next.edges || [];
-    this.selectedIds.clear();
-    this.renderAll();
-    this.scheduleSave();
-    this._syncHistoryBtns();
+    this._restoreHistoryState(JSON.parse(this._redoStack.pop()));
     toast('已重做操作');
   },
 
@@ -462,7 +615,7 @@ const Canvas = {
     if ($('cvRedoBtn')) $('cvRedoBtn').disabled = !this._redoStack.length;
   },
 
-  /* ========== 提示词面板拉伸 & 计数 ========== */
+  /* ========== 提示词面板拉伸 & 计数 & Muse 提交前零延迟防雷体检 ========== */
   _syncPromptCounter() {
     const inp = $('cvPromptInput');
     const cnt = $('cvPromptCount');
@@ -470,6 +623,56 @@ const Canvas = {
     const len = inp ? inp.value.length : 0;
     if (cnt) cnt.textContent = len ? `${len} 字` : '';
     if (clr) clr.hidden = len === 0;
+    this._lintPromptDraft();
+  },
+
+  _lintPromptDraft() {
+    const bar = $('cvLintBar');
+    const inp = $('cvPromptInput');
+    if (!bar || !inp) return;
+    const text = (inp.value || '').trim();
+    if (!text || text.length < 6) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    const issues = [];
+    const parents = this.getSelectedReadyNodes();
+    const hasAnyRef = parents.length > 0 || (this.autoAttachAnchors && this.getAnchorNodes().length > 0);
+
+    // 1. 检测无参考素材却写入“参考图/原片/PNG”导致 Muse 暂停反问
+    if (!hasAnyRef && /(?:参考(?:我)?上传|原片|首帧\s*png|基于(?:该|上述|我上传的)(?:图片|原图|视频))/i.test(text)) {
+      issues.push('当前未选中参考素材或锚点，正文却提及“上传的原图/原片”，易触发 Muse 暂停反问');
+    }
+
+    if (this.kind === 'video') {
+      // 2. 检测超单段 10 秒的冲突时长/帧数
+      const mDur = text.match(/(\d+(?:\.\d+)?)\s*(?:秒|s\b|sec)/i);
+      if (mDur && Number(mDur[1]) > 11) {
+        issues.push(`正文写了 ${mDur[1]} 秒，但 Muse 单段上限 10 秒（建议拆成多镜头串行连拍）`);
+      }
+      // 3. 检测运镜互相打架
+      const hasStatic = /(?:固定机位|静止镜头|三脚架固定|机位不动|static camera)/i.test(text);
+      const hasMove = /(?:推进|拉远|环绕|跟拍|摇镜|平移|dolly|orbit|tracking|pan)/i.test(text);
+      if (hasStatic && hasMove) {
+        issues.push('同时写了“固定机位”和“推/拉/摇/移/环绕”运镜，易导致画面抽搐');
+      } else if (/(?:匀速|平稳|稳定器|smooth)/i.test(text) && /(?:手持晃动|剧烈抖动|shaky)/i.test(text)) {
+        issues.push('“匀速平稳”与“手持晃动”运镜指令冲突，建议只保留一条主运镜');
+      }
+    }
+
+    if (!issues.length) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    bar.hidden = false;
+    bar.innerHTML = `
+      <span>⚠️ 防雷提醒：${esc(issues[0])}${issues.length > 1 ? `（另有 ${issues.length - 1} 项）` : ''}</span>
+      <span class="cv-lint-actions">
+        <button type="button" class="btn-primary btn-xs" onclick="Canvas.enhancePrompt()" title="调用 AI 导演一键消除冲突并重写为稳出片版本">✨ 一键消冲突</button>
+        <button type="button" class="btn-ghost btn-xs" onclick="$('cvLintBar').hidden=true" title="忽略提示">×</button>
+      </span>`;
   },
 
   _syncExpandBtn(h) {
@@ -515,9 +718,12 @@ const Canvas = {
           });
           this.canvases = [{ id: created.id, title: created.title, node_count: 0 }];
         }
+        const lastSavedBoard = _loadCanvasPrefs().lastBoardId || '';
         const targetId = (this.boardId && this.canvases.some(c => c.id === this.boardId))
           ? this.boardId
-          : this.canvases[0].id;
+          : (lastSavedBoard && this.canvases.some(c => c.id === lastSavedBoard)
+            ? lastSavedBoard
+            : this.canvases[0].id);
         this.renderProjectSelect(targetId);
         await this.openBoard(targetId);
         this.loadReadyAccounts();
@@ -547,11 +753,12 @@ const Canvas = {
       const d = await api('/admin/accounts/health-summary');
       const list = Array.isArray(d.ready_api_accounts) ? d.ready_api_accounts : [];
       this._readyAccounts = list;
-      const cur = sel.value || '';
+      const cur = sel.value || this._savedAccountId || '';
       sel.innerHTML = `<option value="">⚡ 自动 (${list.length}号)</option>` + list.map(a => {
         const tag = a.remark ? `${a.remark}` : (a.label || a.id);
         return `<option value="${esc(a.id)}" ${a.id === cur ? 'selected' : ''}>${esc(tag.slice(0, 14))}</option>`;
       }).join('');
+      if (cur && list.some(a => a.id === cur)) sel.value = cur;
     } catch (e) {}
   },
 
@@ -582,9 +789,17 @@ const Canvas = {
         await this.saveNow();
       }
     }
+    let board;
+    try {
+      board = await api(`/admin/canvases/${encodeURIComponent(cid)}`);
+    } catch (e) {
+      if ($('cvProjectSel') && this.boardId) $('cvProjectSel').value = this.boardId;
+      toast('切换画布失败：' + e.message, 'bad');
+      return;
+    }
     this.stopAllPolls();
-    const board = await api(`/admin/canvases/${encodeURIComponent(cid)}`);
     this.boardId = board.id;
+    this._savePrefs({ lastBoardId: board.id });
     this.title = board.title || '未命名画布';
     this.viewport = board.viewport || { x: 80, y: 80, zoom: 1.0 };
     this.nodes = Array.isArray(board.nodes) ? board.nodes : [];
@@ -595,6 +810,7 @@ const Canvas = {
     this._redoStack = [];
     this._syncHistoryBtns();
     this.renderAll();
+    this._backfillVideoDurations(this.boardId);
     this.nodes.forEach(n => {
       if ((n.status === 'queued' || n.status === 'processing') && n.taskId) {
         this.startPollNode(n.id, n.kind, n.taskId, this.boardId);
@@ -607,6 +823,30 @@ const Canvas = {
         PromptStudio.open({ forceResume: true });
       }
     }
+  },
+
+  async _backfillVideoDurations(originBoardId) {
+    const targets = this.nodes.filter(n => n.kind === 'video' && n.status === 'completed' && n.filename && (!n.duration || n.isMerged));
+    if (!targets.length) return;
+    try {
+      const r = await api('/admin/media/probe', {
+        method: 'POST',
+        body: JSON.stringify({ names: targets.map(n => n.filename) }),
+      });
+      if (this.boardId !== originBoardId) return;
+      const durs = r.durations || {};
+      let changed = false;
+      targets.forEach(n => {
+        const real = Math.round(Number(durs[n.filename] || 0));
+        if (real > 0 && Number(n.duration || 0) !== real) {
+          n.duration = real;
+          changed = true;
+        }
+      });
+      if (changed) {
+        this.renderNodes();
+      }
+    } catch (_) {}
   },
 
   _openTextPromptModal({ title, label, defaultValue = '', placeholder = '', okText = '确定' }) {
@@ -744,7 +984,7 @@ const Canvas = {
     const wBase = node.w || (node.kind === 'note' ? this.NOTE_W : this.DEFAULT_W);
     const sx = Math.round(node.x * z + this.viewport.x);
     const sy = Math.round(node.y * z + this.viewport.y);
-    const sw = Math.max(150, Math.round(wBase * z));
+    const sw = Math.max(96, Math.round(wBase * z));
     el.style.left = `${sx}px`;
     el.style.top = `${sy}px`;
     el.style.width = `${sw}px`;
@@ -811,11 +1051,11 @@ const Canvas = {
     const rect = vp.getBoundingClientRect();
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     this.nodes.forEach(n => {
-      const nw = n.w || (n.kind === 'note' ? this.NOTE_W : this.DEFAULT_W);
+      const sz = this._measureNodeWorldSize(n);
       minX = Math.min(minX, n.x);
       minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + nw);
-      maxY = Math.max(maxY, n.y + 320);
+      maxX = Math.max(maxX, n.x + sz.w);
+      maxY = Math.max(maxY, n.y + sz.h);
     });
     const padX = 80;
     const padTop = 82;
@@ -839,6 +1079,7 @@ const Canvas = {
     this.renderComposerContext();
     this.renderMultiBar();
     this.updateQueueBadge();
+    if (this.renderBatchPill) this.renderBatchPill();
     this._syncBoardNodeCount();
     if ($('cvEmptyGuide')) $('cvEmptyGuide').hidden = this.nodes.length > 0;
   },
@@ -932,27 +1173,43 @@ const Canvas = {
     const isVid = n.kind === 'video';
     const url = n.filename ? ('/v1/media/' + encodeURIComponent(n.filename)) : (n.url || '');
     const tagCls = n.isMerged ? 'merged' : (n.isUpload ? 'upload' : (isVid ? 'video' : 'image'));
-    const tagTxt = n.isMerged ? '🎞 完整成片' : (n.isUpload ? (isVid ? '📎 原视频' : '📎 参考图') : (isVid ? '🎬 视频' : '🎨 图片'));
+    const tagTxt = n.isMerged
+      ? `🎞 完整成片${n.clipCount ? ` (${n.clipCount}段)` : ''}`
+      : (n.isUpload ? (isVid ? '📎 原视频' : '📎 参考图') : (isVid ? '🎬 视频' : '🎨 图片'));
+    const anchorBadge = (!isVid && n.isAnchor) ? '<span class="cv-anchor-badge">📌 锁图锚点</span>' : '';
+    const orderBadge = (Number(n.shotOrder) > 0)
+      ? `<span class="cv-order-badge" onclick="event.stopPropagation();Canvas.editNodeLabel(${escJsAttr(n.id)})" title="点击修改合成序号或自定义名称">#${Number(n.shotOrder)}</span>`
+      : '';
+    const labelBarHtml = (n.label && String(n.label).trim())
+      ? `<div class="cv-node-label-bar" onclick="event.stopPropagation();Canvas.editNodeLabel(${escJsAttr(n.id)})" title="点击修改节点自定义名称与合成序号"><span class="cv-node-label-txt">🏷 ${esc(n.label)}</span><span style="font-size:10.5px;opacity:.7">✎</span></div>`
+      : '';
     const metaTxt = [n.aspectRatio, n.duration ? `${n.duration}s` : '', n.elapsed ? `${Number(n.elapsed).toFixed(0)}s` : ''].filter(Boolean).join(' · ');
 
     let floatBtns = '';
     if (!isLoad && !isErr && n.filename) {
       if (isVid) {
         floatBtns = `
+          <button type="button" class="cv-nbtn" onclick="Canvas.editNodeLabel(${escJsAttr(n.id)})" title="自定义命名与设置合成顺序序号（#1/#2/#3…）">${Number(n.shotOrder) > 0 ? `🏷 #${Number(n.shotOrder)}` : '🏷 标号/命名'}</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.focusAction(${escJsAttr(n.id)}, 'video', 'extend_last_frame')">⏭ 续拍</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.openDirectorForContinue(${escJsAttr(n.id)})" title="抽尾帧交给 AI 导演撰写续拍词">🤖 导演续拍</button>
+          <button type="button" class="cv-nbtn" onclick="Canvas.breakdownVideoNode(${escJsAttr(n.id)})" title="一键离线抽取多张关键帧并交由 AI 导演拉片拆解全套分镜">📽 拉片</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.focusAction(${escJsAttr(n.id)}, 'video', 'video_edit')">✏️ 改视频</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.extractCurrentFrameNode(${escJsAttr(n.id)})" title="截取当前播放进度条定格帧为 PNG 到画布">📸 截帧</button>
+          <button type="button" class="cv-nbtn" onclick="Canvas.extractAndRepairLastFrame(${escJsAttr(n.id)})" title="抽取尾帧并自动填入高清修复去伪影指令，修完再续拍不崩脸">🧹 修尾帧</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.extractFrameNode(${escJsAttr(n.id)})" title="直接抽取最后一帧">🖼 尾帧</button>
+          <button type="button" class="cv-nbtn" onclick="Canvas.duplicateNode(${escJsAttr(n.id)})" title="复制节点做 A/B 变体对比">📋</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.previewNode(${escJsAttr(n.id)})" title="大屏高清播放">🔍</button>
           <a class="cv-nbtn" href="${esc(url)}" download="${esc(n.filename)}" style="text-decoration:none" title="下载视频">⬇</a>
           <button type="button" class="cv-nbtn danger" onclick="Canvas.deleteNode(${escJsAttr(n.id)})" title="移除节点">🗑</button>`;
       } else {
         floatBtns = `
+          <button type="button" class="cv-nbtn" onclick="Canvas.editNodeLabel(${escJsAttr(n.id)})" title="给图片节点添加自定义命名或分镜序号">🏷 命名</button>
+          <button type="button" class="cv-nbtn" onclick="Canvas.toggleAnchorNode(${escJsAttr(n.id)})" title="设为全局视觉锚点（生成后续镜头时自动带图锁定角色长相/服装/画风）">${n.isAnchor ? '📌 已锁锚点' : '📌 设锚点'}</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.focusAction(${escJsAttr(n.id)}, 'image', 'edit')">✏️ 改图</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.focusAction(${escJsAttr(n.id)}, 'video', 'auto')">🎬 转视频</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.openDirectorForImageVision(${escJsAttr(n.id)})" title="交给 AI 导演看图反推提示词或视觉诊断">👁 导演反推</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.branchVariation(${escJsAttr(n.id)})">🔀 再抽</button>
+          <button type="button" class="cv-nbtn" onclick="Canvas.duplicateNode(${escJsAttr(n.id)})" title="复制节点做 A/B 变体对比">📋</button>
           <button type="button" class="cv-nbtn" onclick="Canvas.previewNode(${escJsAttr(n.id)})" title="超清大图预览">🔍</button>
           <a class="cv-nbtn" href="${esc(url)}" download="${esc(n.filename)}" style="text-decoration:none" title="下载原图">⬇</a>
           <button type="button" class="cv-nbtn danger" onclick="Canvas.deleteNode(${escJsAttr(n.id)})" title="移除节点">🗑</button>`;
@@ -999,7 +1256,7 @@ const Canvas = {
             <div class="cv-muse-ask-body">${esc(replyTxt)}</div>
             ${choicesHtml}
             <div class="cv-muse-reply-row">
-              <input type="text" class="cv-muse-reply-input" id="cvReplyIn_${esc(n.id)}" placeholder="或直接输入后续确认/修改指令…" onkeydown="if(event.key==='Enter'){event.preventDefault();Canvas.replyNodeTaskCustom(${escJsAttr(n.id)});}">
+              <input type="text" class="cv-muse-reply-input" id="cvReplyIn_${esc(n.id)}" placeholder="或直接输入后续确认/修改指令…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){event.preventDefault();Canvas.replyNodeTaskCustom(${escJsAttr(n.id)});}">
               <button type="button" class="btn-primary btn-xs" onclick="Canvas.replyNodeTaskCustom(${escJsAttr(n.id)})">发送</button>
             </div>
             <div class="cv-muse-ask-actions">
@@ -1032,14 +1289,15 @@ const Canvas = {
 
     const promptText = n.prompt || n.filename || '参考素材';
     return `
-      <div class="cv-node ${isSel ? 'is-selected' : ''} ${isLoad ? 'is-loading' : ''} ${isErr ? 'is-error' : ''}" data-nid="${esc(n.id)}">
+      <div class="cv-node ${isSel ? 'is-selected' : ''} ${isLoad ? 'is-loading' : ''} ${isErr ? 'is-error' : ''} ${(!isVid && n.isAnchor) ? 'is-anchor' : ''}" data-nid="${esc(n.id)}">
         <div class="cv-node-float-bar">${floatBtns}</div>
         <div class="cv-port in" title="输入连接点"></div>
         <div class="cv-port out" title="按住向右拖线关联其他节点，或拖到空白处快速派生"></div>
-        <div class="cv-node-head">
-          <span class="cv-node-tag ${tagCls}">${tagTxt}</span>
+        <div class="cv-node-head" ondblclick="event.stopPropagation();Canvas.editNodeLabel(${escJsAttr(n.id)})" title="双击可快速命名或设置合成序号">
+          <span style="display:inline-flex;align-items:center;gap:4px">${orderBadge}<span class="cv-node-tag ${tagCls}">${tagTxt}</span>${anchorBadge}</span>
           <span class="cv-node-meta">${esc(metaTxt)}</span>
         </div>
+        ${labelBarHtml}
         <div class="cv-node-media">${mediaBody}</div>
         <div class="cv-node-foot">
           <div class="cv-node-prompt ${n._expanded ? 'is-expanded' : ''}" onclick="Canvas.toggleNodePrompt(${escJsAttr(n.id)}, this)" title="点击展开/收起完整提示词">${esc(promptText)}</div>
@@ -1167,6 +1425,7 @@ const Canvas = {
     bar.innerHTML = `
       <span>已选 ${count} 项</span>
       <button type="button" onclick="$('cvPromptInput')?.focus()">✨ 融合生成</button>
+      ${vidCnt >= 2 ? `<button type="button" onclick="Canvas.autoNumberSelectedVideos()" title="按当前 Shift 点击选中的顺序，自动标号为 #1 ~ #${vidCnt}">🔢 按顺序标号 (#1~#${vidCnt})</button>` : ''}
       ${vidCnt >= 2 ? `<button type="button" onclick="Canvas.mergeVideos()">🎞 合并这 ${vidCnt} 段视频</button>` : ''}
       <button type="button" onclick="Canvas.alignSelectedRow()">▤ 水平对齐</button>
       <button type="button" class="danger" onclick="Canvas.deleteSelectedNodes()">🗑 批量删除</button>`;
@@ -1289,13 +1548,20 @@ const Canvas = {
       const n = this.nodes.find(x => x.id === nid);
       if (!n) return;
       if (n.kind === 'image' && n.filename) {
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.editNodeLabel(${escJsAttr(nid)})"><span>🏷 自定义命名 / 标记序号</span></button>`);
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.toggleAnchorNode(${escJsAttr(nid)})"><span>${n.isAnchor ? '📌 取消全局视觉锚点' : '📌 设为全局视觉锚点（锁脸/画风）'}</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.focusAction(${escJsAttr(nid)},'image','edit')"><span>✏️ 原地改图</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.focusAction(${escJsAttr(nid)},'video','auto')"><span>🎬 作首帧转视频</span></button>`);
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.openDirectorForImageVision(${escJsAttr(nid)})"><span>👁 交由 AI 导演看图反推</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.branchVariation(${escJsAttr(nid)})"><span>🔀 分叉再抽一版</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.previewNode(${escJsAttr(nid)})"><span>🔍 超清大图预览</span></button>`);
       } else if (n.kind === 'video' && n.filename) {
-        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.focusAction(${escJsAttr(nid)},'video','video_edit')"><span>✏️ 修改此视频</span></button>`);
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.editNodeLabel(${escJsAttr(nid)})"><span>🏷 自定义命名 / 设置合成序号 (#)</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.focusAction(${escJsAttr(nid)},'video','extend_last_frame')"><span>⏭ 尾帧续拍下一镜头</span></button>`);
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.openDirectorForContinue(${escJsAttr(nid)})"><span>🤖 抽尾帧交 AI 导演续拍</span></button>`);
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.breakdownVideoNode(${escJsAttr(nid)})"><span>📽 一键拉片拆镜（反推分镜）</span></button>`);
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.extractAndRepairLastFrame(${escJsAttr(nid)})"><span>🧹 抽尾帧并进改图精修</span></button>`);
+        items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.focusAction(${escJsAttr(nid)},'video','video_edit')"><span>✏️ 修改此视频</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.extractCurrentFrameNode(${escJsAttr(nid)})"><span>📸 截取当前播放帧 PNG</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.extractFrameNode(${escJsAttr(nid)})"><span>🖼 离线抽取尾帧 PNG</span></button>`);
         items.push(`<button type="button" class="cv-ctx-item" onclick="Canvas.hideContextMenu();Canvas.previewNode(${escJsAttr(nid)})"><span>🔍 大屏高清播放</span></button>`);
@@ -1343,24 +1609,46 @@ const Canvas = {
   },
 
   /* ========== 底部魔法创作台联动 ========== */
-  setKind(kind) {
+  setKind(kind, silentSave = false) {
     this.kind = kind === 'video' ? 'video' : 'image';
     $$('#cvKindSeg button').forEach(b => b.classList.toggle('on', b.dataset.kind === this.kind));
     if ($('cvDurSel')) $('cvDurSel').hidden = this.kind !== 'video';
+    if ($('cvConsistWrap')) $('cvConsistWrap').hidden = this.kind !== 'video';
+    if ($('cvAutoConcatWrap')) $('cvAutoConcatWrap').hidden = this.kind !== 'video';
+    if ($('cvConsistChk')) $('cvConsistChk').checked = Boolean(this.consistencyLock);
+    if ($('cvAutoConcatChk')) $('cvAutoConcatChk').checked = Boolean(this.autoConcat);
+    if (!silentSave) this._savePrefs();
     this.renderComposerContext();
   },
 
-  setBatchCount(n) {
+  setConsistencyLock(flag) {
+    this.consistencyLock = Boolean(flag);
+    if ($('cvConsistChk')) $('cvConsistChk').checked = this.consistencyLock;
+    this._savePrefs();
+  },
+
+  setAutoConcat(flag) {
+    this.autoConcat = Boolean(flag);
+    localStorage.setItem(CV_AUTO_CONCAT_STORE, this.autoConcat ? '1' : '0');
+    if ($('cvAutoConcatChk')) $('cvAutoConcatChk').checked = this.autoConcat;
+    this.renderComposerContext();
+    toast(this.autoConcat ? '🔗 已开启续拍后自动合成长视频' : '✓ 已关闭自动合成（续拍只保留独立片段，可随时用「🎞 合并成片」按序合成）', 'ok');
+  },
+
+  setBatchCount(n, silentSave = false) {
     this.batchCount = Math.max(1, Math.min(4, Number(n || 1)));
     const btn = $('cvRunBtn');
     if (btn) {
       btn.textContent = this.batchCount > 1 ? `并发 ×${this.batchCount} ↵` : '生成 ↵';
     }
+    if (!silentSave) this._savePrefs();
   },
 
   setVidEditMode(mode) {
     this.vidEditMode = mode === 'extend_last_frame' ? 'extend_last_frame' : 'video_edit';
+    this._savePrefs();
     this.renderComposerContext();
+    this._lintPromptDraft();
     if (typeof PromptStudio !== 'undefined' && PromptStudio.syncCanvasContextBanner) {
       PromptStudio.syncCanvasContextBanner();
     }
@@ -1372,7 +1660,48 @@ const Canvas = {
       .filter(n => n && n.kind !== 'note' && n.filename && n.status === 'completed');
   },
 
+  getAnchorNodes() {
+    return this.nodes.filter(n => n.kind === 'image' && n.status === 'completed' && n.filename && n.isAnchor);
+  },
+
+  toggleAnchorNode(nid) {
+    const n = this.nodes.find(x => x.id === nid);
+    if (!n || n.kind !== 'image' || !n.filename) return;
+    this.pushHistory();
+    n.isAnchor = !n.isAnchor;
+    this.renderAll();
+    this.scheduleSave();
+    toast(n.isAnchor
+      ? '📌 已锁定为全局角色/场景视觉锚点（后续生图、续拍与串行连拍可自动带图保持一致）'
+      : '已取消该节点的视觉锚点锁定', 'ok');
+  },
+
+  renderAnchorBar() {
+    const bar = $('cvAnchorBar');
+    if (!bar) return;
+    const anchors = this.getAnchorNodes();
+    if (!anchors.length) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    bar.hidden = false;
+    const chips = anchors.map(a => `
+      <span class="cv-anchor-chip">
+        <img src="/v1/media/${encodeURIComponent(a.filename)}" alt="">
+        <span>${esc((a.prompt || a.filename).slice(0, 12))}</span>
+        <button type="button" onclick="Canvas.toggleAnchorNode(${escJsAttr(a.id)})" title="取消锚点">×</button>
+      </span>`).join('');
+    bar.innerHTML = `
+      <label style="display:inline-flex;align-items:center;gap:4px;font-weight:700;color:#b45309;cursor:pointer;white-space:nowrap">
+        <input type="checkbox" ${this.autoAttachAnchors ? 'checked' : ''} onchange="Canvas.autoAttachAnchors=this.checked;Canvas._savePrefs();Canvas.renderComposerContext();">
+        📌 视觉锁图锚点 (${anchors.length})
+      </label>
+      ${chips}`;
+  },
+
   renderComposerContext() {
+    this.renderAnchorBar();
     const row = $('cvCtxRow');
     const inp = $('cvPromptInput');
     if (!row) return;
@@ -1406,14 +1735,21 @@ const Canvas = {
     }).join('');
 
     let modeSwitch = '';
+    const allImgs = sel.length >= 2 && sel.every(x => x.kind === 'image');
     if (this.kind === 'video' && sel.length === 1 && sel[0].kind === 'video') {
       modeSwitch = `
         <div class="cv-mode-mini">
           <button type="button" class="${this.vidEditMode === 'extend_last_frame' ? 'on' : ''}" onclick="Canvas.setVidEditMode('extend_last_frame')">⏭ 尾帧续拍</button>
           <button type="button" class="${this.vidEditMode === 'video_edit' ? 'on' : ''}" onclick="Canvas.setVidEditMode('video_edit')">✏️ 原视频直改</button>
         </div>
-        ${this.vidEditMode === 'extend_last_frame' ? `<label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer;white-space:nowrap"><input type="checkbox" ${this.autoConcat ? 'checked' : ''} onchange="Canvas.autoConcat=this.checked">自动拼成长视频</label>` : ''}
+        ${this.vidEditMode === 'extend_last_frame' ? `<label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer;white-space:nowrap"><input type="checkbox" ${this.autoConcat ? 'checked' : ''} onchange="Canvas.setAutoConcat(this.checked)">自动拼成长视频</label>` : ''}
         <button type="button" class="btn-ghost btn-xs" onclick="Canvas.openDirectorForContinue(${escJsAttr(sel[0].id)})" title="自动抽取该视频尾帧并交由 AI 导演看图撰写下一段无缝续拍提示词">🎬 导演写续拍词</button>`;
+    } else if (this.kind === 'video' && allImgs) {
+      modeSwitch = `
+        <div class="cv-mode-mini">
+          <button type="button" class="${this.img2vidMode !== 'start_end_frame' ? 'on' : ''}" onclick="Canvas.img2vidMode='auto';Canvas._savePrefs();Canvas.renderComposerContext()">🧩 多图融合</button>
+          <button type="button" class="${this.img2vidMode === 'start_end_frame' ? 'on' : ''}" onclick="Canvas.img2vidMode='start_end_frame';Canvas._savePrefs();Canvas.renderComposerContext()" title="以 [图1] 为第 0 秒首帧、平滑过渡到 [图2] 为结尾定格帧，大幅抑制中段变形">🎯 首尾帧过渡</button>
+        </div>`;
     }
 
     row.innerHTML = `
@@ -1437,6 +1773,7 @@ const Canvas = {
         inp.placeholder = '输入对选中图片的修改要求（换背景、改风格、调整局部细节）…';
       }
     }
+    this._lintPromptDraft();
     if (typeof PromptStudio !== 'undefined' && PromptStudio.syncCanvasContextBanner) {
       PromptStudio.syncCanvasContextBanner();
     }
@@ -1481,6 +1818,7 @@ const Canvas = {
 
   toggleMiniMap() {
     this.showMiniMap = !this.showMiniMap;
+    this._savePrefs();
     this.renderMiniMap();
   },
 
@@ -1562,944 +1900,5 @@ const Canvas = {
     this.syncSelectionDom();
     this.renderMultiBar();
     $('cvPromptInput')?.focus();
-  },
-
-  /* ========== 核心生成（支持 1× / 2× / 4× 并发抽卡 + 幽灵节点） ========== */
-  _calcNextNodePos(parents) {
-    if (parents && parents.length) {
-      const maxX = Math.max(...parents.map(p => p.x + (p.w || this.DEFAULT_W)));
-      const avgY = parents.reduce((s, p) => s + p.y, 0) / parents.length;
-      const baseX = Math.round(maxX + 96);
-      let candY = Math.round(avgY);
-      while (this.nodes.some(n => Math.abs(n.x - baseX) < 260 && Math.abs(n.y - candY) < 240)) {
-        candY += 320;
-      }
-      return { x: baseX, y: candY };
-    }
-    const vp = $('cvViewport');
-    const rect = vp ? vp.getBoundingClientRect() : { width: 1200, height: 760 };
-    const center = this.screenToWorld(rect.left + rect.width / 2, rect.top + rect.height * 0.38);
-    let x = Math.round(center.x - this.DEFAULT_W / 2);
-    let y = Math.round(center.y - 140);
-    while (this.nodes.some(n => Math.abs(n.x - x) < 260 && Math.abs(n.y - y) < 220)) {
-      x += this.DEFAULT_W + 48;
-    }
-    return { x, y };
-  },
-
-  async generate(overrideOpts = null) {
-    const inp = $('cvPromptInput');
-    const prompt = ((overrideOpts && overrideOpts.prompt) || (inp && inp.value) || '').trim();
-    if (!prompt) return toast('请先在底部输入框填写创意或修改指令', 'warn');
-
-    const kind = (overrideOpts && overrideOpts.kind) || this.kind;
-    const parents = (overrideOpts && overrideOpts.parents) || this.getSelectedReadyNodes();
-    const ratio = (overrideOpts && overrideOpts.aspectRatio) ?? ($('cvRatioSel')?.value || '');
-    const dur = (overrideOpts && overrideOpts.duration) ?? (kind === 'video' ? Number($('cvDurSel')?.value || 5) : 0);
-    const editMode = (overrideOpts && overrideOpts.editMode) || (
-      kind === 'video' && parents.length === 1 && parents[0].kind === 'video' ? this.vidEditMode : 'auto'
-    );
-    const autoConcat = (overrideOpts && overrideOpts.autoConcat !== undefined) ? overrideOpts.autoConcat : this.autoConcat;
-    const count = (overrideOpts && overrideOpts.count) || (overrideOpts ? 1 : this.batchCount);
-
-    if (!overrideOpts && inp) {
-      inp.value = '';
-      this._syncPromptCounter();
-    }
-
-    this.pushHistory();
-    const createdNodes = [];
-    for (let i = 0; i < count; i++) {
-      const pos = this._calcNextNodePos(parents);
-      const nodeId = `n_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`;
-      const node = {
-        id: nodeId,
-        kind,
-        status: 'queued',
-        progress: 8,
-        x: pos.x,
-        y: pos.y,
-        w: this.DEFAULT_W,
-        prompt,
-        aspectRatio: ratio,
-        duration: dur || null,
-        editMode,
-        autoConcat: Boolean(autoConcat),
-        parentIds: parents.map(p => p.id),
-        taskId: '',
-        threadId: (parents[0] && parents[0].threadId) || '',
-        filename: '',
-        url: '',
-        error: '',
-      };
-      this.nodes.push(node);
-      createdNodes.push(node);
-
-      parents.forEach(p => {
-        let eKind = 'edit';
-        let eLabel = '改图';
-        if (parents.length > 1) { eKind = 'edit'; eLabel = '多素材融合'; }
-        else if (kind === 'video' && p.kind === 'image') { eKind = 'i2v'; eLabel = '转视频'; }
-        else if (kind === 'video' && p.kind === 'video') {
-          eKind = editMode === 'extend_last_frame' ? 'extend' : 'v2v';
-          eLabel = editMode === 'extend_last_frame' ? '尾帧续拍' : '改视频';
-        }
-        this.addEdge(p.id, nodeId, eKind, eLabel);
-      });
-    }
-
-    this.selectedIds = new Set(createdNodes.map(n => n.id));
-    this.renderAll();
-    this.scheduleSave();
-
-    // 并发派发任务，后端多号防封池自动错峰/分号调度
-    await Promise.all(createdNodes.map(node => this._submitNodeTask(node, parents)));
-  },
-
-  async _submitNodeTask(node, parents) {
-    const originBoardId = this.boardId;
-    const targetNodeId = node.id;
-    const selectedAccountId = ($('cvAccSel')?.value || '').trim();
-    const getLiveNode = () => (this.boardId === originBoardId ? this.nodes.find(x => x.id === targetNodeId) : null);
-    try {
-      const images = [];
-      const videos = [];
-      parents.forEach(p => {
-        if (!p.filename) return;
-        const ref = `media://${p.filename}`;
-        if (p.kind === 'video') videos.push(ref);
-        else images.push(ref);
-      });
-
-      if (node.kind === 'video') {
-        const payload = {
-          prompt: node.prompt,
-          model: 'muse-video',
-          edit_mode: node.editMode || 'auto',
-          auto_concat: Boolean(node.autoConcat),
-        };
-        if (node.aspectRatio) payload.aspect_ratio = node.aspectRatio;
-        if (node.duration) payload.duration = node.duration;
-        if (node.threadId) payload.thread_id = node.threadId;
-        if (selectedAccountId) payload.account_id = selectedAccountId;
-
-        if (parents.length === 1 && parents[0].kind === 'video') {
-          if (parents[0].taskId) payload.parent_task_id = parents[0].taskId;
-          if (parents[0].filename) payload.parent_media = parents[0].filename;
-        } else {
-          if (images.length) payload.images = images;
-          if (videos.length) payload.videos = videos;
-          if (parents.length === 1 && parents[0].taskId) payload.parent_task_id = parents[0].taskId;
-        }
-        const task = await api('/v1/videos', { method: 'POST', body: JSON.stringify(payload) });
-        const live = getLiveNode();
-        if (!live) return;
-        live.taskId = task.task_id || task.id;
-        if (task.thread_id) live.threadId = task.thread_id;
-        this.startPollNode(live.id, 'video', live.taskId, originBoardId);
-      } else {
-        const payload = { prompt: node.prompt, model: 'muse-image', async: true };
-        if (node.aspectRatio) payload.aspect_ratio = node.aspectRatio;
-        if (node.threadId) payload.thread_id = node.threadId;
-        if (selectedAccountId) payload.account_id = selectedAccountId;
-        if (images.length) payload.images = images;
-        if (videos.length) payload.videos = videos;
-        if (parents.length === 1) {
-          if (parents[0].taskId) payload.parent_task_id = parents[0].taskId;
-          else if (parents[0].filename) payload.parent_media = parents[0].filename;
-        }
-        const endpoint = (images.length || videos.length || parents.length) ? '/v1/images/edits' : '/v1/images/tasks';
-        const task = await api(endpoint, { method: 'POST', body: JSON.stringify(payload) });
-        const live = getLiveNode();
-        if (!live) return;
-        live.taskId = task.task_id || task.id;
-        if (task.thread_id) live.threadId = task.thread_id;
-        this.startPollNode(live.id, 'image', live.taskId, originBoardId);
-      }
-      this.updateQueueBadge();
-      this.scheduleSave();
-    } catch (e) {
-      const live = getLiveNode();
-      if (!live) return;
-      live.status = 'failed';
-      live.error = e.message || '提交任务失败';
-      this.renderAll();
-      this.scheduleSave();
-      toast('提交失败：' + live.error, 'bad');
-    }
-  },
-
-  startPollNode(nodeId, kind, taskId, originBoardId = null) {
-    const boardAtStart = originBoardId || this.boardId;
-    if (this._pollTimers.has(nodeId)) {
-      clearTimeout(this._pollTimers.get(nodeId));
-      this._pollTimers.delete(nodeId);
-    }
-    const token = (this._pollTokens.get(nodeId) || 0) + 1;
-    this._pollTokens.set(nodeId, token);
-    const pollUrl = kind === 'video' ? `/v1/videos/${encodeURIComponent(taskId)}` : `/v1/images/tasks/${encodeURIComponent(taskId)}`;
-
-    const tick = async () => {
-      if (this._pollTokens.get(nodeId) !== token || this.boardId !== boardAtStart || State.page !== 'canvas') {
-        this._pollTimers.delete(nodeId);
-        return;
-      }
-      const node = this.nodes.find(x => x.id === nodeId);
-      if (!node || node.status === 'completed' || node.status === 'failed') {
-        this._pollTimers.delete(nodeId);
-        return;
-      }
-      try {
-        const st = await api(pollUrl);
-        if (this._pollTokens.get(nodeId) !== token || this.boardId !== boardAtStart) return;
-        const live = this.nodes.find(x => x.id === nodeId);
-        if (!live) return;
-        live.progress = st.progress ?? live.progress ?? 15;
-        if (st.status === 'completed') {
-          this._pollTimers.delete(nodeId);
-          live.status = 'completed';
-          live.progress = 100;
-          live.elapsed = st.elapsed || null;
-          live.filename = (st.result && st.result.filename) || '';
-          live.url = live.filename ? ('/v1/media/' + encodeURIComponent(live.filename)) : (st.url || '');
-          if (st.thread_id) live.threadId = st.thread_id;
-
-          const mergedFn = (st.result && st.result.merged_filename) || '';
-          if (mergedFn && !this.nodes.some(x => x.isMerged && x.filename === mergedFn)) {
-            const mId = `n_m_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-            const mNode = {
-              id: mId,
-              kind: 'video',
-              status: 'completed',
-              progress: 100,
-              isMerged: true,
-              x: live.x + (live.w || this.DEFAULT_W) + 96,
-              y: live.y,
-              w: this.DEFAULT_W,
-              prompt: `自动拼接完整成片 · ${live.prompt.slice(0, 36)}`,
-              filename: mergedFn,
-              url: '/v1/media/' + encodeURIComponent(mergedFn),
-              threadId: live.threadId,
-              parentIds: [...(live.parentIds || []), live.id],
-            };
-            this.nodes.push(mNode);
-            this.addEdge(live.id, mId, 'merge', '自动成片');
-          }
-          this.renderAll();
-          this.scheduleSave();
-          toast(`✓ 画布${kind === 'video' ? '视频' : '图片'}节点已生成完成`, 'ok');
-          return;
-        } else if (st.status === 'failed' || st.status === 'interrupted') {
-          this._pollTimers.delete(nodeId);
-          live.status = 'failed';
-          live.error = st.error || st.status;
-          live.needsInput = Boolean(st.needs_input);
-          live.museReply = st.muse_reply || '';
-          live.museChoices = Array.isArray(st.muse_choices) ? st.muse_choices : [];
-          live.museThreadUrl = st.muse_thread_url || '';
-          live.museAccountId = st.muse_account_id || '';
-          this.renderAll();
-          this.scheduleSave();
-          if (live.needsInput) {
-            toast('💬 Muse 停在生成前发起了确认/选项，可直接在画布卡片点击或一键 AI 续接', 'warn');
-          } else {
-            toast('画布节点生成失败：' + live.error, 'bad');
-          }
-          return;
-        } else {
-          live.status = st.status || 'processing';
-          const pct = Math.max(8, Math.min(99, Number(live.progress || 10)));
-          const el = document.querySelector(`.cv-node[data-nid="${CSS.escape(nodeId)}"]`);
-          if (el) {
-            const fill = el.querySelector('.cv-ghost-fill');
-            if (fill) fill.style.width = `${pct}%`;
-            const stEl = el.querySelector('.cv-ghost-status');
-            if (stEl) {
-              stEl.textContent = `${live.status === 'queued' ? '排队调度中…' : (kind === 'video' ? '正在生成视频…' : '正在绘制高清图片…')} (${pct}%)`;
-            }
-          }
-        }
-      } catch (e) {}
-      if (this._pollTokens.get(nodeId) === token && this.boardId === boardAtStart && State.page === 'canvas') {
-        this._pollTimers.set(nodeId, setTimeout(tick, 2600));
-      }
-    };
-    this._pollTimers.set(nodeId, setTimeout(tick, 900));
-  },
-
-  stopAllPolls() {
-    this._pollTimers.forEach(t => clearTimeout(t));
-    this._pollTimers.clear();
-    this._pollTokens.clear();
-  },
-
-  updateQueueBadge() {
-    const badge = $('cvQueueBadge');
-    if (!badge) return;
-    const active = this.nodes.filter(n => n.status === 'queued' || n.status === 'processing').length;
-    badge.hidden = active === 0;
-    if (active > 0) {
-      badge.innerHTML = `<span class="cv-spin"></span><span>${active} 个生成中</span>`;
-    }
-  },
-
-  /* ========== Muse 原线程点击续接 / AI 自动决策 / AI 导演联动 ========== */
-  replyNodeTaskCustom(nid) {
-    const inp = $(`cvReplyIn_${nid}`);
-    const val = (inp?.value || '').trim();
-    if (!val) return toast('请先输入后续确认或修改指令', 'warn');
-    this.replyNodeTask(nid, '', val, false);
-  },
-
-  async replyNodeTask(nid, choice = '', reply = '', autoResolve = false) {
-    const node = this.nodes.find(n => n.id === nid);
-    if (!node) return;
-    if (!node.taskId) {
-      return toast('该节点无原始任务 ID，请点「🎬 导演重写」或「换号重试」', 'warn');
-    }
-    node.status = 'processing';
-    node.progress = 15;
-    node.error = '';
-    node.needsInput = false;
-    this.renderAll();
-    this.scheduleSave();
-    try {
-      const r = await api(`/admin/tasks/${encodeURIComponent(node.taskId)}/reply`, {
-        method: 'POST',
-        body: JSON.stringify({
-          choice: choice || '',
-          reply: reply || '',
-          auto_resolve: Boolean(autoResolve),
-        }),
-      });
-      const tip = r.in_same_thread
-        ? `✓ 已在原 Muse 线程续接：${(r.resolved_reply || choice || '').slice(0, 36)}`
-        : `✓ 已合并决策重新派发：${(r.resolved_reply || choice || '').slice(0, 36)}`;
-      toast(r.reason ? `${tip}（${r.reason}）` : tip, 'ok');
-      this.startPollNode(node.id, node.kind, node.taskId, this.boardId);
-    } catch (e) {
-      node.status = 'failed';
-      node.error = e.message;
-      this.renderAll();
-      this.scheduleSave();
-      toast('续接失败：' + e.message, 'bad');
-    }
-  },
-
-  async sendNodeToDirector(nid) {
-    const node = this.nodes.find(n => n.id === nid);
-    if (!node) return;
-    // 若当前点击的是失败的子节点，自动回链选中它的已完成父节点（确保续拍链绝不断开！）
-    const readyParents = (node.parentIds || [])
-      .map(pid => this.nodes.find(x => x.id === pid))
-      .filter(x => x && x.filename && x.status === 'completed');
-    const parentVid = readyParents.find(x => x.kind === 'video') || null;
-    if (readyParents.length) {
-      this.selectedIds = new Set(readyParents.map(x => x.id));
-      if (node.kind === 'video') {
-        this.kind = 'video';
-        this.vidEditMode = parentVid ? 'extend_last_frame' : this.vidEditMode;
-        this.setKind('video');
-      }
-      this.syncSelectionDom();
-    }
-    let lastFrameInfo = null;
-    if (parentVid && parentVid.filename) {
-      try {
-        lastFrameInfo = await api(`/admin/media/${encodeURIComponent(parentVid.filename)}/extract-frame`, {
-          method: 'POST',
-          body: JSON.stringify({ position: 'last' }),
-        });
-      } catch (_) {}
-    }
-    if (typeof PromptStudio !== 'undefined' && PromptStudio.openWithNodeFix) {
-      await PromptStudio.openWithNodeFix(node, parentVid || readyParents[0] || null, lastFrameInfo);
-    }
-  },
-
-  async openDirectorForContinue(videoNodeId) {
-    const vid = this.nodes.find(n => n.id === videoNodeId);
-    if (!vid || !vid.filename) return toast('请先选中一个已生成完成的视频节点', 'warn');
-    this.selectedIds = new Set([vid.id]);
-    this.kind = 'video';
-    this.vidEditMode = 'extend_last_frame';
-    this.setKind('video');
-    this.syncSelectionDom();
-    toast('正在抽取视频尾帧交给 AI 导演参考…', 'ok');
-    let frameInfo = null;
-    try {
-      frameInfo = await api(`/admin/media/${encodeURIComponent(vid.filename)}/extract-frame`, {
-        method: 'POST',
-        body: JSON.stringify({ position: 'last' }),
-      });
-    } catch (e) {
-      toast('尾帧抽取失败（将改用文字上下文续写）：' + e.message, 'warn');
-    }
-    if (typeof PromptStudio !== 'undefined' && PromptStudio.openForVideoContinue) {
-      await PromptStudio.openForVideoContinue(vid, frameInfo);
-    }
-  },
-
-  async openDirectorForImageVision(imgNodeId) {
-    const img = this.nodes.find(n => n.id === imgNodeId);
-    if (!img || !img.filename) return;
-    this.selectedIds = new Set([img.id]);
-    this.syncSelectionDom();
-    if (typeof PromptStudio !== 'undefined') {
-      await PromptStudio.open();
-      PromptStudio.attachedImages = [{
-        filename: img.filename,
-        url: img.url || ('/v1/media/' + encodeURIComponent(img.filename)),
-        label: (img.prompt || img.filename).slice(0, 18),
-      }];
-      PromptStudio.renderAttachedImages();
-      if ($('psModeSel')) {
-        $('psModeSel').value = 'vision_fix';
-        await PromptStudio._persistSessionMeta();
-      }
-      const inp = $('psInput');
-      if (inp) {
-        inp.value = '请仔细观察这张画布图片，帮我反推一份高度还原的电影级结构化提示词；也可以指出构图/光影可提升点并给出升级版提示词卡片：';
-        inp.focus();
-      }
-      toast('👁 已将图片挂载给 AI 导演（看图反推/诊断模式）', 'ok');
-    }
-  },
-
-  async retryNodeAsExtend(nid) {
-    const node = this.nodes.find(n => n.id === nid);
-    if (!node || node.status === 'queued' || node.status === 'processing') return;
-    const parents = (node.parentIds || [])
-      .map(id => this.nodes.find(x => x.id === id))
-      .filter(x => x && x.filename && x.status === 'completed');
-    if (!parents.length) {
-      return this.retryNode(nid);
-    }
-    node.editMode = 'extend_last_frame';
-    node.autoConcat = true;
-    // 同步更新连线标签为「尾帧续拍」
-    this.edges.forEach(e => {
-      if (e.to === node.id) {
-        e.kind = 'extend';
-        e.label = '尾帧续拍';
-      }
-    });
-    node.status = 'queued';
-    node.progress = 8;
-    node.error = '';
-    node.needsInput = false;
-    this.renderAll();
-    this.scheduleSave();
-    toast('⏭ 已切换为「尾帧无缝续拍」重新提交，完成后将自动拼接长视频…', 'ok');
-    await this._submitNodeTask(node, parents);
-  },
-
-  getDirectorContext() {
-    const parents = this.getSelectedReadyNodes();
-    return {
-      board_id: this.boardId,
-      kind: this.kind,
-      aspect_ratio: $('cvRatioSel')?.value || '',
-      duration: this.kind === 'video' ? Number($('cvDurSel')?.value || 5) : 0,
-      has_ref: parents.length > 0,
-      ref_count: parents.length,
-      ref_kind: parents.length === 1 ? parents[0].kind : (parents.length > 1 ? 'multi' : ''),
-      edit_mode: this.vidEditMode || '',
-      draft_prompt: ($('cvPromptInput')?.value || '').trim().slice(0, 800),
-    };
-  },
-
-  applyDirectorPrompt(promptText, meta = {}, autoRun = false) {
-    if (!promptText) return;
-    if (meta.kind === 'image' || meta.kind === 'video') {
-      this.setKind(meta.kind);
-    }
-    if (meta.aspect_ratio && $('cvRatioSel')) {
-      $('cvRatioSel').value = meta.aspect_ratio;
-    }
-    if (meta.kind === 'video' && meta.duration && $('cvDurSel')) {
-      const d = Number(meta.duration);
-      $('cvDurSel').value = d >= 9 ? '10' : (d >= 7 ? '8' : '5');
-    }
-    // 若当前选中的是失败节点，自动回链到它对应的已完成父视频，绝不丢失续拍关系
-    let readyParents = this.getSelectedReadyNodes();
-    if (!readyParents.length && this.selectedIds.size === 1) {
-      const only = this.nodes.find(x => x.id === Array.from(this.selectedIds)[0]);
-      if (only && only.status === 'failed' && (only.parentIds || []).length) {
-        const pReady = only.parentIds
-          .map(pid => this.nodes.find(x => x.id === pid))
-          .filter(x => x && x.filename && x.status === 'completed');
-        if (pReady.length) {
-          this.selectedIds = new Set(pReady.map(x => x.id));
-          this.syncSelectionDom();
-          readyParents = pReady;
-        }
-      }
-    }
-    const inp = $('cvPromptInput');
-    if (inp) {
-      inp.value = promptText;
-      this._syncPromptCounter();
-      if (inp.getBoundingClientRect().height < 110) {
-        inp.style.height = '130px';
-        localStorage.setItem(CV_PROMPT_H_STORE, '130');
-        this._syncExpandBtn(130);
-      }
-      inp.focus();
-    }
-    if (autoRun) {
-      const isVidContinue = (meta.kind || this.kind) === 'video' && readyParents.length === 1 && readyParents[0].kind === 'video';
-      if (isVidContinue) {
-        toast(this.vidEditMode === 'extend_last_frame'
-          ? '⏭ 正在基于上一视频尾帧无缝续拍下一段（完成后自动拼接）…'
-          : '✏️ 正在基于上一视频提交修改生成…', 'ok');
-      } else {
-        toast('⚡ 已应用导演提示词并立即派发画布生成', 'ok');
-      }
-      this.generate({
-        prompt: promptText,
-        kind: meta.kind || this.kind,
-        parents: readyParents.length ? readyParents : undefined,
-      });
-    } else {
-      toast('✓ 提示词与画幅参数已填入画布创作台', 'ok');
-    }
-  },
-
-  async importDirectorStoryboard(cards = [], autoRun = false) {
-    if (!cards.length) return;
-    const basePos = this._calcNextNodePos([]);
-    const stepX = (this.DEFAULT_W || 300) + 64;
-    if (!autoRun) {
-      this.pushHistory();
-      cards.forEach((c, idx) => {
-        const nId = `n_sb_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
-        this.nodes.push({
-          id: nId,
-          kind: 'note',
-          status: 'completed',
-          x: Math.round(basePos.x + idx * (this.NOTE_W + 44)),
-          y: Math.round(basePos.y),
-          w: this.NOTE_W,
-          prompt: `【${c.title || ('镜头 ' + (idx + 1))} · ${c.aspect_ratio || ''}${c.duration ? ' · ' + c.duration + 's' : ''}】\n${c.prompt}`,
-          parentIds: [],
-        });
-      });
-      this.renderAll();
-      this.scheduleSave();
-      this.fitView();
-      toast(`✓ 已将 ${cards.length} 个分镜存为画布便签卡`, 'ok');
-      return;
-    }
-    this.pushHistory();
-    const createdNodes = [];
-    cards.forEach((c, idx) => {
-      const nId = `n_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
-      const node = {
-        id: nId,
-        kind: c.kind === 'image' ? 'image' : 'video',
-        status: 'queued',
-        progress: 6,
-        x: Math.round(basePos.x + idx * stepX),
-        y: Math.round(basePos.y),
-        w: this.DEFAULT_W,
-        prompt: c.prompt,
-        aspectRatio: c.aspect_ratio || ($('cvRatioSel')?.value || ''),
-        duration: c.kind === 'image' ? 0 : (Number(c.duration) || Number($('cvDurSel')?.value || 5)),
-        editMode: 'create',
-        accountId: $('cvAccSel')?.value || '',
-        parentIds: [],
-      };
-      this.nodes.push(node);
-      createdNodes.push(node);
-    });
-    this.renderAll();
-    this.scheduleSave();
-    this.fitView();
-    toast(`🚀 正在并行派发 ${createdNodes.length} 个连续分镜任务（防封轮换调度）…`, 'ok');
-    await Promise.all(createdNodes.map(n => this._submitNodeTask(n, [])));
-  },
-
-  /* ========== 节点快捷动作 ========== */
-  async retryNode(nid) {
-    const node = this.nodes.find(n => n.id === nid);
-    if (!node || node.status === 'queued' || node.status === 'processing') return;
-    const parents = (node.parentIds || []).map(id => this.nodes.find(x => x.id === id)).filter(x => x && x.filename);
-    node.status = 'queued';
-    node.progress = 8;
-    node.error = '';
-    this.renderAll();
-    this.scheduleSave();
-    await this._submitNodeTask(node, parents);
-  },
-
-  async branchVariation(nid) {
-    const node = this.nodes.find(n => n.id === nid);
-    if (!node) return;
-    const parents = (node.parentIds || []).map(id => this.nodes.find(x => x.id === id)).filter(x => x && x.filename);
-    await this.generate({
-      kind: node.kind,
-      prompt: node.prompt,
-      parents: parents.length ? parents : [node],
-      aspectRatio: node.aspectRatio || '',
-      duration: node.duration || 0,
-      count: 1,
-    });
-  },
-
-  async extractCurrentFrameNode(nid) {
-    const el = document.querySelector(`.cv-node[data-nid="${CSS.escape(nid)}"] video`);
-    const curSec = (el && Number.isFinite(el.currentTime) && el.currentTime > 0.05) ? el.currentTime.toFixed(2) : 'last';
-    await this.extractFrameNode(nid, curSec);
-  },
-
-  async extractFrameNode(nid, position = 'last') {
-    const src = this.nodes.find(n => n.id === nid);
-    if (!src || !src.filename) return;
-    const originBoardId = this.boardId;
-    const labelTxt = position === 'last' ? '尾帧' : `${position}s 帧`;
-    toast(`正在离线抽取高清 ${labelTxt} PNG…`);
-    try {
-      const r = await api(`/admin/media/${encodeURIComponent(src.filename)}/extract-frame`, {
-        method: 'POST',
-        body: JSON.stringify({ position }),
-      });
-      if (this.boardId !== originBoardId) return;
-      this.pushHistory();
-      const liveSrc = this.nodes.find(n => n.id === nid) || src;
-      const pos = this._calcNextNodePos([liveSrc]);
-      const fnId = `n_f_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-      this.nodes.push({
-        id: fnId,
-        kind: 'image',
-        status: 'completed',
-        progress: 100,
-        x: pos.x,
-        y: pos.y,
-        w: this.DEFAULT_W,
-        prompt: `${labelTxt}提取 · ${liveSrc.prompt.slice(0, 32)}`,
-        filename: r.filename,
-        url: r.url,
-        threadId: liveSrc.threadId || '',
-        parentIds: [liveSrc.id],
-      });
-      this.addEdge(liveSrc.id, fnId, 'frame', position === 'last' ? '抽尾帧' : `截 ${position}s`);
-      this.selectedIds = new Set([fnId]);
-      this.renderAll();
-      this.scheduleSave();
-      toast(`✓ 已离线抽取纯净 ${labelTxt} 到画布，可直接「改图」或「转视频」`, 'ok');
-    } catch (e) {
-      toast('抽帧失败：' + e.message, 'bad');
-    }
-  },
-
-  async mergeVideos() {
-    let vids = this.getSelectedReadyNodes().filter(n => n.kind === 'video');
-    if (vids.length < 2) {
-      vids = this.nodes
-        .filter(n => n.kind === 'video' && n.status === 'completed' && n.filename && !n.isMerged)
-        .sort((a, b) => a.x - b.x || a.y - b.y);
-    }
-    if (vids.length < 2) {
-      return toast('请先在画布上生成或导入至少 2 段视频（可按 Shift 多选指定合并顺序）', 'warn');
-    }
-    const originBoardId = this.boardId;
-    toast(`正在离线无缝合并 ${vids.length} 段视频…`);
-    try {
-      const r = await api('/admin/media/concat', {
-        method: 'POST',
-        body: JSON.stringify({ names: vids.map(v => v.filename) }),
-      });
-      if (this.boardId !== originBoardId) return;
-      this.pushHistory();
-      const pos = this._calcNextNodePos(vids);
-      const mId = `n_m_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-      this.nodes.push({
-        id: mId,
-        kind: 'video',
-        status: 'completed',
-        progress: 100,
-        isMerged: true,
-        x: pos.x,
-        y: pos.y,
-        w: this.DEFAULT_W,
-        prompt: `离线合并完整成片（共 ${vids.length} 个分镜）`,
-        filename: r.filename,
-        url: r.url,
-        parentIds: vids.map(v => v.id),
-      });
-      vids.forEach((v, i) => this.addEdge(v.id, mId, 'merge', `镜头 ${i + 1}`));
-      this.selectedIds = new Set([mId]);
-      this.renderAll();
-      this.scheduleSave();
-      toast(`✓ 已合并 ${vids.length} 段视频并添加到画布`, 'ok');
-    } catch (e) {
-      toast('视频合并失败：' + e.message, 'bad');
-    }
-  },
-
-  async enhancePrompt() {
-    const inp = $('cvPromptInput');
-    const raw = (inp && inp.value || '').trim();
-    if (!raw) return toast('请先输入一句简短想法再点扩写', 'warn');
-    if (this.enhancing) return;
-    this.enhancing = true;
-    const btn = $('cvEnhanceBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '扩写中…'; }
-    try {
-      const ratio = $('cvRatioSel')?.value || '';
-      const dur = this.kind === 'video' ? Number($('cvDurSel')?.value || 5) : 0;
-      const r = await api('/admin/canvas/enhance-prompt', {
-        method: 'POST',
-        body: JSON.stringify({
-          prompt: raw,
-          kind: this.kind,
-          edit_mode: this.vidEditMode,
-          aspect_ratio: ratio,
-          duration: dur || null,
-          has_ref: this.getSelectedReadyNodes().length > 0,
-        }),
-      });
-      if (r.prompt && inp) {
-        inp.value = r.prompt;
-        this._syncPromptCounter();
-        // 扩写后若当前编辑框较矮，自动适度撑高便于审阅
-        if (inp.getBoundingClientRect().height < 110) {
-          inp.style.height = '130px';
-          localStorage.setItem(CV_PROMPT_H_STORE, '130');
-          this._syncExpandBtn(130);
-        }
-        const srcLabel = r.model ? `（${r.provider || ''} · ${r.model}${r.score ? ` · ${r.score}分` : ''}）` : '';
-        toast(`✓ 已按当前画幅与时长优化为电影级提示词${srcLabel}`, 'ok');
-      }
-    } catch (e) {
-      toast('扩写失败：' + e.message, 'bad');
-    } finally {
-      this.enhancing = false;
-      if (btn) { btn.disabled = false; btn.textContent = '✨ 扩写'; }
-    }
-  },
-
-  deleteNode(nid) {
-    this.pushHistory();
-    if (this._pollTimers.has(nid)) {
-      clearInterval(this._pollTimers.get(nid));
-      this._pollTimers.delete(nid);
-    }
-    this.nodes = this.nodes.filter(n => n.id !== nid);
-    this.edges = this.edges.filter(e => e.from !== nid && e.to !== nid);
-    this.selectedIds.delete(nid);
-    this.renderAll();
-    this.scheduleSave();
-  },
-
-  deleteSelectedNodes() {
-    if (!this.selectedIds.size) return;
-    this.pushHistory();
-    const ids = new Set(this.selectedIds);
-    ids.forEach(id => {
-      if (this._pollTimers.has(id)) {
-        clearInterval(this._pollTimers.get(id));
-        this._pollTimers.delete(id);
-      }
-    });
-    this.nodes = this.nodes.filter(n => !ids.has(n.id));
-    this.edges = this.edges.filter(e => !ids.has(e.from) && !ids.has(e.to));
-    this.selectedIds.clear();
-    this.renderAll();
-    this.scheduleSave();
-  },
-
-  previewNode(nid) {
-    const n = this.nodes.find(x => x.id === nid);
-    if (!n || !n.filename) return;
-    const url = '/v1/media/' + encodeURIComponent(n.filename);
-    openModal({
-      title: n.kind === 'video' ? '视频高清预览' : '图片超清大图预览',
-      wide: true,
-      body: `
-        ${n.kind === 'video'
-          ? `<video src="${esc(url)}" controls autoplay style="width:100%;max-height:66vh;border-radius:10px;background:#0f172a"></video>`
-          : `<img src="${esc(url)}" alt="" style="width:100%;max-height:66vh;object-fit:contain;border-radius:10px">`}
-        ${n.prompt ? `<div class="preview-item mt-3" style="font-size:12.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word">${esc(n.prompt)}</div>` : ''}`,
-      footer: `
-        ${n.prompt ? `<button type="button" class="btn-ghost btn-sm" id="cvPvFill">↩ 填入提示词</button>` : ''}
-        <a class="btn-ghost btn-sm" href="${esc(url)}" download="${esc(n.filename)}" style="text-decoration:none">下载原文件</a>
-        <button type="button" class="btn-primary btn-sm" data-close>关闭</button>`,
-      onMount(ov, closeFn) {
-        ov.querySelector('[data-close]').onclick = closeFn;
-        const fBtn = ov.querySelector('#cvPvFill');
-        if (fBtn) fBtn.onclick = () => { closeFn(); Canvas.fillPromptFromNode(nid); };
-      },
-    });
-  },
-
-  /* ========== 智能血缘树自动整齐排版 ========== */
-  autoLayout() {
-    if (!this.nodes.length) return;
-    this.pushHistory();
-    const depthMap = new Map();
-    const incoming = new Map();
-    this.nodes.forEach(n => incoming.set(n.id, []));
-    this.edges.forEach(e => {
-      if (incoming.has(e.to)) incoming.get(e.to).push(e.from);
-    });
-    const calcDepth = (id, stack = new Set()) => {
-      if (depthMap.has(id)) return depthMap.get(id);
-      if (stack.has(id)) return 0;
-      stack.add(id);
-      const parents = incoming.get(id) || [];
-      const d = parents.length ? (Math.max(...parents.map(p => calcDepth(p, stack))) + 1) : 0;
-      depthMap.set(id, d);
-      return d;
-    };
-    this.nodes.forEach(n => calcDepth(n.id));
-    const cols = new Map();
-    this.nodes.forEach(n => {
-      const col = depthMap.get(n.id) || 0;
-      if (!cols.has(col)) cols.set(col, []);
-      cols.get(col).push(n);
-    });
-    const colGap = this.DEFAULT_W + 96;
-    const rowGap = 350;
-    Array.from(cols.keys()).sort((a, b) => a - b).forEach(col => {
-      const list = cols.get(col);
-      list.forEach((n, idx) => {
-        n.x = 60 + col * colGap;
-        n.y = 60 + idx * rowGap;
-      });
-    });
-    this.renderAll();
-    this.fitView();
-    this.scheduleSave();
-    toast('✓ 已按创作演化链自动整齐排版', 'ok');
-  },
-
-  /* ========== 本地上传 / 粘贴入图 / 媒体库抽屉 ========== */
-  async uploadLocalFiles(files, startX = null, startY = null) {
-    const originBoardId = this.boardId;
-    let offset = 0;
-    let pushed = false;
-    for (const file of files.slice(0, 6)) {
-      try {
-        const fd = new FormData();
-        fd.append('file', file);
-        const headers = {};
-        if (State.key) headers['Authorization'] = 'Bearer ' + State.key;
-        const resp = await fetch('/admin/media/upload', { method: 'POST', headers, body: fd });
-        const r = await resp.json();
-        if (!resp.ok) throw new Error(r.detail || `HTTP ${resp.status}`);
-        if (this.boardId !== originBoardId) return;
-        if (!pushed) {
-          this.pushHistory();
-          pushed = true;
-        }
-        const pos = (startX !== null && startY !== null)
-          ? { x: Math.round(startX + offset * (this.DEFAULT_W + 40)), y: Math.round(startY) }
-          : this._calcNextNodePos([]);
-        offset += 1;
-        const nId = `n_u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-        this.nodes.push({
-          id: nId,
-          kind: r.kind,
-          status: 'completed',
-          progress: 100,
-          isUpload: true,
-          x: pos.x,
-          y: pos.y,
-          w: this.DEFAULT_W,
-          prompt: file.name || '剪贴板图片',
-          filename: r.filename,
-          url: r.url,
-          parentIds: [],
-        });
-        this.selectedIds = new Set([nId]);
-      } catch (e) {
-        toast(`上传 ${file.name || '素材'} 失败：${e.message}`, 'bad');
-      }
-    }
-    if (this.boardId !== originBoardId) return;
-    if (offset > 0) {
-      this.renderAll();
-      this.scheduleSave();
-      toast(`✓ 已导入 ${offset} 个高清素材到画布`, 'ok');
-    }
-  },
-
-  onUploadInput(input) {
-    const files = Array.from(input.files || []);
-    if (files.length) this.uploadLocalFiles(files);
-    input.value = '';
-  },
-
-  async toggleMediaDrawer() {
-    const drawer = $('cvMediaDrawer');
-    if (!drawer) return;
-    drawer.hidden = !drawer.hidden;
-    if (drawer.hidden) return;
-    const grid = $('cvDrawerGrid');
-    if (grid) grid.innerHTML = '<div class="text-muted" style="grid-column:1/-1;padding:18px;text-align:center;font-size:12px">加载媒体库…</div>';
-    try {
-      const d = await api('/admin/media');
-      const items = (d.media || d.files || []).slice(0, 60);
-      if (!items.length) {
-        grid.innerHTML = '<div class="text-muted" style="grid-column:1/-1;padding:18px;text-align:center;font-size:12px">媒体库暂无素材</div>';
-        return;
-      }
-      grid.innerHTML = items.map(m => {
-        const name = m.name || m.filename || '';
-        const isVid = m.kind === 'video' || /\.(mp4|webm|mov)$/i.test(name);
-        const url = '/v1/media/' + encodeURIComponent(name);
-        return `
-          <div class="cv-drawer-item" onclick="Canvas.addMediaFromLibrary(${escJsAttr(name)}, ${isVid}, ${escJsAttr(m.prompt || name)}, ${escJsAttr(m.task_id || '')})">
-            ${isVid ? `<video src="${esc(url)}" muted preload="metadata"></video>` : `<img src="${esc(url)}" alt="" loading="lazy">`}
-            <div class="cv-drawer-cap">${isVid ? '🎬 ' : '🖼 '}${esc(m.prompt || name)}</div>
-          </div>`;
-      }).join('');
-    } catch (e) {
-      if (grid) grid.innerHTML = `<div style="grid-column:1/-1;padding:14px;color:var(--danger);font-size:12px">加载失败：${esc(e.message)}</div>`;
-    }
-  },
-
-  addMediaFromLibrary(filename, isVideo, promptTxt = '', taskId = '') {
-    this.pushHistory();
-    const pos = this._calcNextNodePos([]);
-    const nId = `n_lib_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-    this.nodes.push({
-      id: nId,
-      kind: isVideo ? 'video' : 'image',
-      status: 'completed',
-      progress: 100,
-      x: pos.x,
-      y: pos.y,
-      w: this.DEFAULT_W,
-      prompt: promptTxt || filename,
-      filename,
-      url: '/v1/media/' + encodeURIComponent(filename),
-      taskId: taskId || '',
-      parentIds: [],
-    });
-    this.selectedIds = new Set([nId]);
-    this.renderAll();
-    this.scheduleSave();
-    toast('✓ 已添加到画布，可直接修改、转视频或续拍', 'ok');
-  },
-
-  async openWithMedia(filename, isVideo, promptTxt = '', taskId = '') {
-    goPage('canvas');
-    history.replaceState({}, '', '#canvas');
-    await this.load();
-    this.addMediaFromLibrary(filename, isVideo, promptTxt, taskId);
-    this.fitView();
-  },
-
-  applyQuickPrompt(kind, text) {
-    this.setKind(kind);
-    const inp = $('cvPromptInput');
-    if (inp) {
-      inp.value = text;
-      inp.focus();
-      this._syncPromptCounter();
-    }
-  },
+  }
 };

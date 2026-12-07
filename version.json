@@ -1,17 +1,17 @@
 {
-  "version": "2.4.0",
+  "version": "2.5.0",
   "updated_at": "2026-12-07",
   "repo": "https://github.com/zhehe0102-creator/muse-hub",
   "highlights": [
-    "全新「AI 导演提示词工坊 + 外部多模型 API 中心」：原生兼容 OpenAI / DeepSeek / Anthropic Claude / Google Gemini / OpenRouter / 硅基流动 / 火山方舟 / 智谱 / Ollama 与自定义中转站，支持保存前一键拉取模型、测速与保留 Muse 账号池零成本保底。",
-    "全协议模型思考强度（默认/关闭/低/中/高，遇严格中转自动降级重试）+ 高级导演参数（温度、中文/英文/中英双语、简洁/标准/详稿篇幅、最大输出、上下文轮数、自定义导演铁律）+ 5 维自动优化诊断 + 创作圣经永久记忆与打开自动续接。",
-    "全面打通画布视频尾帧无缝续拍与 Muse 反问交互续接：选中视频默认走尾帧续拍并自动拼接长视频、一键「导演写续拍词」自动抽尾帧供视觉模型看图续写、失败续拍节点自动回链父视频、遇 Muse 弹窗 A/B/C 选项可直接在原线程点击或 AI 自动决策续接。",
-    "细节体验全面打磨：实时画布联动状态条、提示词卡片原地改词/展开/收藏夹、智能不抢滚轮流式滚动、重答对比与耗时徽章、macOS 原生 AVFoundation 视频封面缩略图（免 ffmpeg 依赖）、⌘/ 快捷键呼出与抽屉自动避让。"
+    "全新「全自动同对话制片台」：交上任意场景或专业长脚本 → AI 智能剥离全局画幅/胶片/角色硬锁并拆出连贯镜头 → 默认锁定同一 Muse 对话线程 + 尾帧顺延连拍（单号满额自动切健康号接力、遇 Muse 反问自动确认续接）→ 拍完自动去接缝合成完整长片，并支持随时输入新场景顺延继续拍并重合成。",
+    "Muse 一致性与 AI 导演深度升级：输出上限放宽至 64K / 上下文 50 轮 / 目标字数最高 12000 字 / 新增史诗全案档与 9 项专业增强开关；支持「📌 全局固定参数」持久化、画布「📌 视觉锚点锁图」、「🧲 防崩锁」、「🎯 首尾帧过渡」、提交前零延迟防雷体检、「📽 一键拉片拆镜」与最高 50 段可视化合片时间轴（含 #标号自命名排序、单镜裁剪秒数、BGM 混音与淡入淡出）。",
+    "全终端软件形态与 11 英寸 iPad 横竖双屏精配：新增 Windows 原生客户端（Edge WebView2 + 系统托盘 + 一键打包 MuseHub.exe）、iPadOS 原生 SwiftUI 客户端（专配 11 英寸横屏 1194×834 & 竖屏 834×1194）、Android 平板 Kotlin 客户端与独立 PWA 外壳（Service Worker）；画布支持双指捏合缩放/平移、长按唤出右键菜单、软键盘自动避让，彻底根治悬浮栏重叠。",
+    "零回归模块化架构重构：将后端按领域拆分为 routers/（5 大路由模块）、schemas.py 与 prompt_builders.py；前端按职责拆分为 canvas_actions / canvas_studio / canvas_batch / prompt_studio_tools / accounts_ops / platform，配套 ARCHITECTURE.md 与 GitHub Actions 自动化 CI。"
   ],
   "highlights_en": [
-    "New AI Director Prompt Studio & External Multi-Model LLM Hub supporting OpenAI-compatible relays, DeepSeek, Anthropic Claude, Google Gemini, Ollama, model probing, latency testing, and Muse pool fallback.",
-    "Cross-protocol reasoning/thinking effort controls (auto/off/low/medium/high with automatic HTTP 400 fallback), temperature, language & detail presets, custom director rules, 5-axis prompt optimization, Style Bible memory, and persistent auto-resuming conversations.",
-    "Seamless video continuation & interactive Muse follow-up: default last-frame extension with auto-concat, one-click AI Director continuation with extracted last frame, automatic parent-video recovery on failed retries, and in-thread A/B/C choice clicking or AI auto-resolution.",
-    "UX polish & macOS native video thumbnails: live canvas context banner, inline prompt card editing, favorites library, smart auto-scroll, regenerate comparison, and native AVFoundation thumbnails without requiring ffmpeg."
+    "Full-Auto Same-Thread Video Production Studio: paste any scene idea or full screenplay, auto-separate global camera/film/character rules from shootable shots via AI, shoot sequentially inside the exact same Muse conversation with optional last-frame chaining (plus automatic account failover & auto-confirm on Muse prompts), auto-concat seamlessly at the end, and extend effortlessly with follow-up scenes.",
+    "Muse Consistency & AI Director Pro: expanded up to 64K output tokens, 50-turn context, 12,000-char targets, global parameter pinning, pinned visual anchor frames, anti-drift lock, start/end frame transitions, pre-flight prompt linting, 4-frame video breakdown, and a 50-clip visual timeline merger with custom shot labels, per-clip trimming, and BGM mixing.",
+    "Multi-Terminal Native Clients & 11-inch iPad Portrait/Landscape Adaptation: added Windows (Edge WebView2 + tray + PyInstaller build), iPadOS 11-inch native SwiftUI app (1194×834 & 834×1194), Android Tablet Kotlin WebView app, standalone PWA Service Worker, two-finger pinch-zoom/pan, long-press context menu, virtual keyboard avoidance, and zero-overlap floating toolbars.",
+    "Zero-Regression Modular Refactoring: split monolith backend into routers/, schemas.py, and prompt_builders.py; modularized frontend studio & platform scripts with ARCHITECTURE.md, CHANGELOG.md, and GitHub Actions CI."
   ]
 }

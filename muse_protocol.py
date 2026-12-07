@@ -102,9 +102,14 @@ def build_cookie_header(cookies: dict[str, str] | None) -> str:
     return "; ".join(parts)
 
 
-def _muse_headers(cookie_header: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+def _muse_headers(
+    cookie_header: str,
+    extra: dict[str, str] | None = None,
+    user_agent: str | None = None,
+) -> dict[str, str]:
+    ua = (user_agent or "").strip() or DEFAULT_UA
     h = {
-        "User-Agent": DEFAULT_UA,
+        "User-Agent": ua,
         "Origin": MUSE_ORIGIN,
         "Referer": f"{MUSE_ORIGIN}/",
         "Accept": "application/json",
@@ -352,6 +357,7 @@ def fetch_muse_quota_http(
     cookies: dict[str, str],
     proxy: dict | None = None,
     timeout: float = 12.0,
+    user_agent: str | None = None,
 ) -> dict | None:
     """纯 HTTP 查 Muse 额度（~200ms，不拉起浏览器、不占 GEN_LOCK）。
 
@@ -371,6 +377,7 @@ def fetch_muse_quota_http(
                 "Content-Type": "text/plain;charset=UTF-8",
                 "Next-Action": action_id,
             },
+            user_agent=user_agent,
         )
         return session.post(
             f"{MUSE_ORIGIN}/",
@@ -1166,6 +1173,8 @@ def chat_stream_native(
 
         deadline = time.monotonic() + max(20.0, float(timeout))
         first_token_deadline = min(deadline, time.monotonic() + 35.0)
+        import codecs
+        utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         ndjson_buf = ""
         sent_text = ""
         got_first = False
@@ -1271,7 +1280,7 @@ def chat_stream_native(
                 chunk_bytes = data.get("data") or b""
 
             if chunk_bytes:
-                ndjson_buf += chunk_bytes.decode("utf-8", "replace")
+                ndjson_buf += utf8_dec.decode(chunk_bytes, final=False)
                 while "\n" in ndjson_buf:
                     line, ndjson_buf = ndjson_buf.split("\n", 1)
                     line = line.strip()

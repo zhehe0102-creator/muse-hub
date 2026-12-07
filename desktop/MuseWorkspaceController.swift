@@ -4,6 +4,22 @@ import Foundation
 import Network
 import WebKit
 
+/// 隔离世界（WKContentWorld.defaultClient）被动额度感知代理：避免强引用循环，且 muse.ai 页面脚本零可见性。
+private final class PassiveQuotaScriptProxy: NSObject, WKScriptMessageHandler {
+    weak var owner: MuseWorkspaceController?
+    let accountId: String
+
+    init(owner: MuseWorkspaceController, accountId: String) {
+        self.owner = owner
+        self.accountId = accountId
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any] else { return }
+        owner?.handlePassiveQuotaReport(accountId: accountId, payload: body)
+    }
+}
+
 /// 单个 Muse 账号在桌面工作台中的常驻独立浏览器会话（独立 DataStore + 与独立 Chrome 100% 一致的代理与指纹）。
 final class MuseAccountWebSession: NSObject {
     let accountId: String
@@ -13,6 +29,7 @@ final class MuseAccountWebSession: NSObject {
     var acceptLanguage: String = ""
     var lastActiveAt: Date = Date()
     var lastCookieSignature: String = ""
+    var lastPassiveQuotaSig: String = ""
     var proxySignature: String = ""
     var sessionSignature: String = ""
     var autoRetryCount: Int = 0
@@ -172,12 +189,26 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
     var onSidebarReady: (() -> Void)?
     weak var hostWindow: NSWindow?
 
-    private lazy var apiSession: URLSession = {
+    private lazy var localApiSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = 12.0
         return URLSession(configuration: cfg)
     }()
+
+    private lazy var remoteApiSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15.0
+        return URLSession(configuration: cfg)
+    }()
+
+    private func apiSession(for url: URL?) -> URLSession {
+        let host = (url?.host ?? "").lowercased()
+        if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+            return localApiSession
+        }
+        return remoteApiSession
+    }
 
     init(frame: NSRect, scriptHandler: WKScriptMessageHandler) {
         containerView = NSView(frame: frame)
@@ -516,7 +547,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        apiSession.dataTask(with: req) { _, _, _ in }.resume()
+        apiSession(for: req.url).dataTask(with: req) { _, _, _ in }.resume()
     }
 
     func zoomActiveWebView(delta: CGFloat? = nil) {
@@ -619,7 +650,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         if !key.isEmpty {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
-        apiSession.dataTask(with: req) { data, resp, err in
+        apiSession(for: req.url).dataTask(with: req) { data, resp, err in
             if let err = err {
                 completion(.failure(err))
                 return
@@ -752,6 +783,78 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
             config.userContentController.addUserScript(script)
         }
 
+        // 在隔离世界 WKContentWorld.defaultClient 注入零请求被动额度读取器：
+        // muse.ai 页面脚本完全不可见、绝不发任何额外网络请求；仅锁定 Settings/Usage 弹窗区块，严防聊天正文误污染
+        let quotaProxy = PassiveQuotaScriptProxy(owner: self, accountId: accountId)
+        config.userContentController.add(quotaProxy, contentWorld: .defaultClient, name: "musePassiveQuota")
+        let passiveQuotaJS = """
+        (function(){
+          if(window.__musePassiveQuotaInstalled) return;
+          window.__musePassiveQuotaInstalled = true;
+          var timer = null, lastSig = '';
+          function pickUsageScope(){
+            var dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog, main');
+            for(var i = dialogs.length - 1; i >= 0; i--){
+              var t = dialogs[i] && dialogs[i].innerText ? dialogs[i].innerText : '';
+              if(/Usage|使用额度|用量|周限额|每[周週]上限|每星期上限/i.test(t) && /Settings|设置|設定|General|通用|一般|Language|语言|語言|Meta/i.test(t)){
+                return t;
+              }
+            }
+            return '';
+          }
+          function scan(){
+            try {
+              var full = pickUsageScope();
+              if(!full) return;
+              // 截取 Usage/用量 到 Language/Appearance 之间的纯净区块，绝不碰对话正文
+              var startIdx = full.search(/(?:^|\\n)\\s*(?:Usage|使用额度|用量)\\s*(?:\\n|$)/i);
+              var seg = startIdx >= 0 ? full.slice(startIdx, startIdx + 1200) : full.slice(0, 1400);
+              var endIdx = seg.search(/(?:^|\\n)\\s*(?:Language|语言|語言|Appearance|外观|外觀)\\s*(?:\\n|$)/i);
+              if(endIdx > 40) seg = seg.slice(0, endIdx);
+
+              var mPct = seg.match(/(?:免费版|免費版|Free|Plus|Pro|Max|Team)[\\s\\S]{0,140}?(?:已使?用\\s*(\\d{1,3}(?:\\.\\d+)?)\\s*%|(\\d{1,3}(?:\\.\\d+)?)\\s*%\\s*used)/i)
+                || seg.match(/(?:周限额|每[周週]上限|每星期上限|Weekly)[\\s\\S]{0,100}?(?:已使?用\\s*(\\d{1,3}(?:\\.\\d+)?)\\s*%|(\\d{1,3}(?:\\.\\d+)?)\\s*%\\s*used)/i);
+              if(!mPct) return;
+              var weeklyPct = parseFloat(mPct[1] || mPct[2]);
+              if(!(isFinite(weeklyPct) && weeklyPct >= 0 && weeklyPct <= 100)) return;
+              var payload = { weekly_used_pct: Math.round(weeklyPct * 10) / 10 };
+
+              var mPlan = seg.match(/(免费版|免費版|Free|Plus|Pro|Max|Team)/i);
+              if(mPlan) payload.plan = mPlan[1].trim();
+
+              var mReset = seg.match(/(?:周限额重置时间|每[周週]上限将于|每星期上限會於)[：:\\s]*([^\\n]{2,32})/)
+                || seg.match(/Resets?\\s+(?:on\\s+)?([A-Za-z0-9 ,]{3,28})/i);
+              if(mReset) payload.weekly_reset = mReset[1].replace(/重置|重設/g, '').trim();
+
+              var mExtra = seg.match(/(?:额外的使用额度|额外令牌|額外的符元|Additional\\s+tokens|Extra\\s+(?:usage|tokens))[\\s\\S]{0,160}?(?:已使?用\\s*(\\d{1,3}(?:\\.\\d+)?)\\s*%|(\\d{1,3}(?:\\.\\d+)?)\\s*%\\s*used)(?:[\\s（(]*(?:剩余|剩餘|remaining|left)\\s*([^）)\\n]{1,28}))?/i);
+              if(mExtra){
+                var ep = parseFloat(mExtra[1] || mExtra[2]);
+                if(isFinite(ep) && ep >= 0 && ep <= 100) payload.extra_used_pct = Math.round(ep * 10) / 10;
+                if(mExtra[3]){
+                  var cleanExtra = '余 ' + mExtra[3].replace(/个词元|词元|個詞元|詞元|tokens?/gi,'').trim();
+                  payload.extra_left = cleanExtra;
+                  payload.extra_remaining = cleanExtra;
+                }
+              }
+              var sig = JSON.stringify(payload);
+              if(sig === lastSig) return;
+              lastSig = sig;
+              if(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.musePassiveQuota){
+                window.webkit.messageHandlers.musePassiveQuota.postMessage(payload);
+              }
+            } catch(e){}
+          }
+          function sched(){ clearTimeout(timer); timer = setTimeout(scan, 1000); }
+          var obs = new MutationObserver(sched);
+          if(document.body) obs.observe(document.body, { childList: true, subtree: true });
+          window.addEventListener('load', sched);
+          sched();
+        })();
+        """
+        config.userContentController.addUserScript(
+            WKUserScript(source: passiveQuotaJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient)
+        )
+
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.navigationDelegate = self
@@ -837,7 +940,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        apiSession.dataTask(with: req) { _, _, _ in }.resume()
+        apiSession(for: req.url).dataTask(with: req) { _, _, _ in }.resume()
     }
 
     private func notifyBackendCloseSession(accountId: String) {
@@ -848,7 +951,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        apiSession.dataTask(with: req) { _, _, _ in }.resume()
+        apiSession(for: req.url).dataTask(with: req) { _, _, _ in }.resume()
     }
 
     // MARK: - 定时 Cookie 同步 & 活跃账号互斥心跳
@@ -905,7 +1008,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
             ])
             let digest = SHA256.hash(data: Data(hatchSess.utf8))
             let newSessSig = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-            self.apiSession.dataTask(with: req) { [weak self, weak sess] data, resp, _ in
+            self.apiSession(for: req.url).dataTask(with: req) { [weak self, weak sess] data, resp, _ in
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard code >= 200 && code < 300 else { return }
                 DispatchQueue.main.async {
@@ -923,6 +1026,36 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
                 }
             }.resume()
         }
+    }
+
+    func handlePassiveQuotaReport(accountId: String, payload: [String: Any]) {
+        guard let sess = sessions[accountId] else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let sig = String(data: data, encoding: .utf8) else { return }
+        if sig == sess.lastPassiveQuotaSig { return }
+
+        let base = AppConfig.activeBaseURL()
+        let key = AppConfig.activeAPIKey()
+        guard let encoded = accountId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(base)/admin/accounts/\(encoded)/quota-passive") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        req.httpBody = data
+        apiSession(for: url).dataTask(with: req) { [weak self, weak sess] respData, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code >= 200 && code < 300 else { return }
+            DispatchQueue.main.async {
+                guard let self = self, let sess = sess, self.sessions[accountId] === sess else { return }
+                sess.lastPassiveQuotaSig = sig
+                if let respData = respData,
+                   let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   (json["updated"] as? Bool) == true {
+                    self.refreshSidebarList()
+                }
+            }
+        }.resume()
     }
 
     private func session(for webView: WKWebView) -> MuseAccountWebSession? {

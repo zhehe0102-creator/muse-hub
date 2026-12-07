@@ -8,29 +8,52 @@
 set -u
 cd "$(dirname "$0")"
 
+sed_inplace() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    sed -i '' "$@"
+  else
+    sed -i "$@"
+  fi
+}
+
+read_env_val() {
+  local key="$1"
+  grep -E "^${key}=" .env 2>/dev/null | head -1 | cut -d= -f2- | sed -e 's/[[:space:]]*#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e "s/^['\"]//" -e "s/['\"]$//"
+}
+
 if [ ! -f .env ]; then
   cp .env.example .env
-  sed -i '' 's/^MUSE2API_HOST=.*/MUSE2API_HOST=127.0.0.1/' .env 2>/dev/null || true
-  sed -i '' 's/^MUSE2API_PORT=.*/MUSE2API_PORT=18620/' .env 2>/dev/null || true
-  sed -i '' 's/^MUSE2API_CDP_PORT=.*/MUSE2API_CDP_PORT=19220/' .env 2>/dev/null || true
+  sed_inplace 's/^MUSE2API_HOST=.*/MUSE2API_HOST=127.0.0.1/' .env 2>/dev/null || true
+  sed_inplace 's/^MUSE2API_PORT=.*/MUSE2API_PORT=18620/' .env 2>/dev/null || true
+  sed_inplace 's/^MUSE2API_CDP_PORT=.*/MUSE2API_CDP_PORT=19220/' .env 2>/dev/null || true
 fi
 
-HOST=$(grep -E '^MUSE2API_HOST=' .env 2>/dev/null | cut -d= -f2)
+HOST=$(read_env_val MUSE2API_HOST)
 HOST=${HOST:-127.0.0.1}
-PORT=$(grep -E '^MUSE2API_PORT=' .env 2>/dev/null | cut -d= -f2)
+PORT=$(read_env_val MUSE2API_PORT)
 PORT=${PORT:-18620}
 
 read_key() {
-  grep -E '^MUSE2API_KEY=' .env 2>/dev/null | cut -d= -f2
+  read_env_val MUSE2API_KEY
+}
+
+port_pids() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null
+  elif command -v ss >/dev/null 2>&1; then
+    ss -tlnp "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | sort -u
+  elif command -v fuser >/dev/null 2>&1; then
+    fuser "${PORT}/tcp" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$'
+  fi
 }
 
 port_pid() {
-  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1
+  port_pids | head -1
 }
 
 stop_server() {
   local pids
-  pids=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null)
+  pids=$(port_pids)
   if [ -n "$pids" ]; then
     echo "正在停止旧进程 (PID: $pids)…"
     kill $pids 2>/dev/null
@@ -38,7 +61,7 @@ stop_server() {
       [ -z "$(port_pid)" ] && break
       sleep 0.5
     done
-    pids=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null)
+    pids=$(port_pids)
     if [ -n "$pids" ]; then
       kill -9 $pids 2>/dev/null
       sleep 1
@@ -84,12 +107,12 @@ case "${1:-start}" in
     stop_server
     ;;
   lan)
-    sed -i '' 's/^MUSE2API_HOST=.*/MUSE2API_HOST=0.0.0.0/' .env 2>/dev/null || echo "MUSE2API_HOST=0.0.0.0" >> .env
+    sed_inplace 's/^MUSE2API_HOST=.*/MUSE2API_HOST=0.0.0.0/' .env 2>/dev/null || echo "MUSE2API_HOST=0.0.0.0" >> .env
     HOST="0.0.0.0"
     stop_server
     ;;
   local)
-    sed -i '' 's/^MUSE2API_HOST=.*/MUSE2API_HOST=127.0.0.1/' .env 2>/dev/null || echo "MUSE2API_HOST=127.0.0.1" >> .env
+    sed_inplace 's/^MUSE2API_HOST=.*/MUSE2API_HOST=127.0.0.1/' .env 2>/dev/null || echo "MUSE2API_HOST=127.0.0.1" >> .env
     HOST="127.0.0.1"
     stop_server
     ;;

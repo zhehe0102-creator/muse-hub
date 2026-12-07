@@ -73,6 +73,8 @@ def video_thumbnail(media_dir: str, cache_dir: str, name: str) -> Path:
                     from media_continuity import _ensure_macos_media_tool
                     data_dir = str(cache.parent)
                     tool = _ensure_macos_media_tool(data_dir)
+                    if not tool:
+                        raise ThumbnailUnavailable("macOS AVFoundation thumbnail tool unavailable")
                     raw_png = Path(str(temporary) + ".png")
                     try:
                         subprocess.run(

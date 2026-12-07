@@ -1,0 +1,392 @@
+/* ============================================
+   Muse Hub · 多终端响应式与形态自适应样式表 (responsive.css)
+   重点覆盖：
+   - Windows 桌面端（Edge WebView2 / 常规桌面浏览器）
+   - iPad 11 英寸横屏（1194×834 / 1180×820）与竖屏（834×1194 / 820×1180）
+   - Android 平板横屏（1280×800）与竖屏（800×1280）
+   - 触控热区放大、虚拟软键盘 visualViewport 避让、状态栏与 Home Indicator 安全区
+   ============================================ */
+
+/* ===== 1. Windows 桌面字体与滚动条微调 ===== */
+html[data-platform="windows"] {
+  --font-sans: 'Inter', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+}
+html[data-platform="windows"] ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+/* ===== 2. 触控设备（iPad / 安卓平板 / 触摸屏）人机热区与交互优化 ===== */
+html[data-touch="1"] .cv-tool-btn {
+  min-height: 32px;
+}
+html[data-touch="1"] .cv-zoom-dock {
+  width: 44px;
+  padding: 6px 4px;
+  gap: 4px;
+}
+html[data-touch="1"] .cv-zoom-dock .cv-tool-btn {
+  width: 34px;
+  height: 34px;
+  font-size: 13px;
+}
+html[data-touch="1"] .ps-icon-btn {
+  min-height: 32px;
+  padding: 0 9px;
+}
+html[data-touch="1"] .cv-mini-sel,
+html[data-touch="1"] .cv-run-btn {
+  height: 32px;
+}
+html[data-touch="1"] .cv-kind-seg button {
+  height: 28px;
+  padding: 0 10px;
+}
+html[data-touch="1"] .cv-resize-handle {
+  height: 24px;
+}
+html[data-touch="1"] .cv-resize-grip {
+  width: 52px;
+  height: 4px;
+}
+/* 触控端选中节点常显缩放角标，无需鼠标 hover */
+@media (hover: none) {
+  .cv-node.is-selected .cv-resize-br,
+  .cv-node.is-selected .cv-node-actions {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+  }
+  .side-nav-item:hover {
+    transform: none;
+  }
+}
+
+/* ===== 3. 虚拟软键盘弹起避让（iPad / 安卓平板 / 手机） ===== */
+html.kb-open {
+  --dock-safe-h: 8px;
+}
+html.kb-open .side-nav {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 96px);
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+html.kb-open .cv-zoom-dock {
+  top: calc(70px + env(safe-area-inset-top, 0px));
+  transform: none;
+}
+
+/* ===== 4. 11 英寸 iPad 横屏 & 安卓平板横屏 & 紧凑桌面窗（1024px ~ 1240px） ===== */
+@media (max-width: 1240px) and (min-width: 981px) {
+  .side-nav {
+    padding: 5px 7px;
+    gap: 3px;
+  }
+  .side-nav-brand .brand-text {
+    display: none;
+  }
+  .side-nav-brand {
+    padding: 0 7px 0 3px;
+  }
+  .side-nav-item {
+    height: 40px;
+    padding: 0 11px;
+    gap: 5px;
+  }
+  .side-nav-item .nav-label {
+    font-size: 12.5px;
+  }
+
+  .cv-topbar {
+    gap: 6px;
+  }
+  .cv-project-sel {
+    max-width: 152px;
+    min-width: 104px;
+  }
+  .cv-tool-btn {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .cv-node-filter {
+    width: 82px;
+  }
+  .cv-node-filter:focus {
+    width: 126px;
+  }
+
+  .cv-composer {
+    width: min(860px, calc(100vw - 128px));
+  }
+  .ps-drawer {
+    width: clamp(350px, 34vw, 410px);
+    min-width: 330px;
+  }
+  #page-canvas.ps-open .cv-composer {
+    left: calc(64px + (100vw - clamp(350px, 34vw, 410px) - 82px) / 2);
+    width: calc(100vw - clamp(350px, 34vw, 410px) - 96px);
+  }
+  #page-canvas.ps-open .cv-minimap {
+    right: calc(clamp(350px, 34vw, 410px) + 24px);
+  }
+}
+
+/* ===== 5. 11 英寸 iPad 竖屏（834×1194 / 820×1180）& 安卓平板竖屏（761px ~ 980px） ===== */
+@media (max-width: 980px) and (min-width: 761px) {
+  :root {
+    --dock-safe-h: calc(74px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 底部悬浮 Dock：隐藏品牌区让 9 个功能 tab 一屏完整露出、零裁切、适合拇指触控 */
+  .side-nav {
+    padding: 5px 6px;
+    gap: 2px;
+    border-radius: 20px;
+    max-width: calc(100vw - 18px);
+  }
+  .side-nav-brand {
+    display: none;
+  }
+  .side-nav-spacer {
+    margin: 0 2px;
+  }
+  .side-nav-item {
+    height: 44px;
+    padding: 0 9px;
+    gap: 5px;
+    border-radius: 13px;
+  }
+  .side-nav-item svg {
+    width: 17px;
+    height: 17px;
+  }
+  .side-nav-item .nav-label {
+    font-size: 11.5px;
+  }
+
+  /* 画布顶栏：双胶囊各自丝滑横滑，严格保持单行不撞多选条 */
+  .cv-topbar {
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    left: calc(10px + env(safe-area-inset-left, 0px));
+    right: calc(10px + env(safe-area-inset-right, 0px));
+    gap: 6px;
+  }
+  .cv-bar-pill {
+    padding: 4px 6px;
+    gap: 3px;
+  }
+  .cv-project-sel {
+    max-width: 136px;
+    min-width: 92px;
+    font-size: 12px;
+  }
+  .cv-tool-btn {
+    height: 30px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .cv-node-filter {
+    width: 78px;
+  }
+
+  /* 左侧竖向缩放条居中偏上，底部创作台在右侧安全区居中，100% 永不重叠 */
+  .cv-zoom-dock {
+    left: calc(10px + env(safe-area-inset-left, 0px));
+    top: 44%;
+    width: 44px;
+  }
+  .cv-composer {
+    left: calc(62px + (100vw - 74px) / 2);
+    width: calc(100vw - 74px);
+    padding: 0 10px 9px;
+  }
+
+  /* 竖屏平板打开 AI 导演：以优雅右侧滑出浮层覆盖，绝不把底部创作台挤成窄缝 */
+  #page-canvas.ps-open .cv-composer {
+    left: calc(62px + (100vw - 74px) / 2);
+    width: calc(100vw - 74px);
+  }
+  .ps-drawer {
+    top: calc(58px + env(safe-area-inset-top, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px));
+    bottom: calc(var(--dock-safe-h, 74px) + var(--kb-inset, 0px));
+    width: min(500px, calc(100vw - 24px));
+    min-width: 320px;
+    z-index: 78;
+    box-shadow: -12px 0 44px rgba(15, 23, 42, 0.26);
+  }
+  #page-canvas.ps-open .cv-minimap {
+    display: none !important;
+  }
+  .ps-param-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  /* 其他页面在 11" iPad 竖屏下的舒适网格 */
+  .main-content {
+    padding: calc(20px + env(safe-area-inset-top, 0px)) 20px calc(104px + env(safe-area-inset-bottom, 0px));
+  }
+  .vault-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  .gw-two-col {
+    grid-template-columns: 1fr !important;
+  }
+  .modal {
+    max-width: min(680px, calc(100vw - 28px));
+  }
+  .modal.wide {
+    max-width: min(760px, calc(100vw - 24px));
+  }
+  .cv-batch-list {
+    max-height: 36dvh;
+  }
+}
+
+/* ===== 6. 11 英寸 iPad 专属微调（含横屏与竖屏精细打磨） ===== */
+html[data-device="ipad"][data-orientation="landscape"] .cv-empty-guide {
+  top: 42%;
+}
+html[data-device="ipad"][data-orientation="portrait"] .cv-empty-guide {
+  top: 42%;
+  max-width: min(460px, calc(100vw - 120px));
+}
+html[data-device="ipad"] .cv-prompt-input,
+html[data-device="ipad"] .ps-input,
+html[data-device="ipad"] .cv-batch-textarea,
+html[data-device="ipad"] .cv-batch-prompt-in {
+  font-size: 14px; /* 防止 iPadOS Safari 聚焦输入框时触发自动页面缩放 */
+}
+html[data-device="ipad"] .cv-node-media video {
+  -webkit-playsinline: true;
+}
+
+/* ===== 7. 安卓平板专属微调（含手势条安全距与大屏触控） ===== */
+html[data-device="android-tablet"] .cv-prompt-input,
+html[data-device="android-tablet"] .ps-input {
+  font-size: 13.5px;
+}
+
+/* ===== 8. 手机 / 超窄屏（<= 760px）完整兜底 ===== */
+@media (max-width: 760px) {
+  :root {
+    --dock-safe-h: calc(68px + env(safe-area-inset-bottom, 0px));
+  }
+  .cv-topbar {
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    left: 8px;
+    right: 8px;
+    gap: 5px;
+  }
+  .cv-bar-pill {
+    padding: 3px 5px;
+  }
+  .cv-zoom-dock {
+    left: 8px;
+    top: 38%;
+    width: 38px;
+    padding: 4px 3px;
+  }
+  .cv-zoom-dock .cv-tool-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .cv-composer {
+    left: 50%;
+    width: calc(100vw - 16px);
+    padding: 0 9px 8px;
+    bottom: calc(var(--dock-safe-h, 68px) + var(--kb-inset, 0px));
+  }
+  #page-canvas.ps-open .cv-composer {
+    left: 50%;
+    width: calc(100vw - 16px);
+  }
+  .ps-drawer {
+    top: calc(54px + env(safe-area-inset-top, 0px));
+    left: 8px;
+    right: 8px;
+    width: auto !important;
+    min-width: 0;
+    max-width: none;
+    bottom: calc(var(--dock-safe-h, 68px) + var(--kb-inset, 0px));
+    z-index: 80;
+  }
+  .cv-media-drawer {
+    left: 8px;
+    right: 8px;
+    width: auto;
+  }
+  .cv-minimap {
+    display: none !important;
+  }
+  .modal-overlay {
+    padding: 10px;
+  }
+  .modal-head {
+    padding: 14px 16px;
+  }
+  .modal-body {
+    padding: 14px 16px;
+  }
+  .modal-foot {
+    padding: 12px 16px;
+    flex-wrap: wrap;
+  }
+}
+
+/* ===== 9. 设置页「多端软件形态」展示卡片 ===== */
+.mt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.mt-card {
+  padding: 14px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--border);
+  background: var(--bg-soft, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+[data-theme="dark"] .mt-card {
+  background: rgba(30, 41, 59, 0.72);
+}
+.mt-card.is-current {
+  border-color: var(--primary, #2563eb);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+.mt-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 13.5px;
+}
+.mt-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.12);
+  color: var(--primary, #2563eb);
+  white-space: nowrap;
+}
+.mt-card.is-current .mt-badge {
+  background: var(--primary, #2563eb);
+  color: #fff;
+}
+.mt-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+.mt-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  margin-top: auto;
+  padding-top: 4px;
+}

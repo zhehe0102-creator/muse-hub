@@ -763,6 +763,8 @@ class MuseEngine:
                     wake_requested = rw.status_code == 200
                     for c in rw.cookies:
                         if c.value:
+                            if cur_cookies.get(c.name) != c.value:
+                                rotated = True
                             cur_cookies[c.name] = c.value
                         if c.expires:
                             cur_exp[c.name] = int(float(c.expires))
@@ -775,6 +777,8 @@ class MuseEngine:
                             raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成 VM 状态确认")
                         for c in verify.cookies:
                             if c.value:
+                                if cur_cookies.get(c.name) != c.value:
+                                    rotated = True
                                 cur_cookies[c.name] = c.value
                             if c.expires:
                                 cur_exp[c.name] = int(float(c.expires))
@@ -807,6 +811,7 @@ class MuseEngine:
                 "vm_state": vm_state,
                 "wake_ok": wake_ok,
                 "wake_requested": wake_requested,
+                "rotated": rotated,
                 "session_meta": {k: v for k, v in session_meta.items() if v is not None},
                 "cookies": cur_cookies,
                 "cookies_exp": cur_exp,
@@ -1882,8 +1887,14 @@ class MuseEngine:
     def _open_existing_thread(self, thread_url: str, timeout: float = 20.0):
         """打开指定的已有 Muse 会话线程（用于点击选项或续接回复，不新开线程）。"""
         url = (thread_url or "").strip()
-        if not url or not re.match(r"^https?://", url, re.I):
-            raise MuseGenerationError("无效的 Muse 会话续接地址")
+        parsed_u = urllib.parse.urlsplit(url)
+        host_low = (parsed_u.hostname or "").lower()
+        if (
+            parsed_u.scheme != "https"
+            or host_low not in ("muse.ai", "www.muse.ai")
+            or not (parsed_u.path or "").startswith("/thread/")
+        ):
+            raise MuseGenerationError("无效的 Muse 会话续接地址（仅允许 https://muse.ai/thread/...）")
         cur_href = ""
         try:
             cur_href = str(self.page.js("location.href || ''") or "")
@@ -2561,6 +2572,16 @@ class MuseEngine:
     def _attach_image(self, image_data: str):
         """Backward-compatible single-reference wrapper."""
         self._attach_images([image_data])
+    def _current_thread_url(self) -> str:
+        """返回当前浏览器所在的 Muse 对话线程 URL（便于后续镜头在同一对话中无缝续拍保持前后一致）。"""
+        try:
+            href = (self._page.url or "").strip() if self._page else ""
+            if href.startswith(("https://muse.ai/chats/", "https://muse.ai/thread/")):
+                return href
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     # ---------------- 主流程 ----------------
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
@@ -2661,9 +2682,14 @@ class MuseEngine:
                 return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                         "kind": kind,
                         "via": "blob", "attachment": att.get("tid"),
-                        "w": out_w, "h": out_h}
+                        "w": out_w, "h": out_h,
+                        "muse_thread_url": self._current_thread_url()}
 
-            rem_dl = max(5, min(180, int(deadline - time.time())))
+            rem_dl = (
+                180
+                if (deadline == float("inf") or deadline != deadline)
+                else max(5, min(180, int(deadline - time.monotonic())))
+            )
             path = self._download_fallback(selected_src, timeout=rem_dl)
             if not path:
                 raise MuseGenerationError("已生成但未能取回文件")
@@ -2689,7 +2715,8 @@ class MuseEngine:
             return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                     "kind": kind,
                     "via": "download", "attachment": att.get("tid"),
-                    "w": att.get("w"), "h": att.get("h")}
+                    "w": att.get("w"), "h": att.get("h"),
+                    "muse_thread_url": self._current_thread_url()}
         raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
 
     @staticmethod

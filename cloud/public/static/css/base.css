@@ -25,6 +25,7 @@
   --bg-secondary: #ffffff;
   --bg-surface: var(--bg-secondary);
   --bg-tertiary: #eef2f7;
+  --bg-soft: #f8fafc;
   --bg-card: rgba(255, 255, 255, 0.75);
   --bg-hover: rgba(15, 23, 42, 0.06);
 
@@ -32,6 +33,10 @@
   --text-primary: #0f172a;
   --text-secondary: #475569;
   --text-muted: #94a3b8;
+  --text: var(--text-primary);
+  --text-1: var(--text-primary);
+  --text-2: var(--text-secondary);
+  --text-3: var(--text-muted);
 
   /* Borders */
   --border: rgba(15, 23, 42, 0.12);
@@ -57,6 +62,9 @@
 
   --side-nav-width: 84px;
   --side-nav-expanded: 208px;
+  --dock-safe-h: calc(74px + env(safe-area-inset-bottom, 0px));
+  --topbar-safe-t: calc(10px + env(safe-area-inset-top, 0px));
+  --kb-inset: 0px;
 }
 
 [data-theme="dark"] {
@@ -69,12 +77,17 @@
   --bg-secondary: #1e293b;
   --bg-surface: var(--bg-secondary);
   --bg-tertiary: #334155;
-  --bg-card: rgba(30, 41, 59, 0.85);
+  --bg-soft: #172033;
+  --bg-card: rgba(30, 41, 59, 0.88);
   --bg-hover: rgba(255, 255, 255, 0.08);
 
   --text-primary: #f1f5f9;
   --text-secondary: #94a3b8;
   --text-muted: #64748b;
+  --text: var(--text-primary);
+  --text-1: var(--text-primary);
+  --text-2: var(--text-secondary);
+  --text-3: var(--text-muted);
 
   --border: rgba(255, 255, 255, 0.12);
   --border-light: rgba(255, 255, 255, 0.06);

@@ -5,7 +5,17 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Muse · 多号实时工作台</title>
 <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
-<link rel="stylesheet" href="/static/css/workspace.css">
+<link rel="stylesheet" href="/static/css/workspace.css?v=12">
+<script>
+(function(){
+  function applyWsTheme(){
+    var t = localStorage.getItem('muse_hub_theme') || 'light';
+    document.documentElement.setAttribute('data-theme', t === 'dark' ? 'dark' : 'light');
+  }
+  applyWsTheme();
+  window.addEventListener('storage', function(e){ if(e.key === 'muse_hub_theme') applyWsTheme(); });
+})();
+</script>
 </head>
 <body>
 <div class="ws-shell" id="wsShell">
@@ -165,6 +175,6 @@
 
 <div class="ws-toast" id="wsToast" hidden></div>
 
-<script defer src="/static/js/workspace.js"></script>
+<script defer src="/static/js/workspace.js?v=12"></script>
 </body>
 </html>

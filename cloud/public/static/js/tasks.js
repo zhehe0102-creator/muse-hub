@@ -162,7 +162,7 @@ const Tasks = {
           <div class="ellip" style="font-weight:600;cursor:pointer" title="点击查看详情：${esc(t.prompt)}" onclick="Tasks.openDetail(${escJsAttr(t.id)})">${esc(t.prompt || '(无提示词)')}</div>
           ${t.error ? `<div class="ellip" style="font-size:11px;color:var(--danger);margin-top:2px" title="${esc(t.error)}">${esc(t.error)}</div>` : ''}
         </td>
-        <td><span class="badge ${cls}">${txt}</span></td>
+        <td><span class="badge ${cls}">${esc(txt)}</span></td>
         <td>
           <div class="task-progress"><div class="task-progress-fill" style="width:${pct}%"></div></div>
           <div class="text-muted mono" style="font-size:10.5px;margin-top:3px">${pct}%${timing ? ' · ' + esc(timing) : ''}</div>
@@ -174,6 +174,8 @@ const Tasks = {
         <td>
           <div class="acts">
             <button type="button" class="btn-ghost btn-xs" onclick="Tasks.openDetail(${escJsAttr(t.id)})">详情</button>
+            ${t.filename && t.status === 'completed' ? `<button type="button" class="btn-ghost btn-xs" onclick="Tasks.sendToCanvas(${escJsAttr(t.id)})" title="发送到无限画布继续二创/续拍">🧩 画布</button>` : ''}
+            ${t.status === 'failed' ? `<button type="button" class="btn-ghost btn-xs" onclick="Tasks.fixWithDirector(${escJsAttr(t.id)})" title="带入画布 AI 导演工坊诊断纠错并重写提示词">🎬 纠错</button>` : ''}
             <button type="button" class="btn-ghost btn-xs" onclick="Tasks.retry(${escJsAttr(t.id)})" title="按原提示词重新生成">重试</button>
             ${localMediaUrl && t.status === 'completed' ? `<a class="btn-ghost btn-xs" href="${esc(localMediaUrl)}" download="${esc(t.filename || 'muse-output')}" style="text-decoration:none;display:inline-flex;align-items:center">下载</a>` : ''}
             <button type="button" class="btn-ghost btn-xs" style="color:var(--danger)" onclick="Tasks.del(${escJsAttr(t.id)})" title="删除该记录">删</button>
@@ -230,19 +232,45 @@ const Tasks = {
             </div>` : ''}
         </div>`,
       footer: `
-        <button class="btn-ghost" data-retry>重新生成</button>
-        ${localUrl && t.status === 'completed' ? `<a href="${esc(localUrl)}" download="${esc(t.filename || 'muse-output')}"><button class="btn-ghost">下载结果</button></a>` : ''}
-        <button class="btn-primary" data-close>关闭</button>`,
+        ${t.filename && t.status === 'completed' ? `<button type="button" class="btn-ghost" data-tocanvas>🧩 发送到画布</button>` : ''}
+        ${t.status === 'failed' ? `<button type="button" class="btn-ghost" data-director-fix>🎬 交给 AI 导演纠错</button>` : ''}
+        <button type="button" class="btn-ghost" data-retry>重新生成</button>
+        ${localUrl && t.status === 'completed' ? `<a class="btn-ghost" href="${esc(localUrl)}" download="${esc(t.filename || 'muse-output')}" style="text-decoration:none;display:inline-flex;align-items:center">下载结果</a>` : ''}
+        <button type="button" class="btn-primary" data-close>关闭</button>`,
       onMount(ov, closeFn) {
         ov.querySelector('[data-close]').onclick = closeFn;
         ov.querySelector('[data-retry]').onclick = () => { closeFn(); Tasks.retry(tid); };
+        const tc = ov.querySelector('[data-tocanvas]');
+        if (tc) tc.onclick = () => { closeFn(); Tasks.sendToCanvas(tid); };
+        const df = ov.querySelector('[data-director-fix]');
+        if (df) df.onclick = () => { closeFn(); Tasks.fixWithDirector(tid); };
       },
     });
   },
 
+  sendToCanvas(tid) {
+    const t = this.items.find(x => x.id === tid);
+    if (!t || !t.filename) return toast('该任务暂无可发送的媒体文件', 'warn');
+    if (typeof Canvas !== 'undefined' && Canvas.openWithMedia) {
+      Canvas.openWithMedia(t.filename, t.kind === 'video', t.prompt || t.filename, t.id);
+    }
+  },
+
+  async fixWithDirector(tid) {
+    const t = this.items.find(x => x.id === tid);
+    if (!t) return;
+    goPage('canvas');
+    history.replaceState({}, '', '#canvas');
+    if (typeof PromptStudio !== 'undefined' && PromptStudio.open) {
+      await PromptStudio.open();
+      const ask = `这条${t.kind === 'video' ? '视频' : '图片'}任务生成失败了，请帮我诊断冲突或短板并重写成可直接稳定出片的提示词卡片：\n\n【失败原因】：${t.error || '未知错误'}\n【原提示词】：${t.prompt || '(无)'}`;
+      PromptStudio.sendQuick(ask);
+    }
+  },
+
   async retry(tid) {
     try {
-      const r = await api(`/admin/tasks/${tid}/retry`, { method: 'POST' });
+      const r = await api(`/admin/tasks/${encodeURIComponent(tid)}/retry`, { method: 'POST' });
       toast(`✓ 已重新入队 (${r.task_id || r.id || '新任务'})`, 'ok');
       this.load();
     } catch (e) {
@@ -252,7 +280,7 @@ const Tasks = {
 
   async del(tid) {
     try {
-      await api(`/admin/tasks/${tid}`, { method: 'DELETE' });
+      await api(`/admin/tasks/${encodeURIComponent(tid)}`, { method: 'DELETE' });
       toast('已删除任务记录', 'ok');
       this.load();
     } catch (e) {

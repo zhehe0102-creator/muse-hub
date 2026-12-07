@@ -39,21 +39,51 @@ def _atomic_write_json(path: str, payload: dict[str, Any]):
                 pass
 
 
+_VALID_ENHANCERS = (
+    "anti_conflict",
+    "single_cam",
+    "optics",
+    "physics",
+    "de_ai",
+    "timeline",
+    "lock_subject",
+    "muse_stability",
+    "audio_anchor",
+)
+
+_VALID_PROMPT_STYLES = (
+    "auto",
+    "film_realistic",
+    "commercial",
+    "cyberpunk",
+    "guofeng",
+    "anime",
+    "noir",
+    "macro_doc",
+)
+
 _DEFAULT_PARAMS: dict[str, Any] = {
     "reasoning_effort": "auto",  # auto | off | low | medium | high
     "temperature": 0.7,
-    "max_tokens": 4096,
+    "max_tokens": 8192,
     "context_turns": 16,
     "output_lang": "zh",          # zh | en | bilingual
-    "prompt_detail": "standard",  # concise | standard | cinematic
+    "prompt_detail": "standard",  # concise | standard | cinematic | master | epic | custom
+    "target_chars": 0,            # 0=按详细度自动 | 40~12000 自定义目标字数
+    "variant_count": 1,           # 1~6 每次输出方案/镜头数
+    "prompt_style": "auto",       # auto | film_realistic | commercial | cyberpunk | guofeng | anime | noir | macro_doc
+    "prompt_enhancers": ["anti_conflict", "muse_stability", "optics", "physics", "de_ai"],
     "custom_system": "",
 }
 
 
 def normalize_studio_params(raw: Any, base: dict[str, Any] | None = None) -> dict[str, Any]:
     out = dict(_DEFAULT_PARAMS)
+    out["prompt_enhancers"] = list(_DEFAULT_PARAMS["prompt_enhancers"])
     if isinstance(base, dict):
-        out.update({k: base[k] for k in _DEFAULT_PARAMS if k in base})
+        for k in _DEFAULT_PARAMS:
+            if k in base:
+                out[k] = list(base[k]) if isinstance(base[k], list) else base[k]
     if not isinstance(raw, dict):
         return out
     if "reasoning_effort" in raw:
@@ -67,12 +97,12 @@ def normalize_studio_params(raw: Any, base: dict[str, Any] | None = None) -> dic
             pass
     if "max_tokens" in raw and raw["max_tokens"] is not None:
         try:
-            out["max_tokens"] = max(512, min(32768, int(raw["max_tokens"])))
+            out["max_tokens"] = max(512, min(65536, int(raw["max_tokens"])))
         except (TypeError, ValueError):
             pass
     if "context_turns" in raw and raw["context_turns"] is not None:
         try:
-            out["context_turns"] = max(2, min(40, int(raw["context_turns"])))
+            out["context_turns"] = max(2, min(60, int(raw["context_turns"])))
         except (TypeError, ValueError):
             pass
     if "output_lang" in raw:
@@ -81,10 +111,32 @@ def normalize_studio_params(raw: Any, base: dict[str, Any] | None = None) -> dic
             out["output_lang"] = lang
     if "prompt_detail" in raw:
         det = str(raw.get("prompt_detail") or "standard").strip().lower()
-        if det in ("concise", "standard", "cinematic"):
+        if det in ("concise", "standard", "cinematic", "master", "epic", "custom"):
             out["prompt_detail"] = det
+    if "target_chars" in raw and raw["target_chars"] is not None:
+        try:
+            tc = int(float(raw["target_chars"]))
+            out["target_chars"] = 0 if tc <= 0 else max(40, min(12000, tc))
+        except (TypeError, ValueError):
+            pass
+    if "variant_count" in raw and raw["variant_count"] is not None:
+        try:
+            out["variant_count"] = max(1, min(6, int(raw["variant_count"])))
+        except (TypeError, ValueError):
+            pass
+    if "prompt_style" in raw:
+        st = str(raw.get("prompt_style") or "auto").strip().lower()
+        if st in _VALID_PROMPT_STYLES:
+            out["prompt_style"] = st
+    if "prompt_enhancers" in raw and isinstance(raw["prompt_enhancers"], list):
+        cleaned: list[str] = []
+        for item in raw["prompt_enhancers"]:
+            s = str(item or "").strip().lower()
+            if s in _VALID_ENHANCERS and s not in cleaned:
+                cleaned.append(s)
+        out["prompt_enhancers"] = cleaned
     if "custom_system" in raw:
-        out["custom_system"] = str(raw.get("custom_system") or "").strip()[:2000]
+        out["custom_system"] = str(raw.get("custom_system") or "").strip()[:10000]
     return out
 
 
@@ -95,6 +147,7 @@ class PromptStudioStore:
         self._sessions: dict[str, dict[str, Any]] = {}
         self._last_active_id: str = ""
         self._canvas_bindings: dict[str, str] = {}
+        self._default_params: dict[str, Any] = normalize_studio_params(None)
         self._load()
 
     def _load(self):
@@ -111,8 +164,20 @@ class PromptStudioStore:
                     self._canvas_bindings = {
                         str(k): str(v) for k, v in raw["canvas_bindings"].items() if k and v
                     }
+                if isinstance(raw.get("default_params"), dict):
+                    self._default_params = normalize_studio_params(raw["default_params"])
         except Exception:  # noqa: BLE001
             pass
+
+    def get_default_params(self) -> dict[str, Any]:
+        with self._lock:
+            return normalize_studio_params(self._default_params)
+
+    def set_default_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._default_params = normalize_studio_params(params, self._default_params)
+            self._save()
+            return dict(self._default_params)
 
     def _save(self):
         if len(self._sessions) > _MAX_SESSIONS:
@@ -128,6 +193,7 @@ class PromptStudioStore:
                 "sessions": self._sessions,
                 "last_active_id": self._last_active_id,
                 "canvas_bindings": self._canvas_bindings,
+                "default_params": self._default_params,
                 "updated_at": int(time.time()),
             },
         )
@@ -209,8 +275,8 @@ class PromptStudioStore:
                 "provider_id": (provider_id or "").strip()[:48],
                 "model": (model or "").strip()[:160],
                 "pinned": False,
-                "params": normalize_studio_params(None),
-                "style_bible": (style_bible or "").strip()[:4000],
+                "params": normalize_studio_params(self._default_params),
+                "style_bible": (style_bible or "").strip()[:12000],
                 "memory_summary": "",
                 "compacted_until": 0,
                 "messages": [],
@@ -289,11 +355,14 @@ class PromptStudioStore:
             if "pinned" in payload:
                 s["pinned"] = bool(payload["pinned"])
             if "style_bible" in payload:
-                s["style_bible"] = str(payload.get("style_bible") or "").strip()[:4000]
+                s["style_bible"] = str(payload.get("style_bible") or "").strip()[:12000]
             if "memory_summary" in payload:
-                s["memory_summary"] = str(payload.get("memory_summary") or "").strip()[:4000]
+                s["memory_summary"] = str(payload.get("memory_summary") or "").strip()[:12000]
             if isinstance(payload.get("params"), dict):
-                s["params"] = normalize_studio_params(payload["params"], s.get("params"))
+                merged_p = normalize_studio_params(payload["params"], s.get("params"))
+                s["params"] = merged_p
+                # 同步固化为全局默认导演参数，新建会话/切换画布不再回退默认
+                self._default_params = dict(merged_p)
             s["updated_at"] = int(time.time())
             self._last_active_id = sid
             self._save()
@@ -378,10 +447,10 @@ class PromptStudioStore:
             s = self._sessions.get(sid)
             if not s:
                 raise KeyError("会话不存在")
-            s["memory_summary"] = str(memory_summary or "").strip()[:4000]
+            s["memory_summary"] = str(memory_summary or "").strip()[:12000]
             s["compacted_until"] = max(0, int(compacted_until))
             if style_bible is not None and style_bible.strip():
-                s["style_bible"] = style_bible.strip()[:4000]
+                s["style_bible"] = style_bible.strip()[:12000]
             s["updated_at"] = int(time.time())
             self._save()
             return json.loads(json.dumps(s))
