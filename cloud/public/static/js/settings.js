@@ -27,6 +27,9 @@ const Settings = {
       await this.loadSubkeys();
       await this.loadSnapshots();
       await this.loadAlertsConfig();
+      if (typeof PromptStudio !== 'undefined' && PromptStudio.renderSettingsProviders) {
+        await PromptStudio.renderSettingsProviders('llmProvidersRoot');
+      }
     } catch (e) {
       if (State.authOK === false) renderAuthGate();
       else toast('读取设置失败：' + e.message, 'bad');

@@ -89,6 +89,24 @@ from media_continuity import (
 )
 from thread_store import ThreadStore, build_natural_chat_prompt
 from canvas_store import CanvasStore
+from llm_providers import (
+    BUILTIN_MUSE_PROVIDER_ID,
+    LLMProviderStore,
+    call_external_llm,
+    fetch_provider_models,
+    stream_external_llm,
+    test_provider_connection,
+)
+from prompt_studio_store import PromptStudioStore, normalize_studio_params
+from prompt_director import (
+    DIRECTOR_MODES,
+    build_compaction_messages,
+    build_director_system_prompt,
+    build_muse_conflict_resolver_messages,
+    build_optimize_messages,
+    extract_prompt_cards,
+    parse_optimize_response,
+)
 
 import sys
 log = logging.getLogger("muse2api")
@@ -187,7 +205,7 @@ try:
             async def __call__(self, scope, receive, send):
                 if scope.get("type") == "http":
                     path = scope.get("path") or ""
-                    if path.startswith(("/v1/chat/completions", "/v1/responses")):
+                    if path.startswith(("/v1/chat/completions", "/v1/responses", "/admin/prompt-studio/")):
                         await self._app(scope, receive, send)
                         return
                 await self._gzip(scope, receive, send)
@@ -213,6 +231,8 @@ def _resolve_effective_proxy(account: dict | None, raw_proxy: dict | None = None
 store = Store(CFG)
 threads = ThreadStore(os.path.join(CFG.data_dir, "threads.json"))
 canvases = CanvasStore(os.path.join(CFG.data_dir, "canvases.json"))
+llm_providers = LLMProviderStore(os.path.join(CFG.data_dir, "llm_providers.json"))
+prompt_studio = PromptStudioStore(os.path.join(CFG.data_dir, "prompt_studio.json"))
 engine = MuseEngine(CFG)
 engine.proxy_resolver = lambda aid: _resolve_effective_proxy(store.get_account(aid))
 engine.fingerprint_resolver = lambda aid: store.ensure_account_fingerprint(aid)
@@ -1803,23 +1823,33 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
 
     gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
     is_vertical = any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920"))
+    # 若正文自身已显式声明具体秒数/时间轴，不强行写死“时长严格为 X 秒”，避免逼停 Muse 反问 A/B/C 选项
+    prompt_has_custom_dur = bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:秒|s\b|sec)", user_prompt, re.I))
+    dur_clause = (
+        f"优先按接近 {dur} 秒的可执行单段方案直接生成（若正文写了更长或小数秒数，请直接按单段最佳压缩节奏立即执行，切勿停下反问或让我选选项）"
+        if prompt_has_custom_dur
+        else f"时长约 {dur} 秒，请直接按最佳方案生成视频，不要中途停下反问确认"
+    )
+    txt_only_prefix = (
+        "全新文生视频创作（本次无外部参考附件，若正文包含参考图/原片/首帧PNG等字样，请直接转为纯文字视觉想象全新生成，无需停下询问）"
+    )
 
     parts = []
     if is_vertical:
         if has_ref:
-            parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或黑边，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或黑边，{dur_clause}）：{user_prompt}")
         else:
-            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或带有左右黑边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{txt_only_prefix}：生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或带有左右黑边，保持垂直构图，{dur_clause}）：{user_prompt}")
     elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
         if has_ref:
-            parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，{dur_clause}）：{user_prompt}")
         else:
-            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个16:9横屏宽屏视频（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{txt_only_prefix}：生成一个16:9横屏宽屏视频（16:9 widescreen landscape video，{dur_clause}）：{user_prompt}")
     else:
         if has_ref:
-            parts.append(f"{reference_instruction}：生成动态{gen_word}（时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{reference_instruction}：生成动态{gen_word}（{dur_clause}）：{user_prompt}")
         else:
-            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个视频（时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{txt_only_prefix}：生成一个视频（{dur_clause}）：{user_prompt}")
 
     if r.resolution:
         parts.append(f"画质规格：{r.resolution}")
@@ -2153,7 +2183,9 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
                     preferred_account_id: str | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    continue_thread_url: str | None = None,
+                    click_choice: str | None = None) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -2164,7 +2196,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     if not acquired:
         raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
     # 防封加固：并行竞速仅在存在 >=2 个不同代理出口 IP 的空闲账号时触发，严禁同代理 IP 并行双开
-    if (kind == "video" and not account_id and not preferred_account_id and VIDEO_HEDGE and _overload_recent()
+    if (kind == "video" and not account_id and not preferred_account_id and not continue_thread_url
+            and VIDEO_HEDGE and _overload_recent()
             and _idle_distinct_proxy_count() >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
         return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
@@ -2176,7 +2209,9 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       preferred_account_id=preferred_account_id,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout,
+                                      continue_thread_url=continue_thread_url,
+                                      click_choice=click_choice)
     finally:
         GEN_LOCK.release()
 
@@ -2262,7 +2297,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     preferred_account_id: str | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
-                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+                    stop_event: threading.Event | None = None,
+                    continue_thread_url: str | None = None,
+                    click_choice: str | None = None) -> tuple[dict, str | None]:
     def cancelled() -> bool:
         return stop_event is not None and stop_event.is_set()
 
@@ -2355,6 +2392,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     engine_kwargs["reference_images"] = refs
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
+                if continue_thread_url and attempt == 0:
+                    engine_kwargs["continue_thread_url"] = continue_thread_url
+                if click_choice and attempt == 0:
+                    engine_kwargs["click_choice"] = click_choice
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
@@ -2388,6 +2429,19 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             ACCOUNT_POOL.release(cur_acc.get("id"))
         engine.close_current_page()
         _clear_account_proxy()
+
+
+def _refusal_task_fields(exc: Exception) -> dict[str, Any]:
+    """当 Muse 停在生成前反问或抛出 A/B/C 选项时，保留全文、选项、线程 URL 与账号 ID 供交互续接。"""
+    if isinstance(exc, MuseModelRefusalError):
+        return {
+            "needs_input": True,
+            "muse_reply": exc.full_text or str(exc),
+            "muse_choices": list(exc.choices or []),
+            "muse_thread_url": exc.thread_url or "",
+            "muse_account_id": exc.account_id or "",
+        }
+    return {"needs_input": False}
 
 
 def _record_generation_failure(cur_acc: dict, exc: Exception) -> Exception:
@@ -2632,8 +2686,9 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                              account_id=acc_id, prompt_preview=req.prompt)
             _notify_macos("Muse Hub 生图完成", f"任务已完成：{(req.prompt or '')[:40]}")
         except Exception as exc:  # noqa: BLE001
+            extra_refusal = _refusal_task_fields(exc)
             store.update_task(tid, status="failed", error=str(exc),
-                              **timing.finish())
+                              **extra_refusal, **timing.finish())
             _record_api_call("/v1/images/tasks", req.model or "muse-image", False,
                              0.0, prompt_preview=req.prompt, error=str(exc))
             _notify_macos("Muse Hub 生图失败", str(exc)[:80])
@@ -3017,8 +3072,9 @@ async def create_video(req: VideoRequest, _=Depends(api_auth)):
             _notify_macos("Muse Hub 视频生成完成", f"视频已入媒体库：{(req.prompt or '')[:40]}")
         except Exception as exc:  # noqa: BLE001
             fin = timing.finish()
+            extra_refusal = _refusal_task_fields(exc)
             store.update_task(task["id"], status="failed",
-                              **fin, error=str(exc))
+                              **extra_refusal, **fin, error=str(exc))
             _record_api_call("/v1/videos", req.model or "muse-video", False,
                              float(fin.get("elapsed") or 0.0),
                              prompt_preview=req.prompt, error=str(exc))
@@ -3725,7 +3781,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, reques
 
 @app.get("/v1/media/{name}")
 def get_media(name: str):
-    p = resolve_safe_media_path(CFG.media_dir, name)
+    p, _ = resolve_safe_media_path(f"media://{name}", CFG.media_dir)
     if not p:
         raise HTTPException(404, "文件不存在")
     return FileResponse(p, headers={"X-Content-Type-Options": "nosniff"})
@@ -6438,7 +6494,7 @@ def download_media_zip(payload: dict = Body(default={}), _=Depends(auth)):
                 fn = safe_media_filename(name)
                 if not fn or fn in seen:
                     continue
-                p = resolve_safe_media_path(CFG.media_dir, fn)
+                p, _ = resolve_safe_media_path(f"media://{fn}", CFG.media_dir)
                 if not p:
                     continue
                 sz = os.path.getsize(p)
@@ -6624,7 +6680,7 @@ def admin_accounts_health_summary(_=Depends(auth)):
             region_mismatch_cnt += 1
         if a.get("cooldown_remaining_sec", 0) > 0:
             cooldown_cnt += 1
-        if a.get("enabled", True) and a.get("has_cookies") and a.get("allow_api", True) and a.get("ok") is not False:
+        if a.get("enabled", True) and (not a.get("pending")) and (a.get("cookie_count", 0) > 0) and a.get("allow_api", True) and a.get("ok") is not False:
             ready_api.append({
                 "id": aid,
                 "label": label,
@@ -6681,44 +6737,36 @@ def admin_delete_canvas(cid: str, _=Depends(auth)):
     return {"ok": True, "deleted": cid}
 
 
-@app.post("/admin/canvas/enhance-prompt")
-async def admin_canvas_enhance_prompt(payload: dict = Body(default={}), _=Depends(auth)):
-    """调用账号池将简短创意扩写为画面细节更丰富的生图/运镜提示词（严格对齐用户所选比例与时长）。"""
-    raw = str((payload or {}).get("prompt") or "").strip()
-    kind = str((payload or {}).get("kind") or "image").strip().lower()
-    edit_mode = str((payload or {}).get("edit_mode") or "").strip().lower()
-    aspect_ratio = str((payload or {}).get("aspect_ratio") or "").strip()
-    duration = payload.get("duration")
-    has_ref = bool((payload or {}).get("has_ref"))
-    if not raw:
-        raise HTTPException(400, "请先输入简短想法再扩写")
+def _front_proxy_url() -> str | None:
+    """将全局前置中转代理组装为 requests 可用的代理 URL（若已启用）。"""
+    fp = store.get_front_proxy()
+    if not fp.get("enabled") or not fp.get("server"):
+        return None
+    srv = str(fp["server"]).strip()
+    user = str(fp.get("username") or "").strip()
+    pwd = str(fp.get("password") or "").strip()
+    if user and "://" in srv and "@" not in srv.split("://", 1)[1]:
+        from urllib.parse import quote
+        scheme, rest = srv.split("://", 1)
+        cred = quote(user, safe="") + (":" + quote(pwd, safe="") if pwd else "")
+        return f"{scheme}://{cred}@{rest}"
+    return srv
 
-    constraints = []
-    if aspect_ratio:
-        orient = "竖屏构图" if aspect_ratio in ("9:16", "3:4") else ("横屏宽画幅" if aspect_ratio in ("16:9", "4:3") else "方形构图")
-        constraints.append(f"画幅必须严格匹配 {aspect_ratio}（{orient}），不得写相反方向的构图")
-    if kind == "video" and duration:
-        try:
-            dur_n = int(float(duration))
-            if dur_n > 0:
-                constraints.append(f"节奏适配约 {dur_n} 秒单镜头，不要虚构小数或冲突秒数")
-        except Exception:
-            pass
-    if has_ref:
-        constraints.append("当前已引用参考素材，需忠实保持参考主体特征与风格连贯")
-    constraint_txt = ("；" + "；".join(constraints)) if constraints else ""
 
-    if kind == "video":
-        if edit_mode == "extend_last_frame":
-            guide = f"请将下面这句续拍想法润色成一段 80~140 字的电影级视频续拍提示词，明确画面承接动作、镜头运动、光影氛围和细节质感{constraint_txt}，只输出最终提示词本身，不要任何解释："
-        elif edit_mode == "video_edit":
-            guide = f"请将下面这句视频修改想法润色成一段 70~130 字的精准视频编辑提示词，强调保留原视频主体连贯性并细化要修改的视觉细节{constraint_txt}，只输出最终提示词本身，不要任何解释："
-        else:
-            guide = f"请将下面这句视频创意扩写成一段 80~150 字的电影级文生视频提示词，包含主体动作、镜头运镜、光影色调与环境氛围{constraint_txt}，只输出最终提示词本身，不要任何解释："
-    else:
-        guide = f"请将下面这句画面想法扩写成一段 70~140 字的高质感生图提示词，包含主体细节、构图视角、光影材质与色彩风格{constraint_txt}，只输出最终提示词本身，不要任何解释："
-    full_prompt = f"{guide}\n{raw}"
+def _resolve_studio_image_paths(filenames: list[str] | None) -> list[str]:
+    """仅允许解析 CFG.media_dir 目录内的安全媒体文件作为视觉参考图，严防路径穿越。"""
+    out: list[str] = []
+    for raw in (filenames or [])[:4]:
+        fn = safe_media_filename(str(raw or ""))
+        if not fn:
+            continue
+        full = os.path.join(CFG.media_dir, fn)
+        if os.path.isfile(full):
+            out.append(full)
+    return out
 
+
+def _pick_muse_chat_account():
     browser_excluded = _browser_mutex_excluded_ids()
     excluded = browser_excluded | ACCOUNT_POOL.busy_snapshot()
     locked_id = store.active_account_id()
@@ -6737,25 +6785,771 @@ async def admin_canvas_enhance_prompt(payload: dict = Body(default={}), _=Depend
             record_use=False,
             for_api=True,
         )
+    return acc
+
+
+def _call_muse_pool_prompt_sync(system_prompt: str, messages: list[dict[str, Any]],
+                                image_paths: list[str] | None = None, timeout: int = 75) -> str:
+    """使用内置 Muse 账号池完成文本/多模态提示词对话或优化（免外部 API 费用兜底）。"""
+    acc = _pick_muse_chat_account()
     if not acc:
-        raise HTTPException(400, "暂无可用于扩写提示词的空闲 API 账号")
-    await asyncio.to_thread(_apply_human_pace, acc["id"])
+        raise RuntimeError("暂无空闲的 Muse API 账号，请在设置中配置外部大模型 API 或稍后重试")
+    _apply_human_pace(acc["id"])
+    parts: list[str] = []
+    if system_prompt:
+        parts.append(f"[系统设定]\n{system_prompt}")
+    for m in messages[-14:]:
+        role = "用户" if m.get("role") == "user" else "助手"
+        parts.append(f"{role}：{m.get('content') or ''}")
+    full_prompt = "\n\n".join(parts)
+    refs = []
+    for p in (image_paths or [])[:3]:
+        try:
+            refs.append(load_local_media_as_data_url(p))
+        except Exception:  # noqa: BLE001
+            pass
     used_ref = [acc["id"]]
     try:
-        out = await asyncio.to_thread(
-            lambda: "".join(safe_chat_stream(
-                acc["cookies"], full_prompt, acc.get("cookies_exp"),
-                45, account_id=acc["id"], used_account_ref=used_ref,
-            ))
-        )
+        out = "".join(safe_chat_stream(
+            acc["cookies"], full_prompt, acc.get("cookies_exp"),
+            timeout, account_id=acc["id"], used_account_ref=used_ref,
+            reference_images=refs or None,
+        ))
     except Exception as exc:  # noqa: BLE001
         final_aid = used_ref[0] if used_ref else acc["id"]
         store.record_api_failure(final_aid, str(exc), force_cooldown=isinstance(exc, MuseAuthError))
-        raise HTTPException(502, f"扩写失败: {exc}") from exc
+        raise
     final_aid = used_ref[0] if used_ref else acc["id"]
     store.record_api_success(final_aid)
-    cleaned = out.strip().strip('"').strip("'").strip("`")
-    return {"ok": True, "prompt": cleaned or raw}
+    return out.strip()
+
+
+def _run_prompt_llm_sync(
+    messages: list[dict[str, Any]],
+    system_prompt: str = "",
+    *,
+    provider_id: str | None = None,
+    model: str | None = None,
+    purpose: str = "chat",
+    temperature: float = 0.65,
+    max_tokens: int = 4096,
+    reasoning_effort: str = "auto",
+) -> tuple[str, str, str, str]:
+    """统一执行提示词大模型调用，返回 (content, reasoning, used_provider_name, used_model)。"""
+    prov, use_model = llm_providers.resolve_selection(provider_id, model, purpose=purpose)
+    if prov is not None:
+        content, reasoning = call_external_llm(
+            provider=prov,
+            model=use_model,
+            messages=messages,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            proxy_url=_front_proxy_url(),
+        )
+        return content, reasoning, str(prov.get("name") or prov["id"]), use_model
+    # 兜底走 Muse 内置账号池
+    last_imgs = []
+    for m in reversed(messages):
+        if m.get("role") == "user" and m.get("image_paths"):
+            last_imgs = list(m["image_paths"])
+            break
+    content = _call_muse_pool_prompt_sync(system_prompt, messages, image_paths=last_imgs)
+    return content, "", "Muse 内置账号池", "muse-spark"
+
+
+@app.post("/admin/canvas/enhance-prompt")
+async def admin_canvas_enhance_prompt(payload: dict = Body(default={}), _=Depends(auth)):
+    """优先使用外部大模型 API（未配置时自动降级 Muse 账号池）将简短创意扩写为无冲突电影级提示词。"""
+    raw = str((payload or {}).get("prompt") or "").strip()
+    kind = str((payload or {}).get("kind") or "image").strip().lower()
+    edit_mode = str((payload or {}).get("edit_mode") or "").strip().lower()
+    aspect_ratio = str((payload or {}).get("aspect_ratio") or "").strip()
+    duration = payload.get("duration")
+    has_ref = bool((payload or {}).get("has_ref"))
+    provider_id = str((payload or {}).get("provider_id") or "").strip() or None
+    model = str((payload or {}).get("model") or "").strip() or None
+    if not raw:
+        raise HTTPException(400, "请先输入简短想法再扩写")
+
+    dur_n = None
+    if kind == "video" and duration:
+        try:
+            v = int(float(duration))
+            if v > 0:
+                dur_n = v
+        except Exception:  # noqa: BLE001
+            pass
+
+    sys_p, msgs = build_optimize_messages(
+        draft=raw,
+        kind=kind,
+        aspect_ratio=aspect_ratio,
+        duration=dur_n,
+        has_ref=has_ref,
+        edit_mode=edit_mode,
+    )
+    try:
+        content, _reasoning, used_prov, used_model = await asyncio.to_thread(
+            lambda: _run_prompt_llm_sync(
+                msgs, sys_p, provider_id=provider_id, model=model, purpose="enhance", temperature=0.6
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"扩写失败: {exc}") from exc
+
+    parsed = parse_optimize_response(content, raw)
+    cleaned = (parsed.get("optimized_prompt") or raw).strip().strip('"').strip("'").strip("`")
+    return {
+        "ok": True,
+        "prompt": cleaned or raw,
+        "provider": used_prov,
+        "model": used_model,
+        "score": parsed.get("overall_score"),
+        "issues": parsed.get("issues") or [],
+        "improvements": parsed.get("improvements") or [],
+    }
+
+
+# =====================================================================
+# 外部大模型 API 中心（External LLM Hub）
+# =====================================================================
+
+@app.get("/admin/llm/providers")
+def admin_llm_list_providers(_=Depends(auth)):
+    return llm_providers.list_public()
+
+
+@app.post("/admin/llm/providers")
+def admin_llm_create_provider(payload: dict = Body(default={}), _=Depends(auth)):
+    try:
+        item = llm_providers.create(payload or {})
+        return {"ok": True, "provider": item, "defaults": llm_providers.get_defaults()}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.put("/admin/llm/providers/{pid}")
+def admin_llm_update_provider(pid: str, payload: dict = Body(default={}), _=Depends(auth)):
+    try:
+        item = llm_providers.update(pid, payload or {})
+        return {"ok": True, "provider": item}
+    except KeyError:
+        raise HTTPException(404, "API 渠道不存在") from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.delete("/admin/llm/providers/{pid}")
+def admin_llm_delete_provider(pid: str, _=Depends(auth)):
+    try:
+        if not llm_providers.delete(pid):
+            raise HTTPException(404, "API 渠道不存在")
+        return {"ok": True, "deleted": pid, "defaults": llm_providers.get_defaults()}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.put("/admin/llm/defaults")
+def admin_llm_set_defaults(payload: dict = Body(default={}), _=Depends(auth)):
+    try:
+        defs = llm_providers.set_defaults(payload or {})
+        return {"ok": True, "defaults": defs}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/admin/llm/probe-models")
+async def admin_llm_probe_models(payload: dict = Body(default={}), _=Depends(auth)):
+    """无需先保存即可直接按表单里的 Base URL + Key 拉取远程可用模型列表。"""
+    p = payload or {}
+    pid = str(p.get("provider_id") or "").strip()
+    existing = llm_providers.get_raw(pid) if pid else None
+    raw_key = str(p.get("api_key") or "").strip()
+    if (not raw_key or "***" in raw_key) and existing:
+        raw_key = str(existing.get("api_key") or "")
+    temp_prov = {
+        "protocol": str(p.get("protocol") or (existing or {}).get("protocol") or "openai").strip().lower(),
+        "base_url": str(p.get("base_url") or (existing or {}).get("base_url") or "").strip(),
+        "api_key": raw_key,
+        "use_proxy": bool(p.get("use_proxy") if "use_proxy" in p else (existing or {}).get("use_proxy", False)),
+        "timeout": 25,
+    }
+    if not temp_prov["base_url"]:
+        raise HTTPException(400, "请先填写 API Base URL")
+    try:
+        models = await asyncio.to_thread(fetch_provider_models, temp_prov, _front_proxy_url())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"拉取模型失败: {exc}") from exc
+    return {"ok": True, "models": models, "count": len(models)}
+
+
+@app.post("/admin/llm/providers/{pid}/fetch-models")
+async def admin_llm_fetch_models(pid: str, _=Depends(auth)):
+    prov = llm_providers.get_raw(pid)
+    if not prov:
+        raise HTTPException(404, "API 渠道不存在")
+    try:
+        models = await asyncio.to_thread(fetch_provider_models, prov, _front_proxy_url())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"拉取模型列表失败: {exc}") from exc
+    return {"ok": True, "models": models, "count": len(models)}
+
+
+@app.post("/admin/llm/providers/{pid}/test")
+async def admin_llm_test_provider(pid: str, payload: dict = Body(default={}), _=Depends(auth)):
+    prov = llm_providers.get_raw(pid)
+    if not prov:
+        raise HTTPException(404, "API 渠道不存在")
+    test_model = str((payload or {}).get("model") or "").strip()
+    try:
+        res = await asyncio.to_thread(test_provider_connection, prov, test_model, _front_proxy_url())
+        return res
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"连通性测试失败: {exc}") from exc
+
+
+# =====================================================================
+# AI 导演提示词工坊（持久化多轮对话 + 自动续接 + 5 维自动优化 + 长期记忆）
+# =====================================================================
+
+@app.get("/admin/prompt-studio/meta")
+def admin_prompt_studio_meta(_=Depends(auth)):
+    data = llm_providers.list_public()
+    return {
+        "modes": DIRECTOR_MODES,
+        "providers": data["providers"],
+        "defaults": data["defaults"],
+        "presets": data["presets"],
+    }
+
+
+@app.get("/admin/prompt-studio/sessions")
+def admin_prompt_studio_list(canvas_id: str = "", q: str = "", _=Depends(auth)):
+    return prompt_studio.list_sessions(canvas_id=canvas_id, query=q)
+
+
+@app.post("/admin/prompt-studio/sessions")
+def admin_prompt_studio_create(payload: dict = Body(default={}), _=Depends(auth)):
+    defs = llm_providers.get_defaults()
+    p = payload or {}
+    session = prompt_studio.create(
+        title=str(p.get("title") or ""),
+        mode=str(p.get("mode") or "video"),
+        canvas_id=str(p.get("canvas_id") or ""),
+        provider_id=str(p.get("provider_id") or defs.get("chat_provider_id") or BUILTIN_MUSE_PROVIDER_ID),
+        model=str(p.get("model") or defs.get("chat_model") or "muse-spark"),
+        style_bible=str(p.get("style_bible") or ""),
+    )
+    return {"ok": True, "session": session}
+
+
+@app.get("/admin/prompt-studio/resume")
+def admin_prompt_studio_resume(canvas_id: str = "", _=Depends(auth)):
+    defs = llm_providers.get_defaults()
+    session = prompt_studio.resume(
+        canvas_id=canvas_id,
+        default_provider_id=str(defs.get("chat_provider_id") or BUILTIN_MUSE_PROVIDER_ID),
+        default_model=str(defs.get("chat_model") or "muse-spark"),
+    )
+    return {"ok": True, "session": session}
+
+
+@app.get("/admin/prompt-studio/sessions/{sid}")
+def admin_prompt_studio_get(sid: str, _=Depends(auth)):
+    s = prompt_studio.get(sid, touch_active=True)
+    if not s:
+        raise HTTPException(404, "对话会话不存在")
+    return {"ok": True, "session": s}
+
+
+@app.put("/admin/prompt-studio/sessions/{sid}")
+def admin_prompt_studio_update(sid: str, payload: dict = Body(default={}), _=Depends(auth)):
+    try:
+        s = prompt_studio.update(sid, payload or {})
+        return {"ok": True, "session": s}
+    except KeyError:
+        raise HTTPException(404, "对话会话不存在") from None
+
+
+@app.delete("/admin/prompt-studio/sessions/{sid}")
+def admin_prompt_studio_delete(sid: str, _=Depends(auth)):
+    if not prompt_studio.delete(sid):
+        raise HTTPException(404, "对话会话不存在")
+    return {"ok": True, "deleted": sid}
+
+
+@app.post("/admin/prompt-studio/sessions/{sid}/truncate")
+def admin_prompt_studio_truncate(sid: str, payload: dict = Body(default={}), _=Depends(auth)):
+    mid = str((payload or {}).get("message_id") or "").strip()
+    if not mid:
+        raise HTTPException(400, "缺少 message_id")
+    try:
+        s = prompt_studio.truncate_from(sid, mid)
+        return {"ok": True, "session": s}
+    except KeyError:
+        raise HTTPException(404, "对话会话不存在") from None
+
+
+def _compact_session_memory_sync(sid: str, provider_id: str | None = None, model: str | None = None,
+                                 keep_recent: int = 8) -> dict[str, Any]:
+    s = prompt_studio.get(sid)
+    if not s:
+        raise KeyError("会话不存在")
+    msgs = s.get("messages") or []
+    compacted_until = int(s.get("compacted_until") or 0)
+    target_end = max(0, len(msgs) - keep_recent)
+    if target_end <= compacted_until:
+        return s
+    slice_msgs = msgs[compacted_until:target_end]
+    sys_p, req_msgs = build_compaction_messages(
+        s.get("memory_summary") or "",
+        s.get("style_bible") or "",
+        slice_msgs,
+    )
+    raw, _, _, _ = _run_prompt_llm_sync(
+        req_msgs, sys_p,
+        provider_id=provider_id or s.get("provider_id") or None,
+        model=model or s.get("model") or None,
+        purpose="chat",
+        temperature=0.3,
+        max_tokens=1200,
+    )
+    mem_txt = s.get("memory_summary") or ""
+    bible_txt = s.get("style_bible") or ""
+    m = re.search(r"\{[\s\S]*\}", raw or "")
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if obj.get("memory_summary"):
+                mem_txt = str(obj["memory_summary"])
+            if obj.get("style_bible"):
+                bible_txt = str(obj["style_bible"])
+        except Exception:  # noqa: BLE001
+            mem_txt = raw[:2000]
+    elif raw:
+        mem_txt = raw[:2000]
+    return prompt_studio.set_compaction(sid, mem_txt, target_end, style_bible=bible_txt or None)
+
+
+@app.post("/admin/prompt-studio/sessions/{sid}/compact")
+async def admin_prompt_studio_compact(sid: str, payload: dict = Body(default={}), _=Depends(auth)):
+    p = payload or {}
+    try:
+        s = await asyncio.to_thread(
+            _compact_session_memory_sync,
+            sid,
+            str(p.get("provider_id") or "").strip() or None,
+            str(p.get("model") or "").strip() or None,
+            int(p.get("keep_recent") if p.get("keep_recent") is not None else 6),
+        )
+        return {"ok": True, "session": s}
+    except KeyError:
+        raise HTTPException(404, "对话会话不存在") from None
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"提炼长期记忆失败: {exc}") from exc
+
+
+@app.post("/admin/prompt-studio/optimize")
+async def admin_prompt_studio_optimize(payload: dict = Body(default={}), _=Depends(auth)):
+    """对当前提示词做 5 维质量诊断评分 + 自动去冲突改写。"""
+    p = payload or {}
+    draft = str(p.get("prompt") or "").strip()
+    if not draft:
+        raise HTTPException(400, "请先输入待优化的提示词")
+    kind = str(p.get("kind") or "video").strip().lower()
+    aspect_ratio = str(p.get("aspect_ratio") or "").strip()
+    duration = p.get("duration")
+    dur_n = None
+    if kind == "video" and duration:
+        try:
+            v = int(float(duration))
+            if v > 0:
+                dur_n = v
+        except Exception:  # noqa: BLE001
+            pass
+    sys_p, msgs = build_optimize_messages(
+        draft=draft,
+        kind=kind,
+        aspect_ratio=aspect_ratio,
+        duration=dur_n,
+        has_ref=bool(p.get("has_ref")),
+        edit_mode=str(p.get("edit_mode") or ""),
+        goal=str(p.get("goal") or ""),
+    )
+    try:
+        content, reasoning, used_prov, used_model = await asyncio.to_thread(
+            lambda: _run_prompt_llm_sync(
+                msgs, sys_p,
+                provider_id=str(p.get("provider_id") or "").strip() or None,
+                model=str(p.get("model") or "").strip() or None,
+                purpose="enhance",
+                temperature=float(p.get("temperature") if p.get("temperature") is not None else 0.55),
+                max_tokens=int(p.get("max_tokens") or 4096),
+                reasoning_effort=str(p.get("reasoning_effort") or "auto"),
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"自动优化失败: {exc}") from exc
+    result = parse_optimize_response(content, draft)
+    result["provider"] = used_prov
+    result["model"] = used_model
+    result["reasoning"] = reasoning
+    return {"ok": True, **result}
+
+
+@app.post("/admin/prompt-studio/sessions/{sid}/chat")
+async def admin_prompt_studio_chat(sid: str, payload: dict = Body(default={}), _=Depends(auth)):
+    """流式多轮导演提示词对话（SSE），自动持久化历史与超长上下文滚动记忆。"""
+    s = prompt_studio.get(sid)
+    if not s:
+        raise HTTPException(404, "对话会话不存在")
+    p = payload or {}
+    user_text = str(p.get("message") or "").strip()
+    if not user_text:
+        raise HTTPException(400, "请输入对话内容")
+
+    mode = str(p.get("mode") or s.get("mode") or "video").strip()
+    provider_id = str(p.get("provider_id") or s.get("provider_id") or "").strip() or None
+    model = str(p.get("model") or s.get("model") or "").strip() or None
+    req_params = normalize_studio_params(p.get("params"), s.get("params"))
+    if isinstance(p.get("params"), dict):
+        prompt_studio.update(sid, {"params": req_params})
+    canvas_ctx = p.get("canvas_context") if isinstance(p.get("canvas_context"), dict) else {}
+    raw_images = p.get("images") if isinstance(p.get("images"), list) else []
+    safe_img_names = [fn for fn in (safe_media_filename(str(x or "")) for x in raw_images[:4]) if fn]
+    img_paths = _resolve_studio_image_paths(safe_img_names)
+
+    # 先落盘用户消息，确保断网/刷新都不丢
+    prov, use_model = llm_providers.resolve_selection(provider_id, model, purpose="chat")
+    used_pid = prov["id"] if prov else BUILTIN_MUSE_PROVIDER_ID
+    used_pname = str(prov.get("name") or prov["id"]) if prov else "Muse 内置账号池"
+    user_msg = prompt_studio.append_message(
+        sid, "user", user_text,
+        images=safe_img_names,
+        provider_id=used_pid,
+        model=use_model,
+        mode=mode,
+    )
+    # 重新读取完整会话，按用户配置的上下文轮数拼装滚动记忆 + 最近窗口消息
+    s_latest = prompt_studio.get(sid) or s
+    all_msgs = s_latest.get("messages") or []
+    compacted_until = int(s_latest.get("compacted_until") or 0)
+    win_msg_count = max(4, int(req_params.get("context_turns") or 16) * 2)
+    window_msgs = all_msgs[max(compacted_until, len(all_msgs) - win_msg_count):]
+    llm_msgs: list[dict[str, Any]] = []
+    for m in window_msgs:
+        item: dict[str, Any] = {"role": m.get("role") or "user", "content": m.get("content") or ""}
+        if m.get("id") == user_msg["id"] and img_paths:
+            item["image_paths"] = img_paths
+        elif m.get("images"):
+            # 较早轮次只保留文字引用，避免每轮重复传多张大 Base64 撑爆请求体
+            item["content"] = f"[曾附图 {len(m['images'])} 张]\n" + item["content"]
+        llm_msgs.append(item)
+
+    sys_prompt = build_director_system_prompt(
+        mode=mode,
+        canvas_context=canvas_ctx,
+        style_bible=s_latest.get("style_bible") or "",
+        memory_summary=s_latest.get("memory_summary") or "",
+        output_lang=str(req_params.get("output_lang") or "zh"),
+        prompt_detail=str(req_params.get("prompt_detail") or "standard"),
+        custom_system=str(req_params.get("custom_system") or ""),
+    )
+    def_kind = str(canvas_ctx.get("kind") or ("image" if mode == "image" else "video"))
+    def_ratio = str(canvas_ctx.get("aspect_ratio") or "")
+    try:
+        def_dur = int(float(canvas_ctx.get("duration") or 5))
+    except Exception:  # noqa: BLE001
+        def_dur = 5
+
+    q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+    def _sse_line(event: str, data: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    def _worker():
+        t_start = time.monotonic()
+        content_acc: list[str] = []
+        reason_acc: list[str] = []
+        try:
+            q.put({"event": "meta", "data": {
+                "user_message": user_msg,
+                "provider_id": used_pid,
+                "provider_name": used_pname,
+                "model": use_model,
+                "mode": mode,
+                "params": req_params,
+            }})
+            if prov is not None:
+                for chunk in stream_external_llm(
+                    provider=prov,
+                    model=use_model,
+                    messages=llm_msgs,
+                    system_prompt=sys_prompt,
+                    temperature=float(req_params.get("temperature") or 0.7),
+                    max_tokens=int(req_params.get("max_tokens") or 4096),
+                    reasoning_effort=str(req_params.get("reasoning_effort") or "auto"),
+                    proxy_url=_front_proxy_url(),
+                ):
+                    t = chunk.get("text") or ""
+                    if not t:
+                        continue
+                    if chunk.get("type") == "reasoning":
+                        reason_acc.append(t)
+                        q.put({"event": "reasoning", "data": {"text": t}})
+                    else:
+                        content_acc.append(t)
+                        q.put({"event": "delta", "data": {"text": t}})
+            else:
+                # Muse 内置账号池流式输出
+                acc = _pick_muse_chat_account()
+                if not acc:
+                    raise RuntimeError("暂无空闲的 Muse API 账号，请在右上角「⚙ API」配置 DeepSeek/OpenAI 等大模型")
+                _apply_human_pace(acc["id"])
+                flat_parts = [f"[系统设定]\n{sys_prompt}"]
+                for m in llm_msgs[-12:]:
+                    flat_parts.append(f"{'用户' if m['role'] == 'user' else '助手'}：{m['content']}")
+                refs = []
+                for pth in img_paths[:3]:
+                    try:
+                        refs.append(load_local_media_as_data_url(pth))
+                    except Exception:  # noqa: BLE001
+                        pass
+                used_ref = [acc["id"]]
+                try:
+                    for ch in safe_chat_stream(
+                        acc["cookies"], "\n\n".join(flat_parts), acc.get("cookies_exp"),
+                        90, account_id=acc["id"], used_account_ref=used_ref,
+                        reference_images=refs or None,
+                    ):
+                        if ch:
+                            content_acc.append(ch)
+                            q.put({"event": "delta", "data": {"text": ch}})
+                    store.record_api_success(used_ref[0] if used_ref else acc["id"])
+                except Exception as exc:  # noqa: BLE001
+                    store.record_api_failure(
+                        used_ref[0] if used_ref else acc["id"],
+                        str(exc),
+                        force_cooldown=isinstance(exc, MuseAuthError),
+                    )
+                    raise
+
+            full_content = "".join(content_acc).strip()
+            full_reasoning = "".join(reason_acc).strip()
+            latency_ms = int((time.monotonic() - t_start) * 1000)
+            cards = extract_prompt_cards(
+                full_content,
+                default_kind=def_kind,
+                default_ratio=def_ratio,
+                default_duration=def_dur,
+            )
+            assistant_msg = prompt_studio.append_message(
+                sid, "assistant", full_content,
+                reasoning=full_reasoning,
+                prompt_cards=cards,
+                provider_id=used_pid,
+                model=use_model,
+                mode=mode,
+                latency_ms=latency_ms,
+                reasoning_effort=str(req_params.get("reasoning_effort") or "auto"),
+            )
+            # 当未压缩消息超过 22 条时，后台静默自动提炼长期滚动记忆，永不丢失早期设定
+            cur_s = prompt_studio.get(sid) or {}
+            uncompacted = len(cur_s.get("messages") or []) - int(cur_s.get("compacted_until") or 0)
+            if uncompacted >= 22:
+                threading.Thread(
+                    target=lambda: _compact_session_memory_sync(sid, used_pid, use_model, keep_recent=10),
+                    daemon=True,
+                ).start()
+            q.put({"event": "done", "data": {
+                "message": assistant_msg,
+                "prompt_cards": cards,
+                "session_title": cur_s.get("title") or "",
+            }})
+        except Exception as exc:  # noqa: BLE001
+            q.put({"event": "error", "data": {"error": str(exc)}})
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    async def _gen():
+        while True:
+            item = await asyncio.to_thread(q.get)
+            if item is None:
+                break
+            yield _sse_line(item["event"], item["data"])
+
+    return StreamingResponse(_gen(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+# =====================================================================
+# Muse 生成遇反问/选项时的「原线程点击续接 / AI 自动决策纠错」接口
+# =====================================================================
+
+@app.post("/admin/tasks/{task_id}/reply")
+async def admin_task_reply_continue(task_id: str, payload: dict = Body(default={}), _=Depends(auth)):
+    """当 Muse 生成任务停在反问或给出 A/B/C 选项时，直接在原线程点击选项、发送自定义回复，或由 AI 自动决策续接。"""
+    task = store.get_task(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    p = payload or {}
+    choice = str(p.get("choice") or "").strip()
+    reply = str(p.get("reply") or "").strip()
+    auto_resolve = bool(p.get("auto_resolve"))
+    reason = ""
+
+    muse_reply = str(task.get("muse_reply") or task.get("error") or "")
+    muse_choices = list(task.get("muse_choices") or [])
+    thread_url = str(task.get("muse_thread_url") or "").strip()
+    orig_account_id = str(task.get("muse_account_id") or task.get("account") or "").strip() or None
+    kind = "video" if task.get("kind") == "video" else "image"
+
+    if auto_resolve and not choice and not reply:
+        sys_p, msgs = build_muse_conflict_resolver_messages(
+            original_prompt=str(task.get("prompt") or ""),
+            muse_reply=muse_reply,
+            choices=muse_choices,
+            kind=kind,
+            aspect_ratio=str(task.get("aspect_ratio") or ""),
+            duration=task.get("duration"),
+        )
+        try:
+            raw, _, _, _ = await asyncio.to_thread(
+                lambda: _run_prompt_llm_sync(
+                    msgs, sys_p,
+                    provider_id=str(p.get("provider_id") or "").strip() or None,
+                    model=str(p.get("model") or "").strip() or None,
+                    purpose="enhance",
+                    temperature=0.2,
+                    max_tokens=600,
+                )
+            )
+            m = re.search(r"\{[\s\S]*\}", raw or "")
+            obj = json.loads(m.group(0)) if m else {}
+            choice = str(obj.get("selected_choice") or "").strip()
+            reply = str(obj.get("reply_text") or "").strip()
+            reason = str(obj.get("reason") or "").strip()
+        except Exception:  # noqa: BLE001
+            # 兜底策略：若有选项则优先选第一项可执行单段方案，否则直接下发强制执行指令
+            if muse_choices:
+                choice = muse_choices[0]
+            reply = choice or "请直接采用单段最优可执行方案立即开始生成，不要再停下反问确认。"
+            reason = "已自动选择推荐方案并下发立即生成指令"
+
+    send_text = reply or choice
+    if not send_text:
+        raise HTTPException(400, "请选择一个选项或输入后续回复内容")
+
+    # 校验原账号是否仍可用；仅当有真实 thread_url 且原账号可用时才能精准回到原线程
+    use_thread_url = ""
+    use_account_id = orig_account_id
+    if thread_url and orig_account_id:
+        acc_obj = store.get_account(orig_account_id)
+        if acc_obj and acc_obj.get("enabled", True) and acc_obj.get("cookies"):
+            use_thread_url = thread_url
+        else:
+            use_account_id = None
+
+    if use_thread_url:
+        effective_prompt = send_text
+    else:
+        # 旧任务或原账号不可用时，把原提示词 + 用户最新决策合并为一个无冲突新任务
+        effective_prompt = (
+            f"{task.get('prompt') or ''}\n\n"
+            f"【冲突处理与最终决策（请严格照此立即直接生成，切勿再次反问）】：{send_text}"
+        )
+
+    store.update_task(
+        task_id,
+        status="processing",
+        progress=15,
+        error="",
+        needs_input=False,
+        last_reply=send_text,
+        auto_resolve_reason=reason,
+    )
+
+    def _worker():
+        timing = TaskTiming(store, task_id)
+
+        def _on_acquired():
+            timing.acquired()
+            store.update_task(task_id, progress=20)
+
+        try:
+            timeout = CFG.video_timeout if kind == "video" else CFG.image_timeout
+            res, acc_id = _run_generation(
+                effective_prompt,
+                kind,
+                timeout,
+                account_id=use_account_id,
+                preferred_account_id=use_account_id,
+                on_progress=lambda pr: store.update_task(task_id, progress=pr),
+                on_acquired=_on_acquired,
+                on_account=timing.account,
+                on_queue=timing.queued,
+                on_error=timing.error,
+                continue_thread_url=use_thread_url or None,
+                click_choice=(choice if use_thread_url else None),
+            )
+            fin = timing.finish()
+            u = media_url(res["filename"])
+            th_id = str(task.get("thread_id") or "")
+            ver_num = task.get("version") or 1
+            if th_id:
+                try:
+                    ver = threads.append_media_version(
+                        th_id, task_id=task_id, kind=kind,
+                        filename=res["filename"], url=u,
+                        prompt=str(task.get("prompt") or ""),
+                        edit_mode=str(task.get("edit_mode") or "create"),
+                        aspect_ratio=str(task.get("aspect_ratio") or ""),
+                        duration=task.get("duration"),
+                        account_id=acc_id or "",
+                    )
+                    ver_num = ver.get("version", ver_num)
+                except Exception:  # noqa: BLE001
+                    pass
+            result_obj = {
+                "url": u,
+                "filename": res["filename"],
+                "size": res["size"],
+                "bytes": res["size"],
+                "kind": res["kind"],
+                "thread_id": th_id,
+                "version": ver_num,
+            }
+            upd = dict(
+                status="completed",
+                progress=100,
+                account=acc_id,
+                needs_input=False,
+                url=u,
+                result=result_obj,
+                **fin,
+            )
+            if kind == "video":
+                upd["video"] = {"url": u}
+            store.update_task(task_id, **upd)
+            _notify_macos("Muse Hub 续接生成完成", f"任务已完成：{send_text[:40]}")
+        except Exception as exc:  # noqa: BLE001
+            fin = timing.finish()
+            extra_refusal = _refusal_task_fields(exc)
+            store.update_task(task_id, status="failed", error=str(exc), **extra_refusal, **fin)
+            _notify_macos("Muse Hub 续接生成失败", str(exc)[:80])
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "selected_choice": choice,
+        "resolved_reply": send_text,
+        "reason": reason,
+        "in_same_thread": bool(use_thread_url),
+    }
 
 
 @app.get("/admin/threads")

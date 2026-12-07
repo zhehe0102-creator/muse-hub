@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -55,15 +58,39 @@ def video_thumbnail(media_dir: str, cache_dir: str, name: str) -> Path:
             with _workers:
                 with tempfile.NamedTemporaryFile(dir=cache, suffix=".jpg", delete=False) as f:
                     temporary = Path(f.name)
-                subprocess.run([
-                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                    # Force a local video container, never a playlist or remote URL.
-                    "-protocol_whitelist", "file", "-f", fmt, "-threads", "1",
-                    "-i", str(source), "-map", "0:v:0", "-frames:v", "1",
-                    "-an", "-sn", "-vf",
-                    "scale=w='min(480,iw)':h='min(300,ih)':force_original_aspect_ratio=decrease",
-                    "-threads", "1", "-q:v", "5", str(temporary),
-                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+                if shutil.which("ffmpeg"):
+                    subprocess.run([
+                        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                        # Force a local video container, never a playlist or remote URL.
+                        "-protocol_whitelist", "file", "-f", fmt, "-threads", "1",
+                        "-i", str(source), "-map", "0:v:0", "-frames:v", "1",
+                        "-an", "-sn", "-vf",
+                        "scale=w='min(480,iw)':h='min(300,ih)':force_original_aspect_ratio=decrease",
+                        "-threads", "1", "-q:v", "5", str(temporary),
+                    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+                elif sys.platform == "darwin":
+                    # macOS 无 ffmpeg 时自动复用原生 AVFoundation 抽首帧并借助系统 sips 转为轻量 JPEG 封面
+                    from media_continuity import _ensure_macos_media_tool
+                    data_dir = str(cache.parent)
+                    tool = _ensure_macos_media_tool(data_dir)
+                    raw_png = Path(str(temporary) + ".png")
+                    try:
+                        subprocess.run(
+                            [tool, "extract-frame", str(source), str(raw_png), "first"],
+                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=25,
+                        )
+                        if shutil.which("sips"):
+                            subprocess.run(
+                                ["sips", "-Z", "480", "-s", "format", "jpeg", "-s", "formatOptions", "80",
+                                 str(raw_png), "--out", str(temporary)],
+                                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15,
+                            )
+                        else:
+                            raw_png.replace(temporary)
+                    finally:
+                        raw_png.unlink(missing_ok=True)
+                else:
+                    raise ThumbnailUnavailable("ffmpeg unavailable")
             if not temporary.stat().st_size or source_version(source.stat()) != version:
                 raise ThumbnailUnavailable("Video changed or produced no frame")
             temporary.replace(target)

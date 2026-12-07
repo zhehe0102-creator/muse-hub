@@ -241,7 +241,15 @@ class MuseSessionUnavailable(MuseGenerationError):
 
 
 class MuseModelRefusalError(MuseGenerationError):
-    """Muse completed the turn with text instead of the requested media."""
+    """Muse completed the turn with text (or interactive choices) instead of the requested media."""
+
+    def __init__(self, message: str, *, full_text: str = "", choices: list[str] | None = None,
+                 thread_url: str = "", account_id: str = ""):
+        super().__init__(message)
+        self.full_text = full_text or ""
+        self.choices = list(choices or [])
+        self.thread_url = thread_url or ""
+        self.account_id = account_id or ""
 
 
 class MuseServiceBusyError(MuseGenerationError):
@@ -1741,7 +1749,13 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
-                    raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                    detail = self._capture_refusal_detail(fallback_text=cur_txt or refusal)
+                    raise MuseModelRefusalError(
+                        f"模型未生成媒体，仅返回文本: {refusal}",
+                        full_text=detail["full_text"],
+                        choices=detail["choices"],
+                        thread_url=detail["thread_url"],
+                    )
             else:
                 refusal_last, refusal_stable = "", 0
 
@@ -1758,8 +1772,13 @@ class MuseEngine:
                         if self._media_service_busy(cur_txt):
                             raise MuseServiceBusyError(
                                 f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
+                        detail = self._capture_refusal_detail(fallback_text=cur_txt)
                         raise MuseModelRefusalError(
-                            f"模型未生成媒体，仅返回文本: {clean}")
+                            f"模型未生成媒体，仅返回文本: {clean}",
+                            full_text=detail["full_text"],
+                            choices=detail["choices"],
+                            thread_url=detail["thread_url"],
+                        )
                 else:
                     txt_stable = 0
             else:
@@ -1780,6 +1799,144 @@ class MuseEngine:
     def _clean_model_text(text: str, limit: int = 240) -> str:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
+
+    @staticmethod
+    def _parse_choices_from_text(text: str) -> list[str]:
+        """当网页按钮未命中时，从 Muse 文本回复中兜底提取 A./B./C. 或 A:/B:/C: 选项。"""
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw_line in (text or "").splitlines():
+            line = raw_line.strip().lstrip("•*- ")
+            m = re.match(r"^([A-F])\s*[:：\.、]\s*(.{2,90})$", line)
+            if m:
+                cand = f"{m.group(1)}: {m.group(2).strip()}"
+                if cand not in seen:
+                    seen.add(cand)
+                    out.append(cand)
+        return out[:6]
+
+    def _capture_refusal_detail(self, fallback_text: str = "") -> dict:
+        """抓取 Muse 末尾回复气泡全文、可点击选项按钮与当前真实会话 URL，供用户一键点击续接。"""
+        full_text = (fallback_text or "").strip()
+        choices: list[str] = []
+        thread_url = ""
+        try:
+            # 若气泡折叠了「See more / 展开」，先尝试点开以捕获全文和底部选项
+            self.page.js("""(function(){
+                var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+                    .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
+                var last = bs.length ? bs[bs.length-1] : null;
+                if(!last) return 0;
+                var btns=[].slice.call(last.querySelectorAll('button,[role=button]'));
+                for(var i=0;i<btns.length;i++){
+                    var t=(btns[i].innerText||'').trim();
+                    if(/^(see more|show more|展开|查看更多)$/i.test(t)){
+                        try{btns[i].click();}catch(e){}
+                        return 1;
+                    }
+                }
+                return 0;
+            })()""")
+            time.sleep(0.25)
+            raw = self.page.js("""(function(){
+                var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+                    .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
+                var last = bs.length ? bs[bs.length-1] : null;
+                var txt = last ? (last.innerText||'').trim() : '';
+                var ignoreRe = /^(see more|see less|show more|copy|copied|download|retry|regenerate|edit|like|dislike|share|stop|send|复制|已复制|展开|收起|下载|重试|停止|发送)$/i;
+                var choices = [];
+                var seen = {};
+                var scope = last ? (last.parentElement || last) : document.body;
+                var btns = [].slice.call(scope.querySelectorAll('button,[role="button"]'));
+                btns.forEach(function(b){
+                    if(!b || b.offsetParent === null) return;
+                    if(b.closest('form') || b.closest('[data-testid*="composer"]')) return;
+                    var t = (b.innerText||'').replace(/\\s+/g,' ').trim();
+                    if(!t || t.length < 2 || t.length > 120) return;
+                    if(ignoreRe.test(t)) return;
+                    if(!seen[t]){ seen[t]=1; choices.push(t); }
+                });
+                var href = location.href || '';
+                var path = location.pathname || '';
+                return JSON.stringify({txt: txt.slice(0, 4000), choices: choices.slice(0, 8), href: href, path: path});
+            })()""")
+            info = json.loads(raw) if raw else {}
+            if info.get("txt"):
+                full_text = str(info["txt"]).strip()
+            if isinstance(info.get("choices"), list):
+                choices = [str(c).strip() for c in info["choices"] if str(c).strip()]
+            href = str(info.get("href") or "").strip()
+            path = str(info.get("path") or "").strip()
+            if href and "/thread/" in path and not path.rstrip("/").endswith("/thread/new"):
+                thread_url = href
+        except Exception:  # noqa: BLE001
+            pass
+        if not choices and full_text:
+            choices = self._parse_choices_from_text(full_text)
+        return {
+            "full_text": full_text[:4000],
+            "choices": choices[:6],
+            "thread_url": thread_url,
+        }
+
+    def _open_existing_thread(self, thread_url: str, timeout: float = 20.0):
+        """打开指定的已有 Muse 会话线程（用于点击选项或续接回复，不新开线程）。"""
+        url = (thread_url or "").strip()
+        if not url or not re.match(r"^https?://", url, re.I):
+            raise MuseGenerationError("无效的 Muse 会话续接地址")
+        cur_href = ""
+        try:
+            cur_href = str(self.page.js("location.href || ''") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        if cur_href.split("#")[0].rstrip("/") != url.split("#")[0].rstrip("/"):
+            self.page.send("Page.navigate", {"url": url})
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                time.sleep(0.4)
+                try:
+                    ready = self.page.js(
+                        "Boolean(document.querySelector('textarea')) && "
+                        "document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]').length > 0"
+                    )
+                    if ready:
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(0.6)
+        self._scroll_bottom()
+
+    def _click_choice_button(self, choice_text: str) -> bool:
+        """尝试在当前 Muse 线程末尾气泡中直接点击匹配的交互选项按钮。"""
+        target = (choice_text or "").strip()
+        if not target:
+            return False
+        try:
+            res = self.page.js("""(function(target){
+                var norm = function(s){ return (s||'').replace(/\\s+/g,' ').trim().toLowerCase(); };
+                var want = norm(target);
+                var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+                    .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
+                var last = bs.length ? bs[bs.length-1] : null;
+                var scope = last ? (last.parentElement || last) : document.body;
+                var btns = [].slice.call(scope.querySelectorAll('button,[role="button"]'))
+                    .filter(function(b){ return b && b.offsetParent !== null && !b.disabled; });
+                var hit = btns.find(function(b){ return norm(b.innerText) === want; })
+                    || btns.find(function(b){
+                        var t = norm(b.innerText);
+                        return t.length >= 2 && (t.indexOf(want) !== -1 || want.indexOf(t) !== -1);
+                    });
+                if(!hit) return 'none';
+                hit.scrollIntoView({block:'center'});
+                hit.click();
+                return 'clicked';
+            })(%s)""" % json.dumps(target))
+            if res == "clicked":
+                time.sleep(0.8)
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     @staticmethod
     def _media_status_pending(text: str) -> bool:
@@ -2409,24 +2566,35 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None,
+                 continue_thread_url: str | None = None,
+                 click_choice: str | None = None) -> dict:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=False)
-        self._scroll_bottom()
+        if continue_thread_url:
+            self._open_existing_thread(continue_thread_url)
+        else:
+            self.reset_thread(for_chat=False)
+            self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
         upload = self._attach_images(refs) if refs else None
         if not refs:
             self._clear_attachments()
         try:
             return self._generate_attached(prompt, expect, deadline, on_progress,
-                                           stop_event, (upload or {}).get("hashes") or set())
+                                           stop_event, (upload or {}).get("hashes") or set(),
+                                           click_choice=click_choice)
+        except MuseModelRefusalError as exc:
+            if account_id and not exc.account_id:
+                exc.account_id = account_id
+            raise
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
-                           on_progress, stop_event, upload_hashes: set) -> dict:
+                           on_progress, stop_event, upload_hashes: set,
+                           click_choice: str | None = None) -> dict:
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -2434,8 +2602,14 @@ class MuseEngine:
         base_agent_cnt = self._agent_count()
         if time.monotonic() >= deadline:
             raise MuseGenerationError("任务准备超时，已停止发送")
-        if self._send(prompt) not in ("clicked", "enter-sent"):
-            raise MuseGenerationError("提示词发送未确认，已停止生成")
+        sent_via_choice = False
+        if click_choice:
+            sent_via_choice = self._click_choice_button(click_choice)
+            if sent_via_choice:
+                log.info("已在原 Muse 线程直接点击选项按钮: %s", click_choice[:60])
+        if not sent_via_choice:
+            if self._send(prompt) not in ("clicked", "enter-sent"):
+                raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:

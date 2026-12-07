@@ -13,7 +13,8 @@
 <link rel="stylesheet" href="/static/css/layout.css">
 <link rel="stylesheet" href="/static/css/components.css">
 <link rel="stylesheet" href="/static/css/pages.css">
-<link rel="stylesheet" href="/static/css/canvas.css?v=4">
+<link rel="stylesheet" href="/static/css/canvas.css?v=7">
+<link rel="stylesheet" href="/static/css/prompt_studio.css?v=4">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 </head>
 <body>
@@ -912,6 +913,20 @@
         <div id="fpStatusText" class="hint mt-2">尚未配置全局前置中转代理</div>
       </div>
 
+      <!-- 外部大模型 API 与提示词模型中心 -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">🤖 外部大模型 API 与提示词导演模型中心</div>
+          <div class="flex gap-2" style="flex-wrap:wrap">
+            <button type="button" class="btn-primary btn-sm" onclick="PromptStudio.openProviderModal(null, 'llmProvidersRoot')">＋ 新增外部 API</button>
+          </div>
+        </div>
+        <div class="hint mb-3">
+          接入 DeepSeek / OpenAI / Anthropic Claude / Google Gemini / OpenRouter / 硅基流动 / 火山方舟 / Ollama 等外部大模型 API，用于画布「🎬 AI 导演」多轮对话生成提示词、5 维自动优化与 Muse 冲突自动纠错。未配置时自动平滑降级使用内置 Muse 账号池。
+        </div>
+        <div id="llmProvidersRoot"><div class="hint">加载外部模型配置中…</div></div>
+      </div>
+
       <!-- 定时错峰巡检与手机告警推送 -->
       <div class="card">
         <div class="card-head">
@@ -1023,6 +1038,7 @@
         </div>
 
         <div class="cv-bar-pill">
+          <button type="button" class="cv-tool-btn" id="cvDirectorBtn" onclick="PromptStudio.toggle()" title="打开/收起 AI 导演提示词工坊（外部多模型多轮对话 · 五维优化 · 自动续接历史）">🎬 AI 导演</button>
           <button type="button" class="cv-tool-btn" onclick="Canvas.addNoteNode()" title="在画布添加文字便签（记分镜脚本/提示词）">📝 便签</button>
           <input type="file" id="cvUploadInput" accept="image/*,video/mp4,video/webm,video/quicktime" multiple hidden onchange="Canvas.onUploadInput(this)">
           <button type="button" class="cv-tool-btn" onclick="$('cvUploadInput').click()" title="上传本地图片或 MP4 视频（也可直接拖入或 ⌘V 粘贴截图）">📤 上传</button>
@@ -1067,6 +1083,174 @@
         </div>
       </div>
 
+      <!-- 右侧滑出式 AI 导演提示词工坊抽屉（可拖拽调宽 / 一键全屏三栏） -->
+      <aside class="ps-drawer" id="psDrawer" hidden>
+        <div class="ps-resize-edge" id="psResizeEdge" title="按住左右拖拽调节工坊宽度"></div>
+        <div class="ps-head">
+          <div class="ps-head-left">
+            <div class="ps-logo">🎬</div>
+            <div class="ps-head-title-wrap">
+              <div class="ps-head-title" id="psSessionTitle">AI 导演提示词工坊</div>
+              <div class="ps-head-sub" id="psSessionSub">多模型对话共创 · 永久留存自动续接</div>
+            </div>
+          </div>
+          <div class="ps-head-actions">
+            <button type="button" class="ps-icon-btn" id="psHistBtn" onclick="PromptStudio.toggleSidebar()" title="历史对话列表">📚</button>
+            <button type="button" class="ps-icon-btn" id="psFavBtn" onclick="PromptStudio.toggleFavPanel()" title="常用提示词收藏夹">⭐</button>
+            <button type="button" class="ps-icon-btn" id="psMemBtn" onclick="PromptStudio.toggleMemoryPanel()" title="创作圣经与长期记忆">🧠</button>
+            <button type="button" class="ps-icon-btn" id="psParamsBtn" onclick="PromptStudio.toggleParamsPanel()" title="思考强度 / 温度 / 语言 / 详细度 / 自定义规则">🎛</button>
+            <button type="button" class="ps-icon-btn" onclick="PromptStudio.openProvidersQuickModal()" title="配置外部 API 与多模型">⚙</button>
+            <button type="button" class="ps-icon-btn" id="psFullBtn" onclick="PromptStudio.toggleFullscreen()" title="切换全屏三栏 / 侧边抽屉">⤢</button>
+            <button type="button" class="ps-icon-btn" onclick="PromptStudio.close()" title="收起抽屉 (⌘/)">✕</button>
+          </div>
+        </div>
+
+        <div class="ps-toolbar">
+          <select id="psModeSel" class="ps-sel ps-sel-mode" title="选择电影级导演提示词模式" onchange="PromptStudio.onModelOrModeChange()"></select>
+          <select id="psProvSel" class="ps-sel" title="切换外部 API 供应商" onchange="PromptStudio.onProviderSelectChange()"></select>
+          <select id="psModelSel" class="ps-sel ps-sel-model" title="切换该 API 下的具体模型" onchange="PromptStudio.onModelOrModeChange()"></select>
+          <button type="button" class="ps-icon-btn" onclick="PromptStudio.createSession()" title="新建一个全新导演对话">＋</button>
+        </div>
+
+        <div class="ps-body">
+          <div class="ps-sidebar" id="psSidebar" hidden>
+            <div class="ps-sidebar-head">
+              <input type="text" class="ps-sidebar-search" placeholder="搜索历史对话…" oninput="PromptStudio.loadSessions((typeof Canvas!=='undefined'&&Canvas.boardId)||'', this.value)">
+              <button type="button" class="ps-icon-btn" onclick="PromptStudio.createSession()" title="新建对话">＋</button>
+            </div>
+            <div class="ps-session-list" id="psSessionList"></div>
+            <div class="ps-sidebar-foot">
+              <button type="button" class="ps-pc-btn" style="width:100%" onclick="PromptStudio.exportSessionMarkdown()">📤 导出当前对话为 Markdown</button>
+            </div>
+          </div>
+
+          <div class="ps-main">
+            <!-- 高级模型推理参数面板（思考强度 / 温度 / 语言 / 详细度 / 上下文 / 自定义铁律） -->
+            <div class="ps-params-panel" id="psParamsPanel" hidden>
+              <div class="ps-memory-head">
+                <span>🎛 模型思考强度与高级导演参数</span>
+                <div style="display:flex;gap:5px">
+                  <button type="button" class="ps-pc-btn" onclick="PromptStudio.resetParams()">重置默认</button>
+                  <button type="button" class="ps-pc-btn primary" onclick="PromptStudio.saveParams(true)">保存生效</button>
+                </div>
+              </div>
+              <div class="ps-param-row">
+                <label class="ps-param-label">🧠 思考强度</label>
+                <div class="ps-seg" id="psEffortSeg">
+                  <button type="button" data-eff="auto" onclick="PromptStudio.setEffort('auto')">默认</button>
+                  <button type="button" data-eff="off" onclick="PromptStudio.setEffort('off')">关闭</button>
+                  <button type="button" data-eff="low" onclick="PromptStudio.setEffort('low')">低</button>
+                  <button type="button" data-eff="medium" onclick="PromptStudio.setEffort('medium')">中</button>
+                  <button type="button" data-eff="high" onclick="PromptStudio.setEffort('high')">高</button>
+                </div>
+              </div>
+              <div class="ps-param-grid">
+                <div class="ps-param-item">
+                  <label class="ps-param-label">🌡 创意温度 <b id="psTempVal">0.7</b></label>
+                  <input type="range" id="psTempRange" min="0" max="1.5" step="0.05" value="0.7" oninput="$('psTempVal').textContent=Number(this.value).toFixed(2)" onchange="PromptStudio.saveParams(false)">
+                </div>
+                <div class="ps-param-item">
+                  <label class="ps-param-label">🌐 提示词语言</label>
+                  <select id="psLangSel" class="ps-sel" onchange="PromptStudio.saveParams(false)">
+                    <option value="zh">精炼中文</option>
+                    <option value="en">好莱坞英文</option>
+                    <option value="bilingual">中英双语对照</option>
+                  </select>
+                </div>
+                <div class="ps-param-item">
+                  <label class="ps-param-label">📝 提示词详细度</label>
+                  <select id="psDetailSel" class="ps-sel" onchange="PromptStudio.saveParams(false)">
+                    <option value="concise">简洁稳妥 (70~140字)</option>
+                    <option value="standard" selected>电影标准 (140~260字)</option>
+                    <option value="cinematic">导演详稿 (260~520字)</option>
+                  </select>
+                </div>
+                <div class="ps-param-item">
+                  <label class="ps-param-label">🔢 最大输出 / 记忆轮数</label>
+                  <div style="display:flex;gap:4px">
+                    <select id="psMaxTokSel" class="ps-sel" onchange="PromptStudio.saveParams(false)" title="单次最大输出 Token">
+                      <option value="2048">2K</option>
+                      <option value="4096" selected>4K</option>
+                      <option value="8192">8K</option>
+                      <option value="16384">16K</option>
+                    </select>
+                    <select id="psTurnsSel" class="ps-sel" onchange="PromptStudio.saveParams(false)" title="每次携带最近对话轮数">
+                      <option value="6">6轮</option>
+                      <option value="12">12轮</option>
+                      <option value="16" selected>16轮</option>
+                      <option value="24">24轮</option>
+                      <option value="36">36轮</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div>
+                <label class="ps-param-label" style="display:block;margin-bottom:4px">🧾 自定义全局导演补充规则（可选，每轮自动遵守）</label>
+                <textarea id="psCustomSysInput" class="ps-memory-textarea" style="min-height:46px" placeholder="例如：偏好 35mm 柯达胶片冷暖对比、全程杜绝慢动作剪辑、主体人脸保持自然真实纹理…"></textarea>
+              </div>
+            </div>
+
+            <!-- 常用提示词灵感收藏夹 -->
+            <div class="ps-fav-panel" id="psFavPanel" hidden>
+              <div class="ps-memory-head">
+                <span>⭐ 我的精选提示词模板库</span>
+                <button type="button" class="ps-tiny-op" onclick="PromptStudio.toggleFavPanel()">✕</button>
+              </div>
+              <div class="ps-fav-list" id="psFavList"></div>
+            </div>
+
+            <div class="ps-memory-panel" id="psMemoryPanel" hidden>
+              <div class="ps-memory-head">
+                <span>🧠 创作圣经（角色外貌 / 画风 / 镜头铁律 · 每轮自动携带）</span>
+                <div style="display:flex;gap:5px">
+                  <button type="button" class="ps-pc-btn" id="psCompactBtn" onclick="PromptStudio.compactMemoryNow()">🧠 立即提炼记忆</button>
+                  <button type="button" class="ps-pc-btn primary" onclick="PromptStudio.saveStyleBible()">保存锁定</button>
+                </div>
+              </div>
+              <textarea id="psStyleBibleInput" class="ps-memory-textarea" placeholder="例如：主角固定为 24 岁东亚黑长直女性，穿灰驼色长风衣配浅米色围巾；全程 35mm 胶片冷暖对比光影，禁止换装或面部漂移…"></textarea>
+              <div class="ps-memory-summary-box" id="psMemorySummaryBox"></div>
+            </div>
+
+            <div class="ps-messages" id="psMessages"></div>
+            <button type="button" class="ps-scroll-bottom-btn" id="psScrollBottomBtn" hidden onclick="PromptStudio.scrollToBottomNow()">↓ 回到最新</button>
+            <div class="ps-opt-card" id="psOptCard" hidden></div>
+
+            <div class="ps-composer">
+              <div class="ps-ctx-banner" id="psCtxBanner"><span class="ps-ctx-dot"></span><span>画布实时联动已就绪</span></div>
+              <div class="ps-quick-pills">
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('把上一版提示词的运镜放慢放稳，增加电影级物理真实感与景深层次')">🎥 运镜更稳</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('加强人物外貌、服装面料与光线一致性锁词，防止画面中途变形穿帮')">🔒 锁人物一致</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('去除空洞堆砌词和AI塑料味，替换为真实的光学焦段、材质肌理与物理细节')">✨ 去AI味</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('按这个设定帮我拆成 3 个首尾衔接的连贯分镜，每个镜头独立给出卡片')">🎞 拆3分镜</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('把上一版压缩精简到 120 字以内，只留最核心主体与单一运镜，提高出片稳定性')">✂️ 精简稳出片</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('帮我再出一版精炼地道的英文影视提示词卡片')">🌐 英文版</button>
+                <button type="button" class="ps-qpill" onclick="PromptStudio.sendQuick('把画布输入框里目前的草稿检查一遍，消除所有时长/参考图冲突并重写成可直接出片版本')">🛠 消草稿冲突</button>
+              </div>
+              <div class="ps-attach-strip" id="psAttachStrip" hidden></div>
+              <textarea id="psInput" class="ps-input" placeholder="和 AI 导演聊画面想法、改运镜、拆分镜（Enter 发送，Shift+Enter 换行；⌘/ 随时开关）…" onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();PromptStudio.sendMessage();}"></textarea>
+              <div class="ps-comp-foot">
+                <div class="ps-comp-foot-left">
+                  <select id="psQuickEffortSel" class="ps-mini-effort" title="快捷切换当前模型思考强度（支持自动降级不报错）" onchange="PromptStudio.setEffort(this.value)">
+                    <option value="auto">🧠 思考:默认</option>
+                    <option value="off">⚡ 思考:关闭</option>
+                    <option value="low">🧠 思考:低</option>
+                    <option value="medium">🧠 思考:中</option>
+                    <option value="high">🔥 思考:高</option>
+                  </select>
+                  <button type="button" class="ps-icon-btn" onclick="PromptStudio.attachSelectedCanvasImages(false)" title="挂画布选中的图片给视觉模型看图反推/纠错">🖼 挂图</button>
+                  <button type="button" class="ps-icon-btn" onclick="PromptStudio.pullCanvasDraft()" title="一键把画布底部输入框草稿吸进来讨论或优化">📥 吸草稿</button>
+                  <button type="button" class="ps-icon-btn" id="psOptBtn" onclick="PromptStudio.runAutoOptimize()" title="按 5 大电影维度打分诊断并自动重写">⚡ 优化</button>
+                </div>
+                <div class="ps-comp-foot-right">
+                  <button type="button" class="btn-danger btn-xs" id="psStopBtn" onclick="PromptStudio.stopStream()" hidden>⏹ 停止</button>
+                  <button type="button" class="btn-primary btn-xs" id="psSendBtn" onclick="PromptStudio.sendMessage()">发送 ↵</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
       <!-- 右侧滑出式媒体库抽屉 -->
       <aside class="cv-media-drawer" id="cvMediaDrawer" hidden>
         <div class="cv-drawer-head">
@@ -1080,6 +1264,10 @@
       <div class="cv-composer" id="cvComposer">
         <div class="cv-resize-handle" id="cvResizeHandle" title="按住上下拖拽自由调整提示词编辑区高度，双击一键展开/收起">
           <div class="cv-resize-grip"></div>
+          <div class="cv-prompt-counter" onpointerdown="event.stopPropagation()">
+            <span id="cvPromptCount"></span>
+            <button type="button" class="cv-prompt-clear" id="cvPromptClear" onclick="Canvas.clearPromptInput()" title="清空提示词" hidden>×</button>
+          </div>
         </div>
         <div class="cv-ctx-row" id="cvCtxRow" hidden></div>
         <div class="cv-style-row" id="cvStyleRow" hidden>
@@ -1091,10 +1279,6 @@
         </div>
         <div class="cv-prompt-wrap">
           <textarea id="cvPromptInput" class="cv-prompt-input" placeholder="输入创意描述，直接生成全新高清图片（Enter 发送，Shift+Enter 换行，顶部横条可向上拖拽拉伸）…"></textarea>
-          <div class="cv-prompt-counter">
-            <span id="cvPromptCount"></span>
-            <button type="button" class="cv-prompt-clear" id="cvPromptClear" onclick="Canvas.clearPromptInput()" title="清空提示词" hidden>×</button>
-          </div>
         </div>
         <div class="cv-comp-bar">
           <div class="cv-comp-left">
@@ -1120,11 +1304,12 @@
               <option value="2">×2 并行</option>
               <option value="4">×4 抽卡</option>
             </select>
-            <select id="cvAccSel" class="cv-mini-sel" title="选择自动防封轮换或指定特定健康账号生成" style="max-width:130px">
+            <select id="cvAccSel" class="cv-mini-sel" title="选择自动防封轮换或指定特定健康账号生成" style="max-width:124px">
               <option value="">⚡ 自动轮换</option>
             </select>
           </div>
           <div class="cv-comp-right">
+            <button type="button" class="cv-tool-btn" onclick="PromptStudio.toggle()" title="打开 AI 导演多轮对话写词 / 五维优化">🎬 导演</button>
             <button type="button" class="cv-tool-btn" onclick="Canvas.toggleStyleRow()" title="展开/收起一键风格预设胶囊">🎨 风格</button>
             <button type="button" class="cv-tool-btn" id="cvEnhanceBtn" onclick="Canvas.enhancePrompt()" title="按当前选中的画幅与时长，由 AI 自动润色扩写提示词">✨ 扩写</button>
             <button type="button" class="cv-tool-btn" id="cvExpandPromptBtn" onclick="Canvas.togglePromptExpand()" title="展开大提示词编辑区（也可拖拽顶部横条自由拉伸）">⤢ 展开</button>
@@ -1147,8 +1332,9 @@
 <script defer src="/static/js/import.js"></script>
 <script defer src="/static/js/tasks.js"></script>
 <script defer src="/static/js/media.js"></script>
-<script defer src="/static/js/canvas.js?v=4"></script>
-<script defer src="/static/js/settings.js"></script>
+<script defer src="/static/js/canvas.js?v=10"></script>
+<script defer src="/static/js/prompt_studio.js?v=5"></script>
+<script defer src="/static/js/settings.js?v=2"></script>
 <script defer src="/static/js/app.js"></script>
 </body>
 </html>

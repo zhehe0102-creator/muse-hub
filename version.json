@@ -1,17 +1,17 @@
 {
-  "version": "2.3.0",
-  "updated_at": "2026-12-06",
+  "version": "2.4.0",
+  "updated_at": "2026-12-07",
   "repo": "https://github.com/zhehe0102-creator/muse-hub",
   "highlights": [
-    "全新「Muse 无限创意画布（Canvas Studio v2）」：Retina 零模糊屏幕空间投影渲染、可自由上下拉伸的精巧魔法创作台、节点原地改图/改视频/尾帧续拍/任意当前帧截取、批量并发抽卡（×1/×2/×4）、连线点击断开、引用调序、一键风格预设、指定账号定向生成、右下角缩略小地图与离线故事板导出。",
-    "API 多模态持续创作与跨账号无感续接：原生支持 parent_task_id / parent_media / thread_id / previous_response_id、原视频直改与尾帧续拍自动拼接长视频、PNG/MP4/JPEG/WebP 全平台元数据清洗与跨号自然节拍抖动。",
-    "工作台多号自动登录与 200+ 账号高效筛选：内置单号自动登录/退登按钮、自定义同时在线数量上限（默认不限），以及「全部 / 已登录 / 有余额 / 待登录 / 异常」多维快捷筛选与健康度出口 IP 去重看板。",
-    "全栈安全与稳定性深度审计加固：修复发布清单、路径穿越、SSRF、DOM XSS、Store/代理中转并发锁、macOS WKWebView 快捷键冲突与下载安全、弹窗生命周期与跨画布隔离等 30+ 项核心缺陷。"
+    "全新「AI 导演提示词工坊 + 外部多模型 API 中心」：原生兼容 OpenAI / DeepSeek / Anthropic Claude / Google Gemini / OpenRouter / 硅基流动 / 火山方舟 / 智谱 / Ollama 与自定义中转站，支持保存前一键拉取模型、测速与保留 Muse 账号池零成本保底。",
+    "全协议模型思考强度（默认/关闭/低/中/高，遇严格中转自动降级重试）+ 高级导演参数（温度、中文/英文/中英双语、简洁/标准/详稿篇幅、最大输出、上下文轮数、自定义导演铁律）+ 5 维自动优化诊断 + 创作圣经永久记忆与打开自动续接。",
+    "全面打通画布视频尾帧无缝续拍与 Muse 反问交互续接：选中视频默认走尾帧续拍并自动拼接长视频、一键「导演写续拍词」自动抽尾帧供视觉模型看图续写、失败续拍节点自动回链父视频、遇 Muse 弹窗 A/B/C 选项可直接在原线程点击或 AI 自动决策续接。",
+    "细节体验全面打磨：实时画布联动状态条、提示词卡片原地改词/展开/收藏夹、智能不抢滚轮流式滚动、重答对比与耗时徽章、macOS 原生 AVFoundation 视频封面缩略图（免 ffmpeg 依赖）、⌘/ 快捷键呼出与抽屉自动避让。"
   ],
   "highlights_en": [
-    "New Muse Canvas Studio v2: crisp Retina screen-space projection, resizable compact prompt bar, in-place image/video editing, last-frame extension & current-frame capture, parallel batch generation, clickable edge removal, reference reordering, style presets, account targeting, minimap and offline storyboard export.",
-    "Full API multimodal continuity & cross-account handoff: parent_task_id, parent_media, thread_id, previous_response_id, video edit/extend with offline auto-concat, and cross-platform metadata stripping.",
-    "Workspace auto-login, one-click logout, customizable online account cap, 200+ account status filters, and API gateway IP deduplication health summary.",
-    "Full-stack security and stability audit fixes across backend, frontend, canvas, workspace, and macOS desktop app."
+    "New AI Director Prompt Studio & External Multi-Model LLM Hub supporting OpenAI-compatible relays, DeepSeek, Anthropic Claude, Google Gemini, Ollama, model probing, latency testing, and Muse pool fallback.",
+    "Cross-protocol reasoning/thinking effort controls (auto/off/low/medium/high with automatic HTTP 400 fallback), temperature, language & detail presets, custom director rules, 5-axis prompt optimization, Style Bible memory, and persistent auto-resuming conversations.",
+    "Seamless video continuation & interactive Muse follow-up: default last-frame extension with auto-concat, one-click AI Director continuation with extracted last frame, automatic parent-video recovery on failed retries, and in-thread A/B/C choice clicking or AI auto-resolution.",
+    "UX polish & macOS native video thumbnails: live canvas context banner, inline prompt card editing, favorites library, smart auto-scroll, regenerate comparison, and native AVFoundation thumbnails without requiring ffmpeg."
   ]
 }
