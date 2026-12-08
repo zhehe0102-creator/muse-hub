@@ -519,80 +519,29 @@ struct MuseIPadRootView: View {
         GeometryReader { geo in
             let isLandscape = geo.size.width >= geo.size.height
 
-            ZStack(alignment: .topTrailing) {
-                Color(UIColor.systemBackground).ignoresSafeArea()
+            // 采用结构化 VStack（独立 38pt 顶部原生控制条 + 下方主内容区），
+            // 从布局架构上彻底杜绝任何原生按钮与 muse.ai 或画布四角按钮重叠！
+            VStack(spacing: 0) {
+                nativeTopChromeBar(isLandscape: isLandscape)
+                Divider()
 
-                if hub.mode == .admin {
-                    HostedWebView(webView: hub.adminWebView)
-                        .ignoresSafeArea(.container, edges: .bottom)
-                } else {
-                    workspaceBody(isLandscape: isLandscape)
-                }
+                ZStack {
+                    Color(UIColor.systemBackground)
 
-                // 右上角轻透悬浮控制圆点（随时切换工作台/管理台、刷新、防锁屏或改服务器地址）
-                Menu {
                     if hub.mode == .admin {
-                        Button { hub.enterWorkspace() } label: {
-                            Label("进入多号实时工作台", systemImage: "sidebar.left")
-                        }
+                        HostedWebView(webView: hub.adminWebView)
+                            .ignoresSafeArea(.container, edges: .bottom)
                     } else {
-                        Button { hub.enterAdmin() } label: {
-                            Label("返回完整管理台 / 画布", systemImage: "square.grid.2x2")
-                        }
-                        if isLandscape {
-                            Button {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
-                                    hub.collapseLandscapeSidebar.toggle()
-                                }
-                            } label: {
-                                Label(hub.collapseLandscapeSidebar ? "展开左侧账号栏" : "收起左侧账号栏（全屏）", systemImage: "rectangle.lefthalf.inset.filled")
-                            }
-                        } else {
-                            Button {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
-                                    hub.showPortraitDrawer.toggle()
-                                }
-                            } label: {
-                                Label(hub.showPortraitDrawer ? "收起账号列表" : "打开账号列表", systemImage: "list.bullet")
-                            }
-                        }
+                        workspaceBody(isLandscape: isLandscape)
                     }
-                    Divider()
-                    Menu("交互控制模型") {
-                        Button { hub.setInputMode("trackpad") } label: {
-                            Label("🎛 触控板模式（妙控键盘推荐）", systemImage: "rectangle.and.hand.point.up.left")
-                        }
-                        Button { hub.setInputMode("touch") } label: {
-                            Label("🖐 纯触屏模式", systemImage: "hand.draw")
-                        }
-                        Button { hub.setInputMode("auto") } label: {
-                            Label("⚡ 自动感知", systemImage: "sparkles")
-                        }
-                    }
-                    Button { hub.reloadCurrent() } label: {
-                        Label("刷新当前页面", systemImage: "arrow.clockwise")
-                    }
-                    Button { keepAwake.toggle() } label: {
-                        Label(keepAwake ? "已开启防锁屏连拍" : "开启防锁屏连拍", systemImage: keepAwake ? "sun.max.fill" : "moon.zzz")
-                    }
-                    Divider()
-                    Button { showServerSheet = true } label: {
-                        Label("切换后端服务器地址", systemImage: "server.rack")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle.fill")
-                        .font(.system(size: 19))
-                        .foregroundStyle(.secondary.opacity(0.68))
-                        .padding(5)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
-                .padding(.top, 6)
-                .padding(.trailing, 8)
 
-                if hub.mode == .admin, let err = hub.loadError {
-                    errorOverlay(err)
+                    if hub.mode == .admin, let err = hub.loadError {
+                        errorOverlay(err)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .background(Color(UIColor.systemBackground).ignoresSafeArea())
         }
         .sheet(isPresented: $showServerSheet) {
             ServerConfigSheet(
@@ -604,6 +553,128 @@ struct MuseIPadRootView: View {
             )
             .presentationDetents([.medium])
         }
+    }
+
+    /// 独立非重叠顶部原生控制条（严格位于状态栏安全区下方、WebView 上方，绝不遮挡网页内任何按键）
+    @ViewBuilder
+    private func nativeTopChromeBar(isLandscape: Bool) -> some View {
+        HStack(spacing: 8) {
+            // 左侧：工作台侧栏开关 + 模式切换 + 当前账号名
+            if hub.mode == .workspace {
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                        if isLandscape {
+                            hub.collapseLandscapeSidebar.toggle()
+                        } else {
+                            hub.showPortraitDrawer.toggle()
+                        }
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 28, height: 26)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("展开或收起多号侧边栏")
+            }
+
+            HStack(spacing: 2) {
+                Button {
+                    hub.enterWorkspace()
+                } label: {
+                    Text("工作台")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(hub.mode == .workspace ? Color.accentColor : Color.clear, in: Capsule())
+                        .foregroundStyle(hub.mode == .workspace ? Color.white : Color.primary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    hub.enterAdmin()
+                } label: {
+                    Text("管理 / 画布")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(hub.mode == .admin ? Color.accentColor : Color.clear, in: Capsule())
+                        .foregroundStyle(hub.mode == .admin ? Color.white : Color.primary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(2)
+            .background(Color.secondary.opacity(0.14), in: Capsule())
+
+            if hub.mode == .workspace, !hub.activeAccountTitle.isEmpty {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                    Text(hub.activeAccountTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .frame(maxWidth: isLandscape ? 260 : 160, alignment: .leading)
+            }
+
+            Spacer(minLength: 8)
+
+            // 右侧：强刷 + 交互模型切换 + 服务器/防锁屏设置
+            Button {
+                hub.reloadCurrent()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 28, height: 26)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("强制刷新当前页面 (⌘R)")
+
+            Menu {
+                Button { hub.setInputMode("trackpad") } label: {
+                    Label("🎛 触控板模式（妙控键盘推荐）", systemImage: "rectangle.and.hand.point.up.left")
+                }
+                Button { hub.setInputMode("touch") } label: {
+                    Label("🖐 纯触屏模式", systemImage: "hand.draw")
+                }
+                Button { hub.setInputMode("mouse") } label: {
+                    Label("🖱 传统键鼠模式", systemImage: "computermouse")
+                }
+                Button { hub.setInputMode("auto") } label: {
+                    Label("⚡ 自动感知", systemImage: "sparkles")
+                }
+            } label: {
+                Label(isLandscape ? "交互" : "", systemImage: "hand.point.up.left")
+                    .font(.caption.weight(.semibold))
+                    .frame(height: 26)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Menu {
+                Button { keepAwake.toggle() } label: {
+                    Label(keepAwake ? "已开启防锁屏连拍" : "开启防锁屏连拍", systemImage: keepAwake ? "sun.max.fill" : "moon.zzz")
+                }
+                Divider()
+                Button { showServerSheet = true } label: {
+                    Label("切换后端服务器地址 (⌘,)", systemImage: "server.rack")
+                }
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 28, height: 26)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -651,7 +722,7 @@ struct MuseIPadRootView: View {
 
     @ViewBuilder
     private func museStageView(isLandscape: Bool) -> some View {
-        ZStack(alignment: .topLeading) {
+        ZStack {
             if let museWV = hub.activeMuseWebView {
                 HostedWebView(webView: museWV)
                     .id(hub.activeAccountId)
@@ -683,38 +754,6 @@ struct MuseIPadRootView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            // 竖屏或横屏折叠侧栏时的左上角极简悬浮胶囊（1 键切号 / 返回管理台）
-            if !isLandscape || hub.collapseLandscapeSidebar {
-                HStack(spacing: 6) {
-                    Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
-                            if isLandscape { hub.collapseLandscapeSidebar = false }
-                            else { hub.showPortraitDrawer.toggle() }
-                        }
-                    } label: {
-                        Label(hub.activeAccountTitle.isEmpty ? "账号列表" : hub.activeAccountTitle, systemImage: "sidebar.left")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .frame(maxWidth: 180)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        hub.enterAdmin()
-                    } label: {
-                        Text("管理台")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(5)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.top, 8)
-                .padding(.leading, 10)
             }
 
             if let tip = hub.statusBanner {

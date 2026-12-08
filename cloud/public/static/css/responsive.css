@@ -259,6 +259,13 @@ html.kb-open .cv-zoom-dock {
 }
 
 /* ===== 6. 11 英寸 iPad 专属微调（含横屏与竖屏精细打磨） ===== */
+/* 原生 iPad 壳已有独立 38pt 非重叠顶栏承担状态栏安全区，网页内顶部不再重复留白 */
+html[data-shell="ipad-native"] {
+  --topbar-safe-t: 10px;
+}
+html[data-shell="ipad-native"] .main-content {
+  padding-top: 18px;
+}
 html[data-device="ipad"][data-orientation="landscape"] .cv-empty-guide {
   top: 42%;
 }
