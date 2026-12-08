@@ -376,15 +376,10 @@
       const isAlThis = Boolean(state.activeLogin && state.activeLogin.accountId === acc.id);
       const isLoggingOut = state.loggingOutIds.has(acc.id);
 
+      // 已登录健康账号不再在卡片顶部悬停栏放显眼的红色「退出」大按钮，避免切号时误触；
+      // 退出登录统一收口到右侧「退出/删除」弹窗或右键菜单（且均带二次确认保护）
       const primaryOpBtn = logged && acc.ok !== false
-        ? `<button type="button" class="ws-mini-btn logout-chip" data-op="logout" data-id="${esc(acc.id)}" title="一键退出登录并转为待登录（清空沙盒，保留凭据/指纹/代理）" ${isLoggingOut ? 'disabled' : ''}>
-             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-               <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-               <polyline points="16 17 21 12 16 7"/>
-               <line x1="21" y1="12" x2="9" y2="12"/>
-             </svg>
-             <span>${isLoggingOut ? '退出中' : '退出'}</span>
-           </button>`
+        ? ''
         : `<button type="button" class="ws-mini-btn login-chip" data-op="${isAlThis ? 'autologin-view' : 'autologin'}" data-id="${esc(acc.id)}" title="无头自动登录并无感切入（受防多登保护）">
              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
@@ -435,7 +430,7 @@
                   <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>
                 </svg>
               </button>
-              <button type="button" class="ws-mini-btn danger" data-op="remove" data-id="${esc(acc.id)}" title="彻底删除或重置账号">
+              <button type="button" class="ws-mini-btn danger" data-op="remove" data-id="${esc(acc.id)}" title="安全退出登录或删除账号（带二次确认，防误触）">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="3 6 5 6 21 6"/>
                   <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
@@ -597,6 +592,53 @@
       state.refreshing = false;
       $('btnRefreshAll').classList.remove('spinning');
     }
+  }
+
+  function confirmLogoutAccount(aid) {
+    const acc = state.accounts.find((x) => x.id === aid);
+    if (!acc) return;
+    const name = acc.email || acc.label || aid;
+    openModal({
+      title: '确认退出登录？',
+      body: `<div style="font-size:12.5px;color:var(--text-2);line-height:1.65">
+        确定将 <b>${esc(name)}</b> 退出登录并转为待登录吗？<br>
+        将清空该账号独立沙盒的 Cookie 与缓存，但<b>完整保留账号凭据、指纹与代理配置</b>，随时可一键自动重登。
+      </div>`,
+      foot: `
+        <button type="button" class="ws-btn-ghost" data-cancel>取消</button>
+        <button type="button" class="ws-btn-danger" data-confirm-logout>确认退出</button>
+      `,
+      onBind: (body, foot) => {
+        foot.querySelector('[data-cancel]').onclick = closeModal;
+        foot.querySelector('[data-confirm-logout]').onclick = async () => {
+          closeModal();
+          await logoutAccount(aid);
+        };
+      },
+    });
+  }
+
+  function confirmLogoutOthers() {
+    const keepId = state.selectedId;
+    const targets = state.accounts.filter((a) => isLoggedAccount(a) && a.id !== keepId);
+    if (!targets.length) return;
+    openModal({
+      title: `确认退出其余 ${targets.length} 个已登录账号？`,
+      body: `<div style="font-size:12.5px;color:var(--text-2);line-height:1.65">
+        仅保留当前正在使用的账号在线，其余 <b>${targets.length}</b> 个已登录账号将安全退出为待登录（保留凭据/指纹/代理）。
+      </div>`,
+      foot: `
+        <button type="button" class="ws-btn-ghost" data-cancel>取消</button>
+        <button type="button" class="ws-btn-danger" data-confirm-others>确认退出其余 ${targets.length} 个</button>
+      `,
+      onBind: (body, foot) => {
+        foot.querySelector('[data-cancel]').onclick = closeModal;
+        foot.querySelector('[data-confirm-others]').onclick = async () => {
+          closeModal();
+          await logoutOtherAccounts();
+        };
+      },
+    });
   }
 
   /* ===== 一键退出登录 & 防过度登录护盾 & 工作台原地无感自动登录 ===== */
@@ -1001,7 +1043,7 @@
       if (act === 'autologin') startAutoLogin(aid);
       else if (act === 'autologin-solo') startAutoLogin(aid, { forceSolo: true });
       else if (act === 'autologin-force') startAutoLogin(aid, { force: true });
-      else if (act === 'logout') logoutAccount(aid);
+      else if (act === 'logout') confirmLogoutAccount(aid);
       else if (act === 'quota') refreshSingleQuota(aid);
       else if (act === 'reload') {
         selectAccount(aid, { forceNotify: true });
@@ -1276,8 +1318,8 @@
   if ($('btnGuardQuickLogout')) {
     $('btnGuardQuickLogout').onclick = () => {
       const act = $('btnGuardQuickLogout').dataset.act;
-      if (act === 'others') logoutOtherAccounts();
-      else if (act === 'current' && state.selectedId) logoutAccount(state.selectedId);
+      if (act === 'others') confirmLogoutOthers();
+      else if (act === 'current' && state.selectedId) confirmLogoutAccount(state.selectedId);
     };
   }
   if ($('wsAlAction')) $('wsAlAction').onclick = openAutoLoginDetailModal;
@@ -1319,7 +1361,7 @@
       const aid = opBtn.dataset.id;
       if (op === 'autologin') startAutoLogin(aid);
       else if (op === 'autologin-view') openAutoLoginDetailModal();
-      else if (op === 'logout') logoutAccount(aid);
+      else if (op === 'logout') confirmLogoutAccount(aid);
       else if (op === 'chrome') openIndependentChrome(aid);
       else if (op === 'fp') openFingerprintModal(aid);
       else if (op === 'edit') openEditModal(aid);

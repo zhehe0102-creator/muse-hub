@@ -166,15 +166,17 @@ final class MuseIPadController: NSObject, ObservableObject {
         loadError = nil
         if mode == .admin {
             if adminWebView.url != nil {
-                adminWebView.reload()
+                adminWebView.reloadFromOrigin()
             } else if let u = URL(string: adminURL) {
-                adminWebView.load(URLRequest(url: u))
+                adminWebView.load(URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData))
             }
         } else {
             if let wv = activeMuseWebView {
                 wv.reload()
             }
-            sidebarWebView.evaluateJavaScript("if(window.__museWorkspace){window.__museWorkspace.refresh();}", completionHandler: nil)
+            if sidebarWebView.url != nil {
+                sidebarWebView.reloadFromOrigin()
+            }
         }
     }
 

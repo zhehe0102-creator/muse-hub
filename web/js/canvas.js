@@ -1615,19 +1615,23 @@ const Canvas = {
     const pieces = [];
 
     const getAnchor = (id, side) => {
-      const el = elMap.get(id);
-      if (el) {
-        const x = side === 'out' ? (el.offsetLeft + el.offsetWidth) : el.offsetLeft;
-        const y = el.offsetTop + Math.round(el.offsetHeight / 2);
-        return { x, y };
-      }
       const n = nodeMap.get(id);
-      if (!n) return null;
-      const z = this.viewport.zoom;
-      const sw = Math.round((n.w || this.DEFAULT_W) * z);
-      const sx = Math.round(n.x * z + this.viewport.x);
-      const sy = Math.round(n.y * z + this.viewport.y);
-      return { x: side === 'out' ? sx + sw : sx, y: sy + 130 };
+      const el = elMap.get(id);
+      if (n) {
+        const z = this.viewport.zoom;
+        const sx = n.x * z + this.viewport.x;
+        const sy = n.y * z + this.viewport.y;
+        const sw = el ? el.offsetWidth : Math.max(96, Math.round((n.w || this.DEFAULT_W) * z));
+        const sh = el ? el.offsetHeight : 260;
+        return { x: side === 'out' ? (sx + sw) : sx, y: sy + sh / 2 };
+      }
+      if (el) {
+        const r = el.getBoundingClientRect();
+        const sx = r.left - vpRect.left;
+        const sy = r.top - vpRect.top;
+        return { x: side === 'out' ? (sx + r.width) : sx, y: sy + r.height / 2 };
+      }
+      return null;
     };
 
     const validKinds = new Set(['edit', 'i2v', 'extend', 'v2v', 'frame', 'merge', 'link']);

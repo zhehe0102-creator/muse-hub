@@ -90,7 +90,11 @@ class MainActivity : AppCompatActivity() {
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
-        settings.userAgentString = settings.userAgentString + " MuseHubAndroidTablet/1.0"
+        // 交由无限画布接管双指捏合矢量缩放，防止 Android WebView 整页缩放模糊
+        settings.setSupportZoom(false)
+        settings.builtInZoomControls = false
+        settings.displayZoomControls = false
+        settings.userAgentString = settings.userAgentString + " MuseHubAndroidTablet/2.5"
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -183,8 +187,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(48, 32, 48, 16)
         }
         val input = EditText(this).apply {
-            hint = "http://192.168.1.100:8765/admin"
-            setText(prefs.getString("server_url", "http://192.168.1.100:8765/admin"))
+            hint = "http://192.168.31.9:18620/admin"
+            setText(prefs.getString("server_url", "http://192.168.31.9:18620/admin"))
             setSingleLine(true)
         }
         val keepSw = Switch(this).apply {

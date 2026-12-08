@@ -25,7 +25,7 @@ CONFIG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "MuseHub"
 WINDOW_STATE_FILE = CONFIG_DIR / "window_state.json"
 
 DEFAULT_HOST = os.environ.get("MUSE_HOST", "127.0.0.1")
-DEFAULT_PORT = int(os.environ.get("MUSE_PORT", "8765"))
+DEFAULT_PORT = int(os.environ.get("MUSE_PORT", "18620"))
 REMOTE_URL = os.environ.get("MUSE_REMOTE_URL", "").strip()
 
 
