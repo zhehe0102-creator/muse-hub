@@ -132,15 +132,141 @@ const Canvas = {
       handle.addEventListener('dblclick', () => this.togglePromptExpand());
     }
 
-    // 滚轮以鼠标为中心缩放（100% Retina 物理像素投影，绝不糊）
+    // 触控板 / 鼠标滚轮统一丝滑引擎（支持 Mac 触控板 & iPad 妙控键盘触控板 120Hz 双指平移 + 无级捏合缩放）
+    this._trackpadLatchUntil = 0;
+    this._wheelSaveTimer = null;
+    this._minimapTimer = null;
+    this._gesturePinch = null;
+    this._lastPointerScreen = { x: 0, y: 0 };
+
+    const canInnerScroll = (target, dx, dy) => {
+      let el = target && target.nodeType === 1 ? target : null;
+      while (el && el !== vp && el !== document.body) {
+        const st = window.getComputedStyle(el);
+        const oy = st.overflowY;
+        const ox = st.overflowX;
+        const scrollableY = (oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 2;
+        const scrollableX = (ox === 'auto' || ox === 'scroll') && el.scrollWidth > el.clientWidth + 2;
+        if (scrollableY && Math.abs(dy) >= Math.abs(dx)) {
+          if ((dy < 0 && el.scrollTop > 0) || (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1)) {
+            return true;
+          }
+        }
+        if (scrollableX && Math.abs(dx) > Math.abs(dy)) {
+          if ((dx < 0 && el.scrollLeft > 0) || (dx > 0 && el.scrollLeft + el.clientWidth < el.scrollWidth - 1)) {
+            return true;
+          }
+        }
+        el = el.parentElement;
+      }
+      return false;
+    };
+
+    const scheduleWheelSave = () => {
+      clearTimeout(this._wheelSaveTimer);
+      this._wheelSaveTimer = setTimeout(() => this.scheduleSave(), 260);
+    };
+
+    vp.addEventListener('pointermove', (e) => {
+      this._lastPointerScreen.x = e.clientX;
+      this._lastPointerScreen.y = e.clientY;
+    }, { passive: true });
+
     vp.addEventListener('wheel', (e) => {
+      // 允许节点内部长提示词/回复框正常滚动，不抢走内部滚动
+      if (!e.ctrlKey && !e.metaKey && canInnerScroll(e.target, e.deltaX, e.deltaY)) {
+        return;
+      }
       e.preventDefault();
       this.hideContextMenu();
+
       const rect = vp.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? 1.09 : 0.92;
-      this.zoomAt(this.viewport.zoom * factor, mx, my);
+      const mode = (typeof Platform !== 'undefined' && Platform.inputMode) ? Platform.inputMode : 'auto';
+
+      // 规范化不同设备/浏览器的 delta 像素量
+      let dx = e.deltaX;
+      let dy = e.deltaY;
+      if (e.deltaMode === 1) { dx *= 16; dy *= 16; }
+      else if (e.deltaMode === 2) { dx *= rect.width; dy *= rect.height; }
+
+      // 1) 双指捏合缩放（Mac/iPad/Windows 触控板捏合会带 ctrlKey=true）或 ⌘+双指滑动缩放
+      if (e.ctrlKey || e.metaKey) {
+        const clampedDy = Math.max(-60, Math.min(60, dy));
+        const scale = Math.exp(-clampedDy * 0.011);
+        this.zoomAt(this.viewport.zoom * scale, mx, my, true);
+        scheduleWheelSave();
+        return;
+      }
+
+      // 2) 判断走「触控板 2D 丝滑平移」还是「传统鼠标滚轮缩放」
+      const now = performance.now();
+      let useTrackpadPan = false;
+      if (mode === 'trackpad') {
+        useTrackpadPan = true;
+      } else if (mode === 'mouse') {
+        useTrackpadPan = false;
+      } else {
+        // auto 模式：智能区分触控板（细粒度/含横向分量/非 120 整倍步进）与机械滚轮鼠标
+        const isApple = typeof Platform !== 'undefined' && (Platform.info.platform === 'macos' || Platform.info.platform === 'ipados');
+        const hasHoriz = Math.abs(dx) > 0.5;
+        const isFinePixel = e.deltaMode === 0 && (Math.abs(dy) < 42 || !Number.isInteger(dy) || Math.abs(dy % 120) > 0.1);
+        if (hasHoriz || (isApple && isFinePixel) || now < this._trackpadLatchUntil) {
+          useTrackpadPan = true;
+          this._trackpadLatchUntil = now + 380;
+        }
+      }
+
+      if (useTrackpadPan) {
+        // 触控板双指任意方向 120Hz 丝滑 2D 平移（直接保留浮点精度，零卡顿）
+        this.viewport.x -= dx;
+        this.viewport.y -= dy;
+        this._scheduleViewportFrame();
+        scheduleWheelSave();
+        return;
+      }
+
+      // 3) 键鼠模式：Shift+滚轮横移；普通滚轮无级平滑比例缩放
+      if (e.shiftKey) {
+        this.viewport.x -= (dx || dy);
+        this._scheduleViewportFrame();
+        scheduleWheelSave();
+        return;
+      }
+      const clampedDy = Math.max(-180, Math.min(180, dy));
+      const scale = Math.exp(-clampedDy * 0.0018);
+      this.zoomAt(this.viewport.zoom * scale, mx, my, true);
+      scheduleWheelSave();
+    }, { passive: false });
+
+    // Apple Safari / macOS WKWebView / iPadOS WKWebView 原生触控板双指捏合手势（无级平滑跟手）
+    vp.addEventListener('gesturestart', (e) => {
+      e.preventDefault();
+      this.hideContextMenu();
+      const rect = vp.getBoundingClientRect();
+      const cx = (typeof e.clientX === 'number' && e.clientX > 0) ? e.clientX : this._lastPointerScreen.x;
+      const cy = (typeof e.clientY === 'number' && e.clientY > 0) ? e.clientY : this._lastPointerScreen.y;
+      this._gesturePinch = {
+        startZoom: this.viewport.zoom,
+        mx: cx ? (cx - rect.left) : rect.width / 2,
+        my: cy ? (cy - rect.top) : rect.height / 2,
+      };
+    }, { passive: false });
+
+    vp.addEventListener('gesturechange', (e) => {
+      e.preventDefault();
+      if (!this._gesturePinch) return;
+      const rect = vp.getBoundingClientRect();
+      const mx = (typeof e.clientX === 'number' && e.clientX > 0) ? (e.clientX - rect.left) : this._gesturePinch.mx;
+      const my = (typeof e.clientY === 'number' && e.clientY > 0) ? (e.clientY - rect.top) : this._gesturePinch.my;
+      this.zoomAt(this._gesturePinch.startZoom * (e.scale || 1), mx, my, true);
+    }, { passive: false });
+
+    vp.addEventListener('gestureend', (e) => {
+      e.preventDefault();
+      this._gesturePinch = null;
+      scheduleWheelSave();
     }, { passive: false });
 
     // 画布触控多指状态（iPad / 安卓平板双指捏合缩放 + 双指平移 + 长按右键菜单）
@@ -982,11 +1108,11 @@ const Canvas = {
   applyNodeGeometry(el, node) {
     const z = this.viewport.zoom;
     const wBase = node.w || (node.kind === 'note' ? this.NOTE_W : this.DEFAULT_W);
-    const sx = Math.round(node.x * z + this.viewport.x);
-    const sy = Math.round(node.y * z + this.viewport.y);
+    const sx = node.x * z + this.viewport.x;
+    const sy = node.y * z + this.viewport.y;
     const sw = Math.max(96, Math.round(wBase * z));
-    el.style.left = `${sx}px`;
-    el.style.top = `${sy}px`;
+    // GPU 硬件加速 translate3d（零回流，Mac / iPad Pro 120Hz 触控板丝滑平移缩放）
+    el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
     el.style.width = `${sw}px`;
     el.classList.toggle('is-compact', z < 0.65);
   },
@@ -996,17 +1122,27 @@ const Canvas = {
     this._rafPending = true;
     requestAnimationFrame(() => {
       this._rafPending = false;
-      this.applyViewport();
+      this.applyViewport(true);
     });
   },
 
-  applyViewport() {
+  _scheduleMiniMap() {
+    const mm = $('cvMiniMap');
+    if (!mm || mm.hidden) return;
+    if (this._minimapTimer) return;
+    this._minimapTimer = setTimeout(() => {
+      this._minimapTimer = null;
+      this.renderMiniMap();
+    }, 80);
+  },
+
+  applyViewport(throttleMiniMap = false) {
     const page = $('page-canvas');
     const z = this.viewport.zoom;
     if (page) {
       const step = Math.max(14, Math.round(24 * z));
       page.style.backgroundSize = `${step}px ${step}px`;
-      page.style.backgroundPosition = `${Math.round(this.viewport.x)}px ${Math.round(this.viewport.y)}px`;
+      page.style.backgroundPosition = `${this.viewport.x.toFixed(1)}px ${this.viewport.y.toFixed(1)}px`;
     }
     if ($('cvZoomTxt')) $('cvZoomTxt').textContent = `${Math.round(z * 100)}%`;
 
@@ -1016,17 +1152,18 @@ const Canvas = {
       if (n) this.applyNodeGeometry(el, n);
     });
     this.renderEdges();
-    this.renderMiniMap();
+    if (throttleMiniMap) this._scheduleMiniMap();
+    else this.renderMiniMap();
   },
 
-  zoomAt(nextZoom, mx, my) {
+  zoomAt(nextZoom, mx, my, deferSave = false) {
     const clamped = Math.max(0.35, Math.min(2.0, nextZoom));
     const ratio = clamped / this.viewport.zoom;
-    this.viewport.x = Math.round(mx - (mx - this.viewport.x) * ratio);
-    this.viewport.y = Math.round(my - (my - this.viewport.y) * ratio);
+    this.viewport.x = mx - (mx - this.viewport.x) * ratio;
+    this.viewport.y = my - (my - this.viewport.y) * ratio;
     this.viewport.zoom = clamped;
     this._scheduleViewportFrame();
-    this.scheduleSave();
+    if (!deferSave) this.scheduleSave();
   },
 
   zoomStep(delta) {

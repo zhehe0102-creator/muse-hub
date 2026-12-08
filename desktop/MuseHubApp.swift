@@ -421,6 +421,8 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         webView = WKWebView(frame: rect, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        webView.allowsMagnification = false
+        webView.allowsBackForwardNavigationGestures = false
         webView.autoresizingMask = [.width, .height]
         webView.setValue(false, forKey: "drawsBackground")
         webView.isHidden = (activeAppMode != "admin")

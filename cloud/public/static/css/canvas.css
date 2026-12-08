@@ -29,6 +29,7 @@
   overflow: hidden;
   cursor: grab;
   touch-action: none;
+  overscroll-behavior: none;
 }
 .cv-viewport.is-panning { cursor: grabbing; }
 .cv-viewport.is-drop-over::after {
@@ -347,6 +348,9 @@
 /* ========== Retina 高清画布节点卡片 ========== */
 .cv-node {
   position: absolute;
+  left: 0;
+  top: 0;
+  will-change: transform;
   pointer-events: auto;
   border-radius: 14px;
   background: #ffffff;

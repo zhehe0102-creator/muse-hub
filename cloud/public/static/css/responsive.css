@@ -16,9 +16,24 @@ html[data-platform="windows"] ::-webkit-scrollbar {
   height: 8px;
 }
 
-/* ===== 2. 触控设备（iPad / 安卓平板 / 触摸屏）人机热区与交互优化 ===== */
-html[data-touch="1"] .cv-tool-btn {
+/* ===== 2. 触控设备 / 纯触屏模式人机热区，与触控板模式防手势回退优化 ===== */
+html[data-input-mode="trackpad"] #page-canvas,
+html[data-input-mode="auto"] #page-canvas {
+  overscroll-behavior: none;
+}
+html[data-input-mode="touch"] .cv-tool-btn,
+html[data-touch="1"]:not([data-input-mode="trackpad"]):not([data-input-mode="mouse"]) .cv-tool-btn {
   min-height: 32px;
+}
+html[data-input-mode="touch"] .cv-node.is-selected .cv-resize-br,
+html[data-input-mode="touch"] .cv-node.is-selected .cv-node-actions {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+.cv-tool-btn.is-active-mode {
+  background: rgba(37, 99, 235, 0.14);
+  color: #2563eb;
+  border-color: rgba(37, 99, 235, 0.28);
 }
 html[data-touch="1"] .cv-zoom-dock {
   width: 44px;
@@ -334,7 +349,53 @@ html[data-device="android-tablet"] .ps-input {
   }
 }
 
-/* ===== 9. 设置页「多端软件形态」展示卡片 ===== */
+/* ===== 9. 设置页「多端软件形态与交互模型」展示卡片 ===== */
+.mt-mode-bar {
+  padding: 11px 13px;
+  border-radius: var(--radius-md, 12px);
+  background: rgba(37, 99, 235, 0.06);
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.mt-mode-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.mt-mode-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mt-mode-pill {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card, #fff);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.mt-mode-pill:hover {
+  border-color: var(--primary, #2563eb);
+  color: var(--primary, #2563eb);
+}
+.mt-mode-pill.on {
+  background: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.25);
+}
+.mt-mode-tip {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
 .mt-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));

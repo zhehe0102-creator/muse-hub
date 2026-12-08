@@ -15,9 +15,9 @@
 <link rel="stylesheet" href="/static/css/layout.css?v=22">
 <link rel="stylesheet" href="/static/css/components.css?v=22">
 <link rel="stylesheet" href="/static/css/pages.css?v=22">
-<link rel="stylesheet" href="/static/css/canvas.css?v=22">
-<link rel="stylesheet" href="/static/css/prompt_studio.css?v=22">
-<link rel="stylesheet" href="/static/css/responsive.css?v=22">
+<link rel="stylesheet" href="/static/css/canvas.css?v=24">
+<link rel="stylesheet" href="/static/css/prompt_studio.css?v=24">
+<link rel="stylesheet" href="/static/css/responsive.css?v=24">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 </head>
 <body>
@@ -1074,6 +1074,7 @@
       <!-- 左侧居中竖向视图缩放与快捷控制浮条（彻底杜绝与底部创作台和顶栏重叠） -->
       <div class="cv-zoom-dock" id="cvZoomDock">
         <button type="button" class="cv-tool-btn icon-only" onclick="typeof CommandPalette!=='undefined'&&CommandPalette.open()" title="打开全局快捷命令面板 (⌘K)">⌘K</button>
+        <button type="button" class="cv-tool-btn icon-only" id="cvInputModeBtn" onclick="typeof Platform!=='undefined'&&Platform.cycleInputMode()" title="切换交互模型：触控板 / 键鼠 / 触屏 / 自动感知">⚡</button>
         <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.toggleMiniMap()" title="切换右上角缩略小地图">🗺</button>
         <span class="cv-tool-sep"></span>
         <button type="button" class="cv-tool-btn icon-only" onclick="Canvas.zoomStep(0.15)" title="放大画布">＋</button>
@@ -1437,14 +1438,14 @@
 <div class="cv-ctx-menu" id="cvCtxMenu" hidden></div>
 
 <script defer src="/static/js/core.js?v=22"></script>
-<script defer src="/static/js/platform.js?v=22"></script>
+<script defer src="/static/js/platform.js?v=24"></script>
 <script defer src="/static/js/dashboard.js?v=22"></script>
 <script defer src="/static/js/accounts.js?v=22"></script>
 <script defer src="/static/js/accounts_ops.js?v=22"></script>
 <script defer src="/static/js/import.js?v=22"></script>
 <script defer src="/static/js/tasks.js?v=22"></script>
 <script defer src="/static/js/media.js?v=22"></script>
-<script defer src="/static/js/canvas.js?v=22"></script>
+<script defer src="/static/js/canvas.js?v=24"></script>
 <script defer src="/static/js/canvas_actions.js?v=22"></script>
 <script defer src="/static/js/canvas_studio.js?v=22"></script>
 <script defer src="/static/js/canvas_batch.js?v=23"></script>

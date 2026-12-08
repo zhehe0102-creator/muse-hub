@@ -10,6 +10,15 @@
    ============================================ */
 
 const Platform = {
+  INPUT_MODE_KEY: 'muse_input_mode_v1',
+  INPUT_MODES: [
+    { id: 'auto', icon: '⚡', label: '自动感知', tip: '自动识别触控板双指平移/捏合、鼠标滚轮缩放与触屏手势' },
+    { id: 'trackpad', icon: '🎛', label: '触控板模式', tip: 'Mac 触控板 & iPad 妙控键盘专属：双指任意平移 · 双指捏合/⌘+滑平滑缩放' },
+    { id: 'mouse', icon: '🖱', label: '键鼠模式', tip: '传统鼠标：滚轮平滑缩放 · 左/中键拖拽平移 · Shift+滚轮横移' },
+    { id: 'touch', icon: '🖐', label: '纯触屏模式', tip: '平板手指触控：增大点击热区 · 单指平移 · 双指捏合缩放 · 长按右键' },
+  ],
+  inputMode: 'auto',
+
   info: {
     platform: 'macos',
     device: 'desktop',
@@ -19,6 +28,53 @@ const Platform = {
     shell: 'browser',
     width: 0,
     height: 0,
+  },
+
+  loadInputMode() {
+    try {
+      const saved = localStorage.getItem(this.INPUT_MODE_KEY);
+      if (saved && this.INPUT_MODES.some(m => m.id === saved)) {
+        this.inputMode = saved;
+        return saved;
+      }
+    } catch (_) {}
+    // Mac 与 iPad 默认自动感知（已内置触控板双指平移+捏合识别），也可一键锁定「触控板模式」
+    this.inputMode = 'auto';
+    return this.inputMode;
+  },
+
+  getEffectiveInputMode() {
+    if (this.inputMode !== 'auto') return this.inputMode;
+    return 'auto';
+  },
+
+  setInputMode(mode, notify = true) {
+    const meta = this.INPUT_MODES.find(m => m.id === mode) || this.INPUT_MODES[0];
+    this.inputMode = meta.id;
+    try { localStorage.setItem(this.INPUT_MODE_KEY, meta.id); } catch (_) {}
+    document.documentElement.dataset.inputMode = meta.id;
+    this.syncInputModeUI();
+    this.renderSettingsCard();
+    if (notify && typeof toast === 'function') {
+      toast(`${meta.icon} 已切换为「${meta.label}」：${meta.tip}`, 'ok');
+    }
+  },
+
+  cycleInputMode() {
+    const order = ['trackpad', 'mouse', 'touch', 'auto'];
+    const idx = order.indexOf(this.inputMode);
+    const next = order[(idx + 1) % order.length];
+    this.setInputMode(next, true);
+  },
+
+  syncInputModeUI() {
+    const meta = this.INPUT_MODES.find(m => m.id === this.inputMode) || this.INPUT_MODES[0];
+    const btn = document.getElementById('cvInputModeBtn');
+    if (btn) {
+      btn.textContent = meta.icon;
+      btn.title = `当前交互模型：${meta.label}（点击切换：触控板 / 键鼠 / 触屏 / 自动）\n${meta.tip}`;
+      btn.classList.toggle('is-active-mode', this.inputMode === 'trackpad');
+    }
   },
 
   detect() {
@@ -74,9 +130,11 @@ const Platform = {
     root.dataset.touch = isTouch ? '1' : '0';
     root.dataset.standalone = isStandalone ? '1' : '0';
     root.dataset.shell = shell;
+    root.dataset.inputMode = this.inputMode;
 
     // 原生平板壳或非桌面壳在顶栏隐藏“macOS 专属工作台切换”仅在确实不支持时调整提示
     this._syncPlatformLabels();
+    this.syncInputModeUI();
     this.renderSettingsCard();
     return this.info;
   },
@@ -193,9 +251,19 @@ const Platform = {
       },
     ];
 
+    const curModeMeta = this.INPUT_MODES.find(m => m.id === this.inputMode) || this.INPUT_MODES[0];
     box.innerHTML = `
-      <div class="hint" style="margin-bottom:8px">
-        当前运行终端：<b>${esc(curLabel)}</b> · 模式：<b>${d.isStandalone ? '独立应用窗口' : '浏览器模式'}</b> · 触控增强：<b>${d.isTouch ? '已开启' : '键鼠模式'}</b>
+      <div class="hint" style="margin-bottom:10px">
+        当前运行终端：<b>${esc(curLabel)}</b> · 模式：<b>${d.isStandalone ? '独立应用窗口' : '浏览器模式'}</b> · 交互模型：<b>${curModeMeta.icon} ${esc(curModeMeta.label)}</b>
+      </div>
+      <div class="mt-mode-bar">
+        <span class="mt-mode-title">🎛 交互控制模型（Mac & iPad 妙控键盘推荐使用「触控板模式」）：</span>
+        <div class="mt-mode-pills">
+          ${this.INPUT_MODES.map(m => `
+            <button type="button" class="mt-mode-pill${m.id === this.inputMode ? ' on' : ''}" onclick="Platform.setInputMode('${m.id}', true)" title="${esc(m.tip)}">${m.icon} ${esc(m.label)}</button>
+          `).join('')}
+        </div>
+        <div class="mt-mode-tip">${esc(curModeMeta.tip)}</div>
       </div>
       <div class="mt-grid">
         ${cards.map(c => `
@@ -212,6 +280,7 @@ const Platform = {
   },
 
   init() {
+    this.loadInputMode();
     this.detect();
     this._bindViewportAndOrientation();
     this._registerServiceWorker();
