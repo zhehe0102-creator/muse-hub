@@ -4,6 +4,26 @@
 
 ---
 
+## [v2.6.0] - 2026-12-08
+
+### 🛡 全栈审查 P0 缺陷清零与安全加固
+- **前端核心修复**：修复 `accounts_ops.js` 与 `prompt_studio_tools.js` 末尾语法错误；修复工作台 `workspace.js` 退出二次确认弹窗参数不匹配导致的按钮失效；修复离开画布时 `canvas_batch.js` / `canvas_studio.js` 串行轮询未退出与切板竞态问题。
+- **同对话连拍与后端调度修复**：修复 `engine.py` `_current_thread_url()` 误读 `self._page.url` 恒为空与 `/thread/new` 污染；修复 `app.py` `preferred_account_id` 被 `rotate=True` 覆盖、硬指定 `account_id` 失败重试误切他号、`safe_chat_stream` 队列满丢 `done` 死锁；调整 `routers/accounts_admin.py` 路由顺序使 `/admin/accounts/batch/auto-login` 生效；修复 `routers/media_canvas.py` 视频任务重试缺少 `request` 崩溃；修复 `cdp.py` 断连后死循环空转。
+- **安全与限流加固**：补齐 `POST /v1/images/edits` 子 Key 禁指定账号校验；加固 `_client_ip()` 取 XFF 最右侧非受信跳并禁止转发头绕过回环限流；Cloudflare Functions 补齐 `fetch-otp` / `sync/remote` SSRF 内网拦截、超时控制与全局 JSON 异常兜底。
+
+### 🎬 音轨保留、资源回收与全端交互优化
+- **离线合片保留原声**：修复 `media_continuity.py` 在 Linux/ffmpeg 环境下 `concat=v=1:a=0` 丢弃原声音轨的问题，升级为自动探测音轨、无声片段补 `anullsrc`、与 BGM `amix` 混音及统一分辨率/SAR；`extract_video_keyframes` 升级为原子落盘并加上 `-protocol_whitelist file`。
+- **连接池与脚本加固**：`desktop_workspace.py` 新增空闲代理中转 TTL 自动回收及删号/退登即时关闭；`proxy.py` 隧道空闲超时提至 600s 且建立后绝不向 TLS 流写入 502；`deploy-all.sh` 补齐 `admin.html`/`extension`/`tools` 同步；`start.sh` 停止进程前核验确为 `uvicorn app:app`。
+- **交互与样式精修**：消除 Safari/WKWebView 触控板双指捏合双重缩放；移除 `canvas.css` 820px 冲突断点恢复 iPad 11 寸与安卓平板键盘避让；修复 `workspace.css` 暗色模式可读性与触屏操作条可见性；移除 `workspace.html` 多余闭合标签。
+
+### 📱 四大原生客户端全面升级
+- **iPad 11 英寸原生端（`clients/ipad/`）**：接入 `Network` 框架实现 iOS 17+ 独立沙盒代理绑定与不可达代理 Fail-Closed 防直连；补齐 `WKDownloadDelegate` + `blob:` 下载桥接调起原生分享/保存菜单；增加 4 活页 LRU 内存上限、崩溃自动重载、30s 心跳互斥与 `expires` Cookie 同步修复；将键盘安全区避让与横竖屏物理判定分离，彻底解决键盘遮挡输入框与抖动问题。
+- **macOS 原生端（`desktop/`）**：修复 3 处 `Process` 启动失败崩溃、退出前等待释放后端中转端口、修复 OAuth 弹窗 `NotificationCenter` 监听泄漏、采用系统自适应背景色适配深色模式。
+- **Windows 原生端（`clients/windows/`）**：修复 `/health`→`/healthz` 探针错误、PyInstaller 打包态改为内嵌守护线程运行 uvicorn 彻底消除 Fork Bomb、补齐完整打包依赖清单与进程树清理。
+- **Android 平板原生端（`clients/android-tablet/`）**：补齐 `gradle.properties`、断网原生兜底界面（重试/修改服务器地址）、WebView 生命周期管理与 `MediaStore.Downloads` Blob 导出保存。
+
+---
+
 ## [v2.5.0] - 2026-12-07
 
 ### ✨ 核心新功能

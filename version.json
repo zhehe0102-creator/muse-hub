@@ -1,17 +1,17 @@
 {
-  "version": "2.5.0",
-  "updated_at": "2026-12-07",
+  "version": "2.6.0",
+  "updated_at": "2026-12-08",
   "repo": "https://github.com/zhehe0102-creator/muse-hub",
   "highlights": [
-    "全新「全自动同对话制片台」：交上任意场景或专业长脚本 → AI 智能剥离全局画幅/胶片/角色硬锁并拆出连贯镜头 → 默认锁定同一 Muse 对话线程 + 尾帧顺延连拍（单号满额自动切健康号接力、遇 Muse 反问自动确认续接）→ 拍完自动去接缝合成完整长片，并支持随时输入新场景顺延继续拍并重合成。",
-    "Muse 一致性与 AI 导演深度升级：输出上限放宽至 64K / 上下文 50 轮 / 目标字数最高 12000 字 / 新增史诗全案档与 9 项专业增强开关；支持「📌 全局固定参数」持久化、画布「📌 视觉锚点锁图」、「🧲 防崩锁」、「🎯 首尾帧过渡」、提交前零延迟防雷体检、「📽 一键拉片拆镜」与最高 50 段可视化合片时间轴（含 #标号自命名排序、单镜裁剪秒数、BGM 混音与淡入淡出）。",
-    "全终端软件形态与 11 英寸 iPad 横竖双屏精配：新增 Windows 原生客户端（Edge WebView2 + 系统托盘 + 一键打包 MuseHub.exe）、iPadOS 原生 SwiftUI 客户端（专配 11 英寸横屏 1194×834 & 竖屏 834×1194）、Android 平板 Kotlin 客户端与独立 PWA 外壳（Service Worker）；画布支持双指捏合缩放/平移、长按唤出右键菜单、软键盘自动避让，彻底根治悬浮栏重叠。",
-    "零回归模块化架构重构：将后端按领域拆分为 routers/（5 大路由模块）、schemas.py 与 prompt_builders.py；前端按职责拆分为 canvas_actions / canvas_studio / canvas_batch / prompt_studio_tools / accounts_ops / platform，配套 ARCHITECTURE.md 与 GitHub Actions 自动化 CI。"
+    "全栈深度审查与 P0/P1 健壮性加固：修复 accounts_ops.js 与 prompt_studio_tools.js 语法错误、工作台退出确认弹窗失效、同对话连拍线程 URL 获取与 preferred_account_id 轮转覆盖、/admin/accounts/batch/auto-login 路由遮蔽、视频重试 500 崩溃、CDP 断连空转与 safe_chat_stream 队列满死锁。",
+    "全端防泄密与代理安全强化：iPadOS 17+ 隔离沙盒绑定独立 proxyConfigurations（对不可达回环/旧系统 Fail-Closed 拦截直连）、/v1/images/edits 补齐子 Key 越权校验、_client_ip 封堵 X-Real-IP 伪造绕过限流、Cloudflare Functions 补齐 SSRF 内网拦截与超时保护。",
+    "离线合片保留原声音轨 + 4 端原生客户端全面升级：修复 Linux/ffmpeg 高级合片静音丢原声问题（自动保原声 + 无声片段补静音轨 + BGM 混音 + 分辨率统一）；iPad 11 英寸版新增 WKDownloadDelegate/Blob 原生导出、LRU 内存上限、Cookie 同步字段修复与键盘无遮挡避让；macOS 消除 Process 崩溃与 OAuth 弹窗监听泄漏；Windows 修复 PyInstaller Fork Bomb 与 /healthz 探针；Android 平板补齐断网设置兜底与 Blob 保存。",
+    "120Hz 触控板 / 键鼠 / 触屏三模型交互精修：消除 Safari/WKWebView 双重捏合放大、统一 SVG 委托点击、修复工作台暗色模式与 820px 断点冲突，并同步全量 CI 自动化校验。"
   ],
   "highlights_en": [
-    "Full-Auto Same-Thread Video Production Studio: paste any scene idea or full screenplay, auto-separate global camera/film/character rules from shootable shots via AI, shoot sequentially inside the exact same Muse conversation with optional last-frame chaining (plus automatic account failover & auto-confirm on Muse prompts), auto-concat seamlessly at the end, and extend effortlessly with follow-up scenes.",
-    "Muse Consistency & AI Director Pro: expanded up to 64K output tokens, 50-turn context, 12,000-char targets, global parameter pinning, pinned visual anchor frames, anti-drift lock, start/end frame transitions, pre-flight prompt linting, 4-frame video breakdown, and a 50-clip visual timeline merger with custom shot labels, per-clip trimming, and BGM mixing.",
-    "Multi-Terminal Native Clients & 11-inch iPad Portrait/Landscape Adaptation: added Windows (Edge WebView2 + tray + PyInstaller build), iPadOS 11-inch native SwiftUI app (1194×834 & 834×1194), Android Tablet Kotlin WebView app, standalone PWA Service Worker, two-finger pinch-zoom/pan, long-press context menu, virtual keyboard avoidance, and zero-overlap floating toolbars.",
-    "Zero-Regression Modular Refactoring: split monolith backend into routers/, schemas.py, and prompt_builders.py; modularized frontend studio & platform scripts with ARCHITECTURE.md, CHANGELOG.md, and GitHub Actions CI."
+    "Full-Stack Hardening & P0/P1 Fixes: fixed syntax errors in accounts_ops.js and prompt_studio_tools.js, workspace logout confirmation modals, same-thread URL extraction & preferred_account_id scheduling, /batch/auto-login route shadowing, video retry crash, CDP disconnect spin, and safe_chat_stream queue deadlock.",
+    "Security & Fail-Closed Proxy Enforcement: added iOS 17+ WKWebsiteDataStore proxyConfigurations with fail-closed protection on iPad, enforced subkey restrictions on /v1/images/edits, hardened _client_ip against spoofed forwarded loopback headers, and added SSRF/timeout guards to Cloudflare Functions.",
+    "Audio-Preserving Video Concat & 4-Platform Native Client Upgrade: preserved original audio streams in ffmpeg concat with silent-clip fallback and BGM mixing; upgraded iPad 11-inch (native downloads/share sheet, LRU cap, fixed cookie expiry sync, non-covering keyboard layout), macOS (safe Process launch, OAuth observer cleanup), Windows (eliminated PyInstaller fork bomb, fixed /healthz), and Android Tablet (error overlay, MediaStore blob export).",
+    "120Hz Trackpad/Mouse/Touch Refinement & CI Governance: fixed double-pinch zoom on Safari/WKWebView, dark-mode contrast in workspace, 820px breakpoint conflict, and expanded GitHub Actions CI + regression tests."
   ]
 }

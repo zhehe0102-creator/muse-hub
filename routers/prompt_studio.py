@@ -215,13 +215,32 @@ async def admin_canvas_parse_script(payload: dict = Body(default={}), _=Depends(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"AI 智能拆镜失败: {_safe_llm_err(exc)}") from exc
 
-    m = re.search(r"\{[\s\S]*\}", raw_out or "")
-    if not m:
+    obj = None
+    raw_txt = (raw_out or "").strip()
+    decoder = json.JSONDecoder()
+    # 优先尝试 markdown ```json 代码块，再逐个 '{' 做 raw_decode 防止前后说明文本中带花括号导致解析失败
+    candidates: list[str] = []
+    for fm in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", raw_txt, re.I):
+        candidates.append(fm.group(1).strip())
+    candidates.append(raw_txt)
+    for cand in candidates:
+        idx = 0
+        while True:
+            pos = cand.find("{", idx)
+            if pos < 0:
+                break
+            try:
+                parsed, _ = decoder.raw_decode(cand, pos)
+                if isinstance(parsed, dict) and isinstance(parsed.get("shots"), list):
+                    obj = parsed
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            idx = pos + 1
+        if obj is not None:
+            break
+    if obj is None:
         raise HTTPException(502, "AI 未返回有效 JSON 分镜结构，请重试或切换模型")
-    try:
-        obj = json.loads(m.group(0))
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"解析 AI 返回的分镜 JSON 失败: {exc}") from exc
 
     raw_shots = obj.get("shots") if isinstance(obj, dict) else None
     if not isinstance(raw_shots, list) or not raw_shots:
@@ -1038,6 +1057,7 @@ async def admin_task_reply_continue(task_id: str, payload: dict = Body(default={
                     ver_num = ver.get("version", ver_num)
                 except Exception:  # noqa: BLE001
                     pass
+            muse_th_url = str(res.get("muse_thread_url") or use_thread_url or "")
             result_obj = {
                 "url": u,
                 "filename": res["filename"],
@@ -1048,6 +1068,7 @@ async def admin_task_reply_continue(task_id: str, payload: dict = Body(default={
                 "version": ver_num,
                 "merged_filename": merged_filename,
                 "merged_url": merged_url,
+                "muse_thread_url": muse_th_url,
             }
             if merged_duration > 0:
                 result_obj["merged_duration"] = merged_duration
@@ -1056,6 +1077,7 @@ async def admin_task_reply_continue(task_id: str, payload: dict = Body(default={
                 progress=100,
                 account=acc_id,
                 needs_input=False,
+                muse_thread_url=muse_th_url,
                 url=u,
                 result=result_obj,
                 **fin,
@@ -1100,6 +1122,7 @@ __all__ = [
     "_safe_llm_err",
     "_trigger_bg_compact",
     "admin_canvas_enhance_prompt",
+    "admin_canvas_parse_script",
     "admin_llm_create_provider",
     "admin_llm_delete_provider",
     "admin_llm_fetch_models",

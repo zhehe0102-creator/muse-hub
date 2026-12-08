@@ -327,7 +327,11 @@ async def images_generations(req: ImageRequest, request: Request, _=Depends(core
         res, acc_id = await asyncio.to_thread(
             core._run_generation, prompt, "image", timeout,
             reference_images=ref_images,
-            preferred_account_id=pctx.get("account_id") or None)
+            account_id=(req.account_id or None),
+            preferred_account_id=(req.account_id or pctx.get("account_id") or None),
+            continue_thread_url=(req.muse_thread_url or None),
+            enforce_api_policy=(not bool(req.account_id)),
+        )
     except MuseAuthError as exc:
         core._record_api_call("/v1/images/generations", req.model or "muse-image", False,
                          time.monotonic() - t0, prompt_preview=req.prompt, error=str(exc))
@@ -354,13 +358,16 @@ async def images_generations(req: ImageRequest, request: Request, _=Depends(core
             account_id=acc_id or "",
         )
         ver_num = ver["version"]
+        muse_th_url = str(res.get("muse_thread_url") or req.muse_thread_url or "")
         core.store.update_task(
             tid, status="completed", progress=100, account=acc_id,
             thread_id=thread_id, parent_task_id=pctx.get("parent_task_id") or "",
+            muse_thread_url=muse_th_url,
             version=ver_num, elapsed=elapsed, size=req.size,
             response_format=req.response_format, api_prompt=prompt, url=u,
             result={**{k: res[k] for k in ("filename", "size", "kind")},
-                    "url": u, "thread_id": thread_id, "version": ver_num},
+                    "url": u, "thread_id": thread_id, "version": ver_num,
+                    "muse_thread_url": muse_th_url},
         )
     except Exception:  # noqa: BLE001
         pass
@@ -368,6 +375,8 @@ async def images_generations(req: ImageRequest, request: Request, _=Depends(core
     out["task_id"] = tid
     out["thread_id"] = thread_id
     out["version"] = ver_num
+    out["account_id"] = acc_id
+    out["muse_thread_url"] = str(res.get("muse_thread_url") or req.muse_thread_url or "")
     return out
 
 
@@ -401,6 +410,7 @@ async def images_edits(request: Request, _=Depends(core.api_auth)):
         parent_task_id = form.get("parent_task_id")
         parent_media_in = form.get("parent_media")
         thread_id_in = form.get("thread_id")
+        muse_thread_url_in = form.get("muse_thread_url")
         account_id_in = form.get("account_id")
         timeout_val = form.get("timeout")
         if timeout_val:
@@ -480,6 +490,8 @@ async def images_edits(request: Request, _=Depends(core.api_auth)):
         )
     except core.ValidationError as exc:
         raise HTTPException(422, f"请求参数校验失败: {exc.errors()[0].get('msg', '参数无效')}") from None
+    if getattr(request.state, "is_subkey", False) and req_obj.account_id:
+        raise HTTPException(403, "专用 API 子 Key 仅允许自动防封调度，不可指定后台账号")
     raw_refs, pctx = _apply_parent_to_image_req(req_obj, ref_image_data)
     ref_image_data = await asyncio.to_thread(_prepare_reference_images, raw_refs)
     full_prompt = core.build_image_prompt(req_obj, core._reference_kinds(ref_image_data))
@@ -493,7 +505,11 @@ async def images_edits(request: Request, _=Depends(core.api_auth)):
         res, acc_id = await asyncio.to_thread(
             core._run_generation, full_prompt, "image", gen_timeout,
             reference_images=ref_image_data,
-            preferred_account_id=pctx.get("account_id") or None)
+            account_id=(req_obj.account_id or None),
+            preferred_account_id=(req_obj.account_id or pctx.get("account_id") or None),
+            continue_thread_url=(req_obj.muse_thread_url or None),
+            enforce_api_policy=(not bool(req_obj.account_id)),
+        )
     except MuseAuthError as exc:
         core._record_api_call("/v1/images/edits", model, False, time.monotonic() - t0,
                          prompt_preview=prompt, error=str(exc))
@@ -520,13 +536,16 @@ async def images_edits(request: Request, _=Depends(core.api_auth)):
             account_id=acc_id or "",
         )
         ver_num = ver["version"]
+        muse_th_url = str(res.get("muse_thread_url") or req_obj.muse_thread_url or "")
         core.store.update_task(
             tid, status="completed", progress=100, account=acc_id,
             thread_id=thread_id, parent_task_id=pctx.get("parent_task_id") or "",
+            muse_thread_url=muse_th_url,
             version=ver_num, elapsed=elapsed, size=size,
             response_format=response_format, api_prompt=full_prompt, url=u,
             result={**{k: res[k] for k in ("filename", "size", "kind")},
-                    "url": u, "thread_id": thread_id, "version": ver_num},
+                    "url": u, "thread_id": thread_id, "version": ver_num,
+                    "muse_thread_url": muse_th_url},
         )
     except Exception:  # noqa: BLE001
         pass
@@ -534,6 +553,8 @@ async def images_edits(request: Request, _=Depends(core.api_auth)):
     out["task_id"] = tid
     out["thread_id"] = thread_id
     out["version"] = ver_num
+    out["account_id"] = acc_id
+    out["muse_thread_url"] = str(res.get("muse_thread_url") or req_obj.muse_thread_url or "")
     return out
 
 

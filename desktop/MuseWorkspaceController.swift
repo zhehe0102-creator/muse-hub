@@ -34,6 +34,7 @@ final class MuseAccountWebSession: NSObject {
     var sessionSignature: String = ""
     var autoRetryCount: Int = 0
     var popupWindows: [NSWindow] = []
+    var popupObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
 
     init(accountId: String, displayTitle: String, webView: WKWebView, dataStore: WKWebsiteDataStore) {
         self.accountId = accountId
@@ -227,11 +228,11 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         sidebarWebView.translatesAutoresizingMaskIntoConstraints = false
         sidebarWebView.setValue(false, forKey: "drawsBackground")
 
-        // 右侧多号真实 Muse 网页舞台
+        // 右侧多号真实 Muse 网页舞台（使用系统自适应背景色，深色模式下零白闪）
         stageView = NSView(frame: .zero)
         stageView.translatesAutoresizingMaskIntoConstraints = false
         stageView.wantsLayer = true
-        stageView.layer?.backgroundColor = NSColor.white.cgColor
+        stageView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
         // 9px 宽隐形热区 + 1px 细线分隔条（浮于分界线上，极易抓取拉伸）
         dividerView = WorkspaceDividerView(frame: .zero)
@@ -241,7 +242,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         placeholderView = NSView(frame: .zero)
         placeholderView.translatesAutoresizingMaskIntoConstraints = false
         placeholderView.wantsLayer = true
-        placeholderView.layer?.backgroundColor = NSColor.white.cgColor
+        placeholderView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -255,7 +256,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
 
         placeholderTitle = NSTextField(labelWithString: "Muse 多号实时工作台")
         placeholderTitle.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
-        placeholderTitle.textColor = NSColor(calibratedRed: 0.08, green: 0.11, blue: 0.17, alpha: 1)
+        placeholderTitle.textColor = NSColor.labelColor
 
         placeholderSub = NSTextField(labelWithString: "点击左侧任意账号，即刻在独立隔离沙盒中打开并秒切")
         placeholderSub.font = NSFont.systemFont(ofSize: 12.5)
@@ -394,16 +395,29 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
 
     // MARK: - 账号切换核心逻辑（秒切不重载 + 代理/登录态变更自动热重建）
 
+    private func teardownSession(_ sess: MuseAccountWebSession) {
+        for (_, obs) in sess.popupObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        sess.popupObservers.removeAll()
+        for win in sess.popupWindows {
+            win.close()
+        }
+        sess.popupWindows.removeAll()
+        sess.webView.stopLoading()
+        sess.webView.navigationDelegate = nil
+        sess.webView.uiDelegate = nil
+        sess.webView.configuration.userContentController.removeScriptMessageHandler(forName: "musePassiveQuota", contentWorld: .defaultClient)
+        sess.webView.removeFromSuperview()
+    }
+
     func selectAccount(accountId: String, title: String, forceRefresh: Bool = false) {
         activeAccountId = accountId
         onTitleChange?("Muse · \(title)")
 
         if forceRefresh {
             if let old = sessions.removeValue(forKey: accountId) {
-                old.popupWindows.forEach { $0.close() }
-                old.popupWindows.removeAll()
-                old.webView.stopLoading()
-                old.webView.removeFromSuperview()
+                teardownSession(old)
                 notifySidebarLiveSessions()
             }
             showPlaceholder(title: "正在无感切入 \(title) …", subtitle: "已同步最新登录会话、独立指纹与代理配置，正在打开 Muse", spinning: true)
@@ -453,10 +467,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         let wasActive = (activeAccountId == accountId)
         let title = displayName.isEmpty ? (sessions[accountId]?.displayTitle ?? accountId) : displayName
         if let sess = sessions.removeValue(forKey: accountId) {
-            sess.popupWindows.forEach { $0.close() }
-            sess.popupWindows.removeAll()
-            sess.webView.stopLoading()
-            sess.webView.removeFromSuperview()
+            teardownSession(sess)
             startTrackedWipe(accountId: accountId, dataStore: sess.dataStore)
         } else if #available(macOS 14.0, *) {
             let ds = WKWebsiteDataStore(forIdentifier: Self.stableUUID(for: accountId))
@@ -507,10 +518,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
 
     func closeAccountSession(accountId: String, wipeDataStore: Bool = false, clearActiveIfMatched: Bool = true, notifyBackend: Bool = true) {
         if let sess = sessions.removeValue(forKey: accountId) {
-            sess.popupWindows.forEach { $0.close() }
-            sess.popupWindows.removeAll()
-            sess.webView.stopLoading()
-            sess.webView.removeFromSuperview()
+            teardownSession(sess)
             if wipeDataStore {
                 startTrackedWipe(accountId: accountId, dataStore: sess.dataStore)
             }
@@ -530,24 +538,28 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         }
     }
 
-    func closeAllSessions() {
+    func closeAllSessions(completion: (() -> Void)? = nil) {
         let ids = Array(sessions.keys)
         for aid in ids {
             if let sess = sessions.removeValue(forKey: aid) {
-                sess.popupWindows.forEach { $0.close() }
-                sess.webView.stopLoading()
-                sess.webView.removeFromSuperview()
+                teardownSession(sess)
             }
         }
         activeAccountId = nil
         notifySidebarLiveSessions()
         let base = AppConfig.activeBaseURL()
         let key = AppConfig.activeAPIKey()
-        guard let url = URL(string: "\(base)/admin/webview-sessions/close-all") else { return }
+        guard let url = URL(string: "\(base)/admin/webview-sessions/close-all") else {
+            completion?()
+            return
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = 1.0
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        apiSession(for: req.url).dataTask(with: req) { _, _, _ in }.resume()
+        apiSession(for: req.url).dataTask(with: req) { _, _, _ in
+            completion?()
+        }.resume()
     }
 
     func zoomActiveWebView(delta: CGFloat? = nil) {
@@ -725,10 +737,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         }
         // forceReload 重建前先彻底移除旧 WKWebView，防止孤立视图叠加与内存泄漏
         if let old = sessions.removeValue(forKey: accountId) {
-            old.popupWindows.forEach { $0.close() }
-            old.popupWindows.removeAll()
-            old.webView.stopLoading()
-            old.webView.removeFromSuperview()
+            teardownSession(old)
         }
 
         // 强安全保护：若账号配置了代理，绝不允许因系统/端口异常而静默降级直连
@@ -1228,6 +1237,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
             defer: false
         )
         popupWin.title = "登录授权"
+        popupWin.isReleasedWhenClosed = false
         popupWin.center()
         let popupWV = WKWebView(frame: popupRect, configuration: configuration)
         popupWV.autoresizingMask = [.width, .height]
@@ -1237,13 +1247,21 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
         popupWin.makeKeyAndOrderFront(nil)
         if let sess = session(for: webView) {
             sess.popupWindows.append(popupWin)
-            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: popupWin, queue: .main) { [weak self, weak sess, weak popupWin] _ in
-                guard let sess = sess, let win = popupWin else { return }
-                sess.popupWindows.removeAll { $0 === win }
-                if let self = self, self.sessions[sess.accountId] === sess {
-                    self.syncCookiesBack(for: sess)
+            let winKey = ObjectIdentifier(popupWin)
+            let obs = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: popupWin, queue: .main) { [weak self, weak sess, weak popupWin] _ in
+                if let sess = sess {
+                    if let token = sess.popupObservers.removeValue(forKey: winKey) {
+                        NotificationCenter.default.removeObserver(token)
+                    }
+                    if let win = popupWin {
+                        sess.popupWindows.removeAll { $0 === win }
+                    }
+                    if let self = self, self.sessions[sess.accountId] === sess {
+                        self.syncCookiesBack(for: sess)
+                    }
                 }
             }
+            sess.popupObservers[winKey] = obs
         }
         return popupWV
     }

@@ -99,6 +99,15 @@ final class AppConfig {
     }
 }
 
+/// 弱引用桥接，避免 WKUserContentController 与 MuseHubDelegate 之间形成强引用环。
+private final class WeakDesktopScriptProxy: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, NSMenuDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -109,7 +118,6 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var splashLabel: NSTextField?
     private var statusItem: NSStatusItem!
     private var statusMenu: NSMenu!
-    private var allowTerminate = false
     private var activeDownloads: [ObjectIdentifier: URL] = [:]
     private var cachedOpenBrowsers: [(id: String, title: String)] = []
     private var isFetchingBrowsers = false
@@ -166,12 +174,39 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        workspaceController?.closeAllSessions()
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
         }
-        return .terminateNow
+        guard let ws = workspaceController else { return .terminateNow }
+        var replied = false
+        let finish = {
+            DispatchQueue.main.async {
+                if !replied {
+                    replied = true
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+            }
+        }
+        ws.closeAllSessions(completion: finish)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: finish)
+        return .terminateLater
+    }
+
+    private func runProjectScript(_ arguments: [String]) {
+        let root = AppConfig.projectRoot
+        let scriptPath = root + "/start.sh"
+        guard FileManager.default.fileExists(atPath: scriptPath) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = arguments
+        proc.currentDirectoryURL = URL(fileURLWithPath: root)
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            // 忽略启动失败，避免未启动 Process 调用 waitUntilExit 触发 NSInvalidArgumentException 崩溃
+        }
     }
 
     private func buildMainMenu() {
@@ -417,7 +452,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        config.userContentController.add(self, name: "museDesktop")
+        config.userContentController.add(WeakDesktopScriptProxy(target: self), name: "museDesktop")
         webView = WKWebView(frame: rect, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -429,7 +464,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         rootView.addSubview(webView)
 
         // 独立「Muse 多号实时工作台」模块（1:1 截图布局 + 右侧真实隔离多号 WKWebView 池）
-        workspaceController = MuseWorkspaceController(frame: rect, scriptHandler: self)
+        workspaceController = MuseWorkspaceController(frame: rect, scriptHandler: WeakDesktopScriptProxy(target: self))
         workspaceController.hostWindow = window
         workspaceController.containerView.isHidden = (activeAppMode != "workspace")
         workspaceController.onTitleChange = { [weak self] newTitle in
@@ -681,12 +716,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-                proc.arguments = ["start.sh"]
-                proc.currentDirectoryURL = URL(fileURLWithPath: AppConfig.projectRoot)
-                try? proc.run()
-                proc.waitUntilExit()
+                self.runProjectScript(["start.sh"])
 
                 for _ in 0..<25 {
                     let sem = DispatchSemaphore(value: 0)
@@ -695,7 +725,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                         ok = res
                         sem.signal()
                     }
-                    sem.wait()
+                    _ = sem.wait(timeout: .now() + 2.5)
                     if ok {
                         completion(true)
                         return
@@ -938,12 +968,7 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     @objc private func restartLocalService() {
         DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-            proc.arguments = ["start.sh", "restart"]
-            proc.currentDirectoryURL = URL(fileURLWithPath: AppConfig.projectRoot)
-            try? proc.run()
-            proc.waitUntilExit()
+            self.runProjectScript(["start.sh", "restart"])
             DispatchQueue.main.async {
                 self.loadInitialPage()
             }
@@ -1053,22 +1078,16 @@ final class MuseHubDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func quitKeepDaemon() {
-        allowTerminate = true
         NSApp.terminate(nil)
     }
 
     @objc private func quitAndStopDaemon() {
-        workspaceController.closeAllSessions()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-            proc.arguments = ["start.sh", "stop"]
-            proc.currentDirectoryURL = URL(fileURLWithPath: AppConfig.projectRoot)
-            try? proc.run()
-            proc.waitUntilExit()
-            DispatchQueue.main.async {
-                self.allowTerminate = true
-                NSApp.terminate(nil)
+        workspaceController.closeAllSessions { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async {
+                self?.runProjectScript(["start.sh", "stop"])
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
             }
         }
     }

@@ -14,6 +14,8 @@ targets:
       base:
         INFOPLIST_FILE: Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.musehub.ipad
+        MARKETING_VERSION: "2.6.0"
+        CURRENT_PROJECT_VERSION: "260"
         TARGETED_DEVICE_FAMILY: "2"
         SUPPORTS_MACCATALYST: NO
         SWIFT_VERSION: "5.9"

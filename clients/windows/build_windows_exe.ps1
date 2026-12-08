@@ -19,11 +19,38 @@ Write-Host "[Muse Hub] 正在使用 PyInstaller 打包 Windows 原生客户端..
     --clean `
     --windowed `
     --onedir `
+    --paths "." `
     --name "MuseHub" `
     --add-data "web;web" `
     --add-data "routers;routers" `
-    --hidden-import "uvicorn" `
+    --add-data "version.json;." `
+    --add-data "admin.html;." `
+    --add-data "extension;extension" `
+    --collect-submodules "uvicorn" `
+    --collect-submodules "routers" `
+    --hidden-import "app" `
     --hidden-import "fastapi" `
+    --hidden-import "schemas" `
+    --hidden-import "store" `
+    --hidden-import "engine" `
+    --hidden-import "cdp" `
+    --hidden-import "proxy" `
+    --hidden-import "config" `
+    --hidden-import "browser_profiles" `
+    --hidden-import "browser_fingerprint" `
+    --hidden-import "card_parser" `
+    --hidden-import "vault_crypto" `
+    --hidden-import "muse_protocol" `
+    --hidden-import "desktop_workspace" `
+    --hidden-import "thumbnails" `
+    --hidden-import "generation_timing" `
+    --hidden-import "media_continuity" `
+    --hidden-import "thread_store" `
+    --hidden-import "canvas_store" `
+    --hidden-import "llm_providers" `
+    --hidden-import "prompt_builders" `
+    --hidden-import "prompt_director" `
+    --hidden-import "prompt_studio_store" `
     clients/windows/muse_hub_win.py
 
 Write-Host "[Muse Hub] 构建完成！输出目录：dist\MuseHub\MuseHub.exe" -ForegroundColor Green

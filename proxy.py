@@ -278,6 +278,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
         relay = self.server.relay
         client = self.request
         upstream = None
+        established = False
         try:
             if not relay.track(client):
                 return
@@ -310,6 +311,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     return
                 if method == b"CONNECT":
                     client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    established = True
                 else:
                     path = parsed.path or "/"
                     if parsed.query:
@@ -317,6 +319,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     request_line = b" ".join((method, path.encode("ascii"), version))
                     headers.append(b"Connection: close")
                     upstream.sendall(b"\r\n".join([request_line, *headers]) + b"\r\n\r\n")
+                    established = True
             else:
                 upstream = relay.open_landing_socket(timeout=15)
                 if not relay.track(upstream):
@@ -326,14 +329,15 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                 if method != b"CONNECT":
                     headers.append(b"Connection: close")
                 upstream.sendall(b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n")
-            client.settimeout(120)
-            upstream.settimeout(120)
+                established = True
+            client.settimeout(600)
+            upstream.settimeout(600)
             sel = selectors.DefaultSelector()
             try:
                 sel.register(client, selectors.EVENT_READ, upstream)
                 sel.register(upstream, selectors.EVENT_READ, client)
                 last_active = time.monotonic()
-                idle_limit = 120.0
+                idle_limit = 600.0
                 while not relay.closed and len(sel.get_map()) == 2:
                     events = sel.select(timeout=1.0)
                     if not events:
@@ -374,11 +378,12 @@ class _RelayHandler(socketserver.BaseRequestHandler):
             finally:
                 sel.close()
         except (OSError, ValueError, UnicodeError):
-            # A failed proxy must never trigger a direct connection.
-            try:
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-            except OSError:
-                pass
+            # 仅在隧道尚未建立前向客户端返回 502，严禁把明文 HTTP 头写进已建立的 TLS 隧道
+            if not established:
+                try:
+                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                except OSError:
+                    pass
         finally:
             for sock in (client, upstream):
                 if sock:

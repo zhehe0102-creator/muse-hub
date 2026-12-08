@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -686,8 +687,17 @@ def probe_video_duration(path: str) -> float:
                 f.seek(max(0, fsize - 524288))
                 tail = f.read(524288)
         for chunk in (head, tail):
-            idx = chunk.find(b"mvhd")
-            if idx >= 0 and idx + 36 <= len(chunk):
+            pos = 0
+            while True:
+                idx = chunk.find(b"mvhd", pos)
+                if idx < 0 or idx + 36 > len(chunk):
+                    break
+                pos = idx + 4
+                # 校验 box size 合理性与 version 字节，避免误命中视频数据内的 mvhd 字节序列
+                if idx >= 4:
+                    box_sz = struct.unpack(">I", chunk[idx - 4 : idx])[0]
+                    if box_sz < 100 or box_sz > 2048:
+                        continue
                 ver = chunk[idx + 4]
                 if ver == 0:
                     ts, dur = struct.unpack(">II", chunk[idx + 16 : idx + 24])
@@ -696,7 +706,9 @@ def probe_video_duration(path: str) -> float:
                 else:
                     ts, dur = 0, 0
                 if ts > 0 and dur > 0:
-                    return round(dur / ts, 2)
+                    sec = dur / ts
+                    if 0.05 <= sec <= 86400.0:
+                        return round(sec, 2)
     except Exception:  # noqa: BLE001
         pass
     ffprobe = shutil.which("ffprobe")
@@ -739,17 +751,30 @@ def extract_video_keyframes(media_dir: str, data_dir: str, filename: str, count:
             out_path = os.path.realpath(os.path.join(real_root, out_name))
             if not out_path.startswith(real_root + os.sep):
                 continue
-            r = subprocess.run(
-                [ffmpeg, "-nostdin", "-y", "-ss", f"{sec:.3f}", "-i", src_path,
-                 "-frames:v", "1", "-map_metadata", "-1", out_path],
-                capture_output=True, text=True, timeout=25, check=False,
-            )
-            if r.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 128:
-                frames.append({
-                    "filename": out_name,
-                    "sec": round(sec, 2),
-                    "size": os.path.getsize(out_path),
-                })
+            tmp_fd, tmp_kf = tempfile.mkstemp(prefix=".kf-", suffix=".png", dir=real_root)
+            os.close(tmp_fd)
+            try:
+                r = subprocess.run(
+                    [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file", "-ss", f"{sec:.3f}", "-i", src_path,
+                     "-frames:v", "1", "-map_metadata", "-1", tmp_kf],
+                    capture_output=True, text=True, timeout=25, check=False,
+                )
+                if r.returncode == 0 and os.path.isfile(tmp_kf) and os.path.getsize(tmp_kf) > 128:
+                    os.replace(tmp_kf, out_path)
+                    frames.append({
+                        "filename": out_name,
+                        "sec": round(sec, 2),
+                        "size": os.path.getsize(out_path),
+                    })
+                else:
+                    if os.path.exists(tmp_kf):
+                        os.remove(tmp_kf)
+            except Exception:  # noqa: BLE001
+                try:
+                    if os.path.exists(tmp_kf):
+                        os.remove(tmp_kf)
+                except OSError:
+                    pass
     else:
         tool = _ensure_macos_media_tool(data_dir)
         if not tool:
@@ -813,17 +838,23 @@ def concat_video_clips(
     if len(paths) < 2:
         raise ValueError("至少需要 2 段视频才能拼接")
 
-    trim_seam_sec = max(0.0, min(1.0, float(trim_seam_sec or 0.0)))
-    bgm_volume = max(0.05, min(1.0, float(bgm_volume if bgm_volume is not None else 0.35)))
-    fade_sec = max(0.0, min(2.0, float(fade_sec or 0.0)))
+    def _safe_float(val, default: float, lo: float, hi: float) -> float:
+        try:
+            f = float(val if val is not None else default)
+        except (TypeError, ValueError):
+            f = default
+        if not math.isfinite(f):
+            f = default
+        return max(lo, min(hi, f))
+
+    trim_seam_sec = _safe_float(trim_seam_sec, 0.0, 0.0, 1.0)
+    bgm_volume = _safe_float(bgm_volume, 0.35, 0.05, 1.0)
+    fade_sec = _safe_float(fade_sec, 0.0, 0.0, 2.0)
     norm_trims: list[float] = []
     if isinstance(clip_trims, list):
         for i in range(len(paths)):
-            try:
-                tv = float(clip_trims[i]) if i < len(clip_trims) and clip_trims[i] is not None else 0.0
-            except (TypeError, ValueError):
-                tv = 0.0
-            norm_trims.append(round(max(0.0, min(300.0, tv)), 2))
+            raw_tv = clip_trims[i] if i < len(clip_trims) else 0.0
+            norm_trims.append(round(_safe_float(raw_tv, 0.0, 0.0, 300.0), 2))
     has_clip_trims = any(t > 0.1 for t in norm_trims)
     bgm_path = ""
     if bgm_filename and str(bgm_filename).strip():
@@ -874,22 +905,85 @@ def concat_video_clips(
                     except OSError:
                         pass
             else:
-                cmd = [ffmpeg, "-nostdin", "-y"]
+                ffprobe = shutil.which("ffprobe")
+
+                def _probe_stream_meta(vpath: str) -> tuple[bool, int, int]:
+                    has_a = False
+                    w, h = 0, 0
+                    if not ffprobe:
+                        return has_a, w, h
+                    try:
+                        pr = subprocess.run(
+                            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,width,height",
+                             "-of", "csv=p=0", vpath],
+                            capture_output=True, text=True, timeout=8, check=False,
+                        )
+                        for ln in (pr.stdout or "").splitlines():
+                            parts = [x.strip() for x in ln.split(",")]
+                            if not parts:
+                                continue
+                            if parts[0] == "audio":
+                                has_a = True
+                            elif parts[0] == "video" and len(parts) >= 3 and w == 0:
+                                try:
+                                    w = int(parts[1] or 0)
+                                    h = int(parts[2] or 0)
+                                except ValueError:
+                                    pass
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return has_a, w, h
+
+                clip_metas = [_probe_stream_meta(p) for p in paths]
+                any_clip_audio = any(m[0] for m in clip_metas)
+                target_w, target_h = 0, 0
+                for _, cw, ch in clip_metas:
+                    if cw > 0 and ch > 0:
+                        target_w, target_h = cw, ch
+                        break
+
+                cmd = [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file"]
+                clip_durs: list[float] = []
+                est_total = 0.0
                 for idx, p in enumerate(paths):
                     if idx > 0 and trim_seam_sec > 0.01:
                         cmd.extend(["-ss", f"{trim_seam_sec:.3f}"])
                     if idx < len(norm_trims) and norm_trims[idx] > 0.1:
                         cmd.extend(["-t", f"{norm_trims[idx]:.3f}"])
                     cmd.extend(["-i", p])
+                    avail = max(0.5, probe_video_duration(p) - (trim_seam_sec if idx > 0 else 0.0))
+                    cdur = min(avail, norm_trims[idx]) if (idx < len(norm_trims) and norm_trims[idx] > 0.1) else avail
+                    clip_durs.append(cdur)
+                    est_total += cdur
                 if bgm_path:
                     cmd.extend(["-stream_loop", "-1", "-i", bgm_path])
                 n_clips = len(paths)
-                v_inputs = "".join(f"[{i}:v:0]" for i in range(n_clips))
-                est_total = 0.0
-                for i, p in enumerate(paths):
-                    avail = max(0.5, probe_video_duration(p) - (trim_seam_sec if i > 0 else 0.0))
-                    est_total += min(avail, norm_trims[i]) if (i < len(norm_trims) and norm_trims[i] > 0.1) else avail
-                fc_parts = [f"{v_inputs}concat=n={n_clips}:v=1:a=0[vcat]"]
+                fc_parts: list[str] = []
+                concat_inputs: list[str] = []
+                for i in range(n_clips):
+                    if target_w > 0 and target_h > 0:
+                        fc_parts.append(
+                            f"[{i}:v:0]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[v{i}]"
+                        )
+                    else:
+                        fc_parts.append(f"[{i}:v:0]setsar=1,setpts=PTS-STARTPTS[v{i}]")
+                    concat_inputs.append(f"[v{i}]")
+                    if any_clip_audio:
+                        if clip_metas[i][0]:
+                            fc_parts.append(
+                                f"[{i}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]"
+                            )
+                        else:
+                            fc_parts.append(
+                                f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{clip_durs[i]:.3f},asetpts=PTS-STARTPTS[a{i}]"
+                            )
+                        concat_inputs.append(f"[a{i}]")
+
+                if any_clip_audio:
+                    fc_parts.append(f"{''.join(concat_inputs)}concat=n={n_clips}:v=1:a=1[vcat][acat]")
+                else:
+                    fc_parts.append(f"{''.join(concat_inputs)}concat=n={n_clips}:v=1:a=0[vcat]")
                 v_label = "[vcat]"
                 if fade_sec > 0.05 and est_total > fade_sec * 2.2:
                     fade_out_st = max(0.1, est_total - fade_sec)
@@ -899,9 +993,20 @@ def concat_video_clips(
                     bgm_idx = n_clips
                     af_fade = min(max(fade_sec, 0.8), max(0.5, est_total * 0.25))
                     af_st = max(0.1, est_total - af_fade)
-                    fc_parts.append(f"[{bgm_idx}:a:0]volume={bgm_volume:.2f},afade=t=out:st={af_st:.2f}:d={af_fade:.2f}[aout]")
+                    fc_parts.append(
+                        f"[{bgm_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"volume={bgm_volume:.2f},afade=t=out:st={af_st:.2f}:d={af_fade:.2f}[abgm]"
+                    )
+                    if any_clip_audio:
+                        fc_parts.append("[acat][abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]")
+                    else:
+                        fc_parts.append("[abgm]anull[aout]")
                     cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", v_label, "-map", "[aout]",
                                 "-shortest", "-map_metadata", "-1", "-c:v", "libx264", "-preset", "fast",
+                                "-c:a", "aac", "-movflags", "+faststart", tmp_path])
+                elif any_clip_audio:
+                    cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", v_label, "-map", "[acat]",
+                                "-map_metadata", "-1", "-c:v", "libx264", "-preset", "fast",
                                 "-c:a", "aac", "-movflags", "+faststart", tmp_path])
                 else:
                     cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", v_label,

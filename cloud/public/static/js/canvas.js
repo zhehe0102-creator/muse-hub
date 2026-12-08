@@ -193,6 +193,8 @@ const Canvas = {
 
       // 1) 双指捏合缩放（Mac/iPad/Windows 触控板捏合会带 ctrlKey=true）或 ⌘+双指滑动缩放
       if (e.ctrlKey || e.metaKey) {
+        // Safari/WKWebView 原生 gesturestart/gesturechange 运行期间不重复处理合成 wheel，防双重放大
+        if (this._gesturePinch) return;
         const clampedDy = Math.max(-60, Math.min(60, dy));
         const scale = Math.exp(-clampedDy * 0.011);
         this.zoomAt(this.viewport.zoom * scale, mx, my, true);
@@ -245,12 +247,12 @@ const Canvas = {
       e.preventDefault();
       this.hideContextMenu();
       const rect = vp.getBoundingClientRect();
-      const cx = (typeof e.clientX === 'number' && e.clientX > 0) ? e.clientX : this._lastPointerScreen.x;
-      const cy = (typeof e.clientY === 'number' && e.clientY > 0) ? e.clientY : this._lastPointerScreen.y;
+      const cx = (Number.isFinite(e.clientX) && e.clientX > 0) ? e.clientX : this._lastPointerScreen.x;
+      const cy = (Number.isFinite(e.clientY) && e.clientY > 0) ? e.clientY : this._lastPointerScreen.y;
       this._gesturePinch = {
         startZoom: this.viewport.zoom,
-        mx: cx ? (cx - rect.left) : rect.width / 2,
-        my: cy ? (cy - rect.top) : rect.height / 2,
+        mx: Number.isFinite(cx) && cx > 0 ? (cx - rect.left) : rect.width / 2,
+        my: Number.isFinite(cy) && cy > 0 ? (cy - rect.top) : rect.height / 2,
       };
     }, { passive: false });
 
@@ -258,8 +260,8 @@ const Canvas = {
       e.preventDefault();
       if (!this._gesturePinch) return;
       const rect = vp.getBoundingClientRect();
-      const mx = (typeof e.clientX === 'number' && e.clientX > 0) ? (e.clientX - rect.left) : this._gesturePinch.mx;
-      const my = (typeof e.clientY === 'number' && e.clientY > 0) ? (e.clientY - rect.top) : this._gesturePinch.my;
+      const mx = (Number.isFinite(e.clientX) && e.clientX > 0) ? (e.clientX - rect.left) : this._gesturePinch.mx;
+      const my = (Number.isFinite(e.clientY) && e.clientY > 0) ? (e.clientY - rect.top) : this._gesturePinch.my;
       this.zoomAt(this._gesturePinch.startZoom * (e.scale || 1), mx, my, true);
     }, { passive: false });
 
@@ -286,11 +288,14 @@ const Canvas = {
       if (e.pointerType === 'touch') {
         this._touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (this._touchPts.size === 2) {
-          // 进入双指捏合缩放 + 双指平移模式，中断单指拖动与长按
+          // 进入双指捏合缩放 + 双指平移模式，中断单指拖动、平移样式、框选与长按
           clearLongPress();
           this._pan = null;
           this._drag = null;
           this._marquee = null;
+          vp.classList.remove('is-panning');
+          const mqEl = $('cvMarquee');
+          if (mqEl) mqEl.hidden = true;
           const pts = Array.from(this._touchPts.values());
           const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
           const midX = (pts[0].x + pts[1].x) / 2;
@@ -556,6 +561,8 @@ const Canvas = {
       clearLongPress();
       this._touchPts.clear();
       this._pinch = null;
+      this._gesturePinch = null;
+      this._spaceDown = false;
       this._pan = null;
       this._drag = null;
       this._resizeNode = null;
@@ -864,6 +871,28 @@ const Canvas = {
 
   onLeave() {
     this.hideContextMenu();
+    if (this._wheelSaveTimer) {
+      clearTimeout(this._wheelSaveTimer);
+      this._wheelSaveTimer = null;
+    }
+    if (this._minimapTimer) {
+      clearTimeout(this._minimapTimer);
+      this._minimapTimer = null;
+    }
+    if (this._noteUndoTimer) {
+      clearTimeout(this._noteUndoTimer);
+      this._noteUndoTimer = null;
+    }
+    if (this._batchRunner && this._batchRunner.active) {
+      this._batchRunner.stopped = true;
+      this._batchRunner.active = false;
+      if (typeof this.renderBatchPill === 'function') this.renderBatchPill();
+    }
+    if (this._serialState && this._serialState.active) {
+      this._serialState.stopped = true;
+      this._serialState.active = false;
+      if (typeof this._renderSerialPill === 'function') this._renderSerialPill();
+    }
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
@@ -907,6 +936,10 @@ const Canvas = {
   },
 
   async openBoard(cid) {
+    const openSeq = (this._boardOpenSeq = (this._boardOpenSeq || 0) + 1);
+    if (this._wheelSaveTimer) { clearTimeout(this._wheelSaveTimer); this._wheelSaveTimer = null; }
+    if (this._minimapTimer) { clearTimeout(this._minimapTimer); this._minimapTimer = null; }
+    if (this._noteUndoTimer) { clearTimeout(this._noteUndoTimer); this._noteUndoTimer = null; }
     // 切换画布前先冲刷未落盘的防抖改动，防止丢数据或跨板覆写
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
@@ -919,10 +952,12 @@ const Canvas = {
     try {
       board = await api(`/admin/canvases/${encodeURIComponent(cid)}`);
     } catch (e) {
+      if (this._boardOpenSeq !== openSeq) return;
       if ($('cvProjectSel') && this.boardId) $('cvProjectSel').value = this.boardId;
       toast('切换画布失败：' + e.message, 'bad');
       return;
     }
+    if (this._boardOpenSeq !== openSeq) return;
     this.stopAllPolls();
     this.boardId = board.id;
     this._savePrefs({ lastBoardId: board.id });
@@ -1054,7 +1089,11 @@ const Canvas = {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
       this.stopAllPolls();
-      await api(`/admin/canvases/${encodeURIComponent(this.boardId)}`, { method: 'DELETE' });
+      const delId = this.boardId;
+      await api(`/admin/canvases/${encodeURIComponent(delId)}`, { method: 'DELETE' });
+      try {
+        if (typeof this._batchProjKey === 'function') localStorage.removeItem(this._batchProjKey(delId));
+      } catch (_) {}
       this.boardId = '';
       await this.load();
       toast('已删除画布', 'ok');
@@ -1608,7 +1647,16 @@ const Canvas = {
     const svg = $('cvEdgesSvg');
     const vp = $('cvViewport');
     if (!svg || !vp) return;
-    const vpRect = vp.getBoundingClientRect();
+    if (!svg._edgeDelegated) {
+      svg._edgeDelegated = true;
+      svg.addEventListener('pointerdown', (ev) => {
+        const hit = ev.target && ev.target.closest ? ev.target.closest('.cv-edge-hit') : null;
+        if (!hit) return;
+        ev.stopPropagation();
+        this.selectEdge(hit.dataset.eid);
+      });
+    }
+    const vpRect = this._wire ? vp.getBoundingClientRect() : null;
     const elMap = new Map();
     document.querySelectorAll('.cv-node').forEach(el => elMap.set(el.dataset.nid, el));
     const nodeMap = new Map(this.nodes.map(n => [n.id, n]));
@@ -1621,14 +1669,15 @@ const Canvas = {
         const z = this.viewport.zoom;
         const sx = n.x * z + this.viewport.x;
         const sy = n.y * z + this.viewport.y;
-        const sw = el ? el.offsetWidth : Math.max(96, Math.round((n.w || this.DEFAULT_W) * z));
-        const sh = el ? el.offsetHeight : 260;
+        const sw = el ? (el.offsetWidth || Math.max(96, Math.round((n.w || this.DEFAULT_W) * z))) : Math.max(96, Math.round((n.w || this.DEFAULT_W) * z));
+        const sh = el ? (el.offsetHeight || 260) : 260;
         return { x: side === 'out' ? (sx + sw) : sx, y: sy + sh / 2 };
       }
       if (el) {
+        const rectVp = vpRect || vp.getBoundingClientRect();
         const r = el.getBoundingClientRect();
-        const sx = r.left - vpRect.left;
-        const sy = r.top - vpRect.top;
+        const sx = r.left - rectVp.left;
+        const sy = r.top - rectVp.top;
         return { x: side === 'out' ? (sx + r.width) : sx, y: sy + r.height / 2 };
       }
       return null;
@@ -1658,7 +1707,7 @@ const Canvas = {
 
     if (this._wire) {
       const p1 = getAnchor(this._wire.fromId, 'out');
-      if (p1) {
+      if (p1 && vpRect) {
         const x2 = Math.round(this._wire.curSX - vpRect.left);
         const y2 = Math.round(this._wire.curSY - vpRect.top);
         const dx = Math.max(50, Math.abs(x2 - p1.x) * 0.4);
@@ -1666,12 +1715,6 @@ const Canvas = {
       }
     }
     svg.innerHTML = pieces.join('');
-    svg.querySelectorAll('.cv-edge-hit').forEach(hit => {
-      hit.addEventListener('pointerdown', (ev) => {
-        ev.stopPropagation();
-        this.selectEdge(hit.dataset.eid);
-      });
-    });
   },
 
   addEdge(from, to, kind = 'edit', label = '') {

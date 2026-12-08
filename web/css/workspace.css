@@ -70,7 +70,7 @@ html, body {
   flex: 0 0 var(--rail-w);
   height: 100%;
   background: var(--bg-rail);
-  border-right: 1px solid #eceff5;
+  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -120,12 +120,12 @@ html, body {
   cursor: pointer;
   transition: background 0.16s var(--ease-spring), color 0.16s ease, box-shadow 0.16s ease, transform 0.14s var(--ease-spring);
 }
-.ws-rail-item:hover { background: rgba(255, 255, 255, 0.8); color: var(--text-1); }
+.ws-rail-item:hover { background: var(--bg-card-hover); color: var(--text-1); }
 .ws-rail-item:active { transform: scale(0.95); }
 .ws-rail-item.active {
-  background: #ffffff;
+  background: var(--bg-card);
   color: var(--accent);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(37, 99, 235, 0.08);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(37, 99, 235, 0.14);
 }
 .ws-rail-ico { width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; }
 .ws-rail-ico svg { width: 19px; height: 19px; }
@@ -664,18 +664,25 @@ html, body {
   align-items: center;
   gap: 2px;
   padding-left: 18px;
-  background: linear-gradient(90deg, rgba(247, 250, 255, 0) 0%, #f7faff 24%, #f7faff 100%);
+  background: linear-gradient(90deg, transparent 0%, var(--bg-card-hover) 24%, var(--bg-card-hover) 100%);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.15s ease, transform 0.16s var(--ease-spring);
 }
 .ws-card.active .ws-card-ops {
-  background: linear-gradient(90deg, rgba(238, 245, 255, 0) 0%, #eef5ff 24%, #eef5ff 100%);
+  background: linear-gradient(90deg, transparent 0%, var(--bg-card-active) 24%, var(--bg-card-active) 100%);
 }
 .ws-card:hover .ws-card-ops {
   opacity: 1;
   transform: translateY(-50%) translateX(0);
   pointer-events: auto;
+}
+@media (hover: none) {
+  .ws-card.active .ws-card-ops {
+    opacity: 1;
+    transform: translateY(-50%) translateX(0);
+    pointer-events: auto;
+  }
 }
 
 .ws-mini-btn {
@@ -1034,7 +1041,7 @@ html, body {
   border-radius: 8px;
   font-size: 12px;
   color: var(--text-1);
-  background: #ffffff;
+  background: var(--bg-pane);
   outline: none;
   font-family: inherit;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -1049,7 +1056,7 @@ html, body {
   gap: 8px;
   padding: 5px 8px;
   border-radius: 7px;
-  background: #f8fafc;
+  background: var(--bg-rail);
 }
 .ws-fp-k { color: var(--text-3); flex: 0 0 auto; }
 .ws-fp-v {
@@ -1074,29 +1081,39 @@ html, body {
   padding: 0 9px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: #ffffff;
+  background: var(--bg-card);
   color: var(--text-2);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 0.12s ease, transform 0.12s var(--ease-spring);
 }
-.ws-btn-ghost:hover { background: #f5f7fb; }
+.ws-btn-ghost:hover { background: var(--bg-card-hover); }
 .ws-btn-ghost:active { transform: scale(0.95); }
 .ws-btn-danger {
   height: 27px;
   padding: 0 9px;
-  border: 1px solid #fecaca;
+  border: 1px solid rgba(239, 68, 68, 0.35);
   border-radius: 8px;
-  background: #fef2f2;
-  color: #dc2626;
+  background: rgba(239, 68, 68, 0.10);
+  color: var(--bad);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 0.12s ease, transform 0.12s var(--ease-spring);
 }
-.ws-btn-danger:hover { background: #fee2e2; }
+.ws-btn-danger:hover { background: rgba(239, 68, 68, 0.18); }
 .ws-btn-danger:active { transform: scale(0.95); }
+[data-theme="dark"] .ws-modal,
+[data-theme="dark"] .ws-ctx-menu,
+[data-theme="dark"] .ws-field input,
+[data-theme="dark"] .ws-search input,
+[data-theme="dark"] .ws-btn-ico,
+[data-theme="dark"] .ws-filter-btn {
+  background: var(--bg-card);
+  color: var(--text-1);
+  border-color: var(--border);
+}
 
 /* ========== 弹跳 Toast ========== */
 .ws-toast {

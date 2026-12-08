@@ -438,7 +438,7 @@ class AccountPoolManager:
                         self.busy_accounts.add(account_id)
                         if record_use:
                             try:
-                                self.store.record_use(account_id)
+                                self.store.record_account_use(account_id)
                             except Exception:  # noqa: BLE001
                                 pass
                         return acc
@@ -446,7 +446,10 @@ class AccountPoolManager:
                     excluded = set(self.busy_accounts) | _browser_mutex_excluded_ids()
                     active_fn = getattr(self.store, "active_account_id", None)
                     locked_id = active_fn() if callable(active_fn) else None
-                    if not preferred_id and not force_rotate and locked_id and locked_id not in excluded:
+                    if preferred_id and not force_rotate and preferred_id not in excluded:
+                        pref = preferred_id
+                        effective_rotate = False
+                    elif not preferred_id and not force_rotate and locked_id and locked_id not in excluded:
                         pref = locked_id
                         effective_rotate = False
                     else:
@@ -658,14 +661,26 @@ def _client_ip(request: Request | None) -> str:
     if request is None:
         return "local"
     peer_ip = (request.client.host if request.client else "") or "local"
-    # 仅当直连对端属于本机反代或 MUSE2API_TRUSTED_PROXIES 白名单时，才采信 XFF/X-Real-IP，防伪造头绕过防爆破
+    # 仅当直连对端属于本机反代或 MUSE2API_TRUSTED_PROXIES 白名单时，才采信转发头；
+    # 取 X-Forwarded-For 最右侧非受信任跳以防伪造最左侧头，且凡携带转发头一律不给回环白名单免检。
     if _is_trusted_proxy_peer(peer_ip):
-        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        xff_raw = (request.headers.get("x-forwarded-for") or "").strip()
         xri = (request.headers.get("x-real-ip") or "").strip()
-        if xri:
-            return xri
-        if xff:
-            return xff
+        resolved = ""
+        if xff_raw:
+            hops = [h.strip() for h in xff_raw.split(",") if h.strip()]
+            for hop in reversed(hops):
+                if not _is_trusted_proxy_peer(hop):
+                    resolved = hop
+                    break
+            if not resolved and hops:
+                resolved = hops[0]
+        elif xri:
+            resolved = xri
+        if resolved:
+            if _is_loopback_ip(resolved):
+                return f"forwarded:{resolved}"
+            return resolved
     return peer_ip
 
 
@@ -1234,22 +1249,25 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         except Exception as exc:
             _put_safe(("error", exc))
         finally:
-            try:
-                if leased_id:
+            if leased_id:
+                try:
                     ACCOUNT_POOL.release(leased_id)
+                except Exception as exc:
+                    log.warning("释放账号槽位失败: %s", type(exc).__name__)
+            try:
                 engine.close_current_page()
             except Exception as exc:
-                log.warning("对话清理失败: %s", type(exc).__name__)
-            finally:
+                log.warning("对话页面清理失败: %s", type(exc).__name__)
+            try:
+                _clear_account_proxy()
+            except Exception as exc:
+                log.warning("代理上下文清理失败: %s", type(exc).__name__)
+            if slot_acquired:
                 try:
-                    _clear_account_proxy()
-                finally:
-                    if slot_acquired:
-                        GEN_LOCK.release()
-                    try:
-                        q.put_nowait(("done", None))
-                    except queue.Full:
-                        pass
+                    GEN_LOCK.release()
+                except Exception:
+                    pass
+            _put_safe(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1817,17 +1835,22 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     time.sleep(BUSY_RETRY_DELAY)
             if attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
-                if old_id:
-                    ACCOUNT_POOL.release(old_id)
-                cur_acc = None
-                try:
-                    alt = lease(rotate=True, force_rotate=True)
-                except (MuseAuthError, MuseGenerationError):
-                    raise last_exc
-                cur_acc = alt
-                # An outage is not tied to the account, so the same one may retry it.
-                if not alt or (old_id and alt["id"] == old_id and not busy):
-                    break
+                if account_id:
+                    # 明确硬指定账号时严禁静默切到其他账号；仅在服务暂时繁忙(busy)时在原账号重试
+                    if not busy:
+                        break
+                else:
+                    if old_id:
+                        ACCOUNT_POOL.release(old_id)
+                    cur_acc = None
+                    try:
+                        alt = lease(rotate=True, force_rotate=True, enforce_api_policy=enforce_api_policy)
+                    except (MuseAuthError, MuseGenerationError):
+                        raise last_exc
+                    cur_acc = alt
+                    # An outage is not tied to the account, so the same one may retry it.
+                    if not alt or (old_id and alt["id"] == old_id and not busy):
+                        break
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 _apply_human_pace(cur_acc["id"])
@@ -1848,9 +1871,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
                 thread_owner = account_id or preferred_account_id
-                if continue_thread_url and attempt == 0 and (not thread_owner or cur_acc["id"] == thread_owner):
+                same_thread_owner = bool(thread_owner and cur_acc["id"] == thread_owner)
+                if continue_thread_url and same_thread_owner:
                     engine_kwargs["continue_thread_url"] = continue_thread_url
-                if click_choice and attempt == 0 and (not thread_owner or cur_acc["id"] == thread_owner):
+                if click_choice and same_thread_owner:
                     engine_kwargs["click_choice"] = click_choice
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
@@ -1886,9 +1910,18 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         raise last_exc
     finally:
         if cur_acc:
-            ACCOUNT_POOL.release(cur_acc.get("id"))
-        engine.close_current_page()
-        _clear_account_proxy()
+            try:
+                ACCOUNT_POOL.release(cur_acc.get("id"))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("生成释放账号池失败: %s", type(exc).__name__)
+        try:
+            engine.close_current_page()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("生成关闭页面失败: %s", type(exc).__name__)
+        try:
+            _clear_account_proxy()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("生成清理代理上下文失败: %s", type(exc).__name__)
 
 
 def _refusal_task_fields(exc: Exception) -> dict[str, Any]:

@@ -253,7 +253,7 @@ function openModal({ title, body, footer, wide = false, onMount, onClose }) {
     overlay.remove();
     document.removeEventListener('keydown', onEsc);
     if (typeof onClose === 'function') {
-      try { onClose(); } catch (e) {}
+      try { onClose(overlay); } catch (e) {}
     }
   };
   const onEsc = (e) => {
@@ -466,19 +466,32 @@ const QuickLogin = {
           spin.hidden = false;
           msgEl.textContent = '正在拉起独立 Chrome 窗口…';
 
+          let modalClosed = false;
+          ov._qlMarkClosed = () => { modalClosed = true; };
           try {
             const started = await api('/admin/accounts/quick-login/start', {
               method: 'POST',
               body: JSON.stringify(payload),
             });
+            if (modalClosed || !document.body.contains(ov)) {
+              if (started && started.login_id) {
+                api(`/admin/accounts/quick-login/${started.login_id}/cancel`, { method: 'POST' }).catch(() => {});
+              }
+              return;
+            }
             activeLoginId = started.login_id;
             const afRow = ov.querySelector('#qlAutofillRow');
             if (afRow) afRow.hidden = false;
             msgEl.textContent = started.message || '请在打开的 Chrome 窗口内登录 muse.ai…';
 
+            let pollInFlight = false;
             pollTimer = setInterval(async () => {
+              if (modalClosed || !document.body.contains(ov)) { stopPolling(); return; }
+              if (pollInFlight || !activeLoginId) return;
+              pollInFlight = true;
               try {
                 const st = await api(`/admin/accounts/quick-login/${activeLoginId}`);
+                if (modalClosed || !document.body.contains(ov)) { stopPolling(); return; }
                 msgEl.textContent = st.message || st.status;
                 if (st.status === 'succeeded') {
                   stopPolling();
@@ -498,9 +511,12 @@ const QuickLogin = {
                 stopPolling();
                 spin.hidden = true;
                 startBtn.disabled = false;
+              } finally {
+                pollInFlight = false;
               }
             }, 1500);
           } catch (e) {
+            if (modalClosed) return;
             spin.hidden = true;
             msgEl.textContent = '启动失败：' + e.message;
             startBtn.disabled = false;
@@ -508,7 +524,8 @@ const QuickLogin = {
           }
         };
       },
-      onClose() {
+      onClose(ov) {
+        if (ov && typeof ov._qlMarkClosed === 'function') ov._qlMarkClosed();
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         if (activeLoginId) {
           const lid = activeLoginId;
@@ -527,6 +544,11 @@ function applyTheme(mode, color) {
   else document.documentElement.removeAttribute('data-theme-color');
   localStorage.setItem(THEME_STORE, mode);
   localStorage.setItem(COLOR_STORE, color || '');
+  try {
+    if (window.webkit?.messageHandlers?.museIPad) {
+      window.webkit.messageHandlers.museIPad.postMessage({ action: 'themeChanged', theme: mode });
+    }
+  } catch (_) {}
 }
 
 function initTheme() {

@@ -84,7 +84,7 @@ def admin_tasks(limit: int = 100, _=Depends(core.auth)):
 
 
 @router.post("/admin/tasks/{tid}/retry")
-async def retry_task(tid: str, _=Depends(core.auth)):
+async def retry_task(tid: str, request: Request, _=Depends(core.auth)):
     """按原提示词、类型与安全上下文一键重新排队执行该任务。"""
     t = core.store.get_task(tid)
     if not t:
@@ -94,17 +94,31 @@ async def retry_task(tid: str, _=Depends(core.auth)):
         raise HTTPException(400, "原任务提示词为空，无法重试")
     kind = t.get("kind") or "image"
     if kind == "video":
-        return await core.create_video(VideoRequest(
-            prompt=prompt,
-            thread_id=t.get("thread_id") or None,
-            parent_task_id=t.get("parent_task_id") or None,
-            edit_mode=t.get("edit_mode") or "auto",
-        ))
+        ref_names = t.get("ref_media_names") if isinstance(t.get("ref_media_names"), list) else None
+        return await core.create_video(
+            VideoRequest(
+                prompt=prompt,
+                duration=t.get("duration") or None,
+                aspect_ratio=t.get("aspect_ratio") or None,
+                size=t.get("size") or None,
+                thread_id=t.get("thread_id") or None,
+                parent_task_id=t.get("parent_task_id") or None,
+                muse_thread_url=t.get("muse_thread_url") or None,
+                account_id=t.get("account") or None,
+                edit_mode=t.get("edit_mode") or "auto",
+                auto_concat=bool(t.get("auto_concat", False)),
+                images=ref_names,
+            ),
+            request=request,
+        )
     req = ImageRequest(
         prompt=prompt,
         size=t.get("size"),
+        aspect_ratio=t.get("aspect_ratio") or None,
         thread_id=t.get("thread_id") or None,
         parent_task_id=t.get("parent_task_id") or None,
+        muse_thread_url=t.get("muse_thread_url") or None,
+        account_id=t.get("account") or None,
         response_format=t.get("response_format") or "url",
     )
     full_prompt = core.build_image_prompt(req, [])

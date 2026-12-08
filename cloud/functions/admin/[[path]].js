@@ -129,12 +129,60 @@ async function readJsonBody(request) {
   }
 }
 
+function isPrivateOrLocalHost(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return true;
+    const h = (u.hostname || "").replace(/^\[|\]$/g, "").toLowerCase();
+    if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
+    if (h === "::1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+    const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (m) {
+      const [a, b] = [Number(m[1]), Number(m[2])];
+      if (a === 10 || a === 127 || a === 0) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, redirect: "manual", signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function onRequest(context) {
+  try {
+    return await _handleRequest(context);
+  } catch (e) {
+    return errResp(`云端服务处理异常: ${e && e.message ? e.message : String(e)}`, 500);
+  }
+}
+
+async function _handleRequest(context) {
   const { request, env, params } = context;
   const method = request.method.toUpperCase();
 
   if (method === "OPTIONS") {
-    return new Response(null, { status: 204 });
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": request.headers.get("Origin") || "*",
+        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        "Access-Control-Max-Age": "86400",
+      },
+    });
   }
 
   const authRes = await checkAuth(request, env);
@@ -525,6 +573,7 @@ export async function onRequest(context) {
     return new Response(bodyStr, {
       headers: {
         "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
         "Content-Disposition": 'attachment; filename="muse-accounts-export.json"',
       },
     });
@@ -636,13 +685,17 @@ export async function onRequest(context) {
     const remoteKey = String(body.remote_key || cfg.remote_key || "").trim();
     const includeProxy = "include_proxy" in body ? Boolean(body.include_proxy) : Boolean(cfg.include_proxy);
     if (!remoteUrl) return errResp("请先填写远程 Muse Hub 节点地址", 400);
+    if (isPrivateOrLocalHost(remoteUrl)) {
+      return errResp("出于 SSRF 安全限制，云端节点禁止同步到本机或私网地址", 400);
+    }
 
     const headers = { "Content-Type": "application/json" };
     if (remoteKey) headers.Authorization = `Bearer ${remoteKey}`;
 
     let remoteSnap;
     try {
-      const r = await fetch(`${remoteUrl}/admin/sync/export`, { headers });
+      const r = await fetchWithTimeout(`${remoteUrl}/admin/sync/export`, { headers }, 15000);
+      if (r.status >= 300 && r.status < 400) return errResp("远程节点返回重定向，已出于凭据安全拦截", 400);
       if (r.status === 401) return errResp("远程节点密钥验证失败 (401)", 400);
       if (!r.ok) return errResp(`拉取远程节点失败 (HTTP ${r.status})`, 502);
       remoteSnap = await r.json();
@@ -663,11 +716,12 @@ export async function onRequest(context) {
 
     let pushData = {};
     try {
-      const r2 = await fetch(`${remoteUrl}/admin/sync/merge`, {
+      const r2 = await fetchWithTimeout(`${remoteUrl}/admin/sync/merge`, {
         method: "POST",
         headers,
         body: JSON.stringify({ accounts: pushAccounts, deleted: mergedSnap.deleted, include_proxy: includeProxy }),
-      });
+      }, 15000);
+      if (r2.status >= 300 && r2.status < 400) return errResp("远程同步接口返回重定向，已拦截", 400);
       if (!r2.ok) return errResp(`回推远端失败 (HTTP ${r2.status})`, 502);
       pushData = await r2.json();
     } catch (e) {
@@ -803,14 +857,13 @@ export async function onRequest(context) {
       if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
         return errResp("该账号未配置有效的收验证码链接", 400);
       }
+      if (isPrivateOrLocalHost(targetUrl)) {
+        return errResp("出于安全限制，禁止请求本机或内网接码地址", 400);
+      }
       try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 12000);
-        const r = await fetch(targetUrl, {
+        const r = await fetchWithTimeout(targetUrl, {
           headers: { "User-Agent": "Mozilla/5.0 MuseHubCloud/1.0" },
-          signal: ctrl.signal,
-        });
-        clearTimeout(timer);
+        }, 12000);
         const rawText = (await r.text()).slice(0, 120000);
         let readable = rawText;
         try {

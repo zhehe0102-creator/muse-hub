@@ -418,11 +418,10 @@ Object.assign(PromptStudio, {
       toast('删除失败：' + e.message, 'bad');
     }
   },
-};
+});
 
 document.addEventListener('DOMContentLoaded', () => {
   if (typeof PromptStudio !== 'undefined' && PromptStudio._bindGlobalShortcut) {
     PromptStudio._bindGlobalShortcut();
   }
-});
 });

@@ -18,7 +18,20 @@ sed_inplace() {
 
 read_env_val() {
   local key="$1"
-  grep -E "^${key}=" .env 2>/dev/null | head -1 | cut -d= -f2- | sed -e 's/[[:space:]]*#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e "s/^['\"]//" -e "s/['\"]$//"
+  local raw
+  raw=$(grep -E "^${key}=" .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r')
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  case "$raw" in
+    \"*\"|\'*\')
+      raw="${raw#?}"
+      raw="${raw%?}"
+      ;;
+    *)
+      raw=$(printf '%s' "$raw" | sed -e 's/[[:space:]]\+#.*$//' -e 's/[[:space:]]*$//')
+      ;;
+  esac
+  printf '%s' "$raw"
 }
 
 if [ ! -f .env ]; then
@@ -52,18 +65,33 @@ port_pid() {
 }
 
 stop_server() {
-  local pids
+  local pids safe_pids="" p cmd
   pids=$(port_pids)
-  if [ -n "$pids" ]; then
-    echo "正在停止旧进程 (PID: $pids)…"
-    kill $pids 2>/dev/null
+  for p in $pids; do
+    cmd=$(ps -p "$p" -o command= 2>/dev/null || true)
+    if printf '%s' "$cmd" | grep -qE "uvicorn|app:app|muse-hub"; then
+      safe_pids="${safe_pids:+$safe_pids }$p"
+    else
+      echo "跳过非 Muse Hub 监听进程 (PID: $p): $cmd"
+    fi
+  done
+  if [ -n "$safe_pids" ]; then
+    echo "正在停止旧进程 (PID: $safe_pids)…"
+    kill $safe_pids 2>/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      [ -z "$(port_pid)" ] && break
+      local still=""
+      for p in $safe_pids; do
+        kill -0 "$p" 2>/dev/null && still="${still:+$still }$p"
+      done
+      [ -z "$still" ] && break
       sleep 0.5
     done
-    pids=$(port_pids)
-    if [ -n "$pids" ]; then
-      kill -9 $pids 2>/dev/null
+    local rem=""
+    for p in $safe_pids; do
+      kill -0 "$p" 2>/dev/null && rem="${rem:+$rem }$p"
+    done
+    if [ -n "$rem" ]; then
+      kill -9 $rem 2>/dev/null
       sleep 1
     fi
     echo "已停止。"

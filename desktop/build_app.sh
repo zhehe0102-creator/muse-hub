@@ -38,7 +38,7 @@ echo "正在编译 ${APP_NAME}.app ..."
 
 cp "${ROOT_DIR}/web/icon.svg" "${RES_DIR}/icon.svg"
 
-APP_VER=$(python3 -c 'import json; print(json.load(open("version.json")).get("version","2.4.0"))' 2>/dev/null || echo "2.4.0")
+APP_VER=$(python3 -c 'import json; print(json.load(open("version.json")).get("version","2.6.0"))' 2>/dev/null || echo "2.6.0")
 APP_BUILD=$(echo "${APP_VER}" | awk -F. '{printf "%d%02d%02d", $1+0, $2+0, $3+0}')
 
 cat > "${CONTENTS}/Info.plist" <<EOF

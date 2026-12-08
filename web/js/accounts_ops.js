@@ -1424,7 +1424,7 @@ Object.assign(Accounts, {
       toast('删除失败：' + e.message, 'bad');
     }
   },
-};
+});
 
 document.addEventListener('DOMContentLoaded', () => {
   const filterBar = $('accFilter');
@@ -1535,5 +1535,4 @@ document.addEventListener('DOMContentLoaded', () => {
       Accounts.runQuickAddPreview();
     }
   });
-});
 });

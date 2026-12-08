@@ -467,16 +467,27 @@ export async function mergeSyncSnapshot(db, remoteAccounts, remoteDeleted, { inc
   let updated = 0;
   let deletedCount = 0;
 
+  const pendingStmts = [];
+  const flushBatch = async () => {
+    if (!pendingStmts.length) return;
+    if (typeof db.batch === "function") {
+      await db.batch(pendingStmts.splice(0, pendingStmts.length));
+    } else {
+      for (const s of pendingStmts.splice(0, pendingStmts.length)) await s.run();
+    }
+  };
+
   // 1. 删除被远端新删除的本地记录
   const activeLocal = [];
   for (const a of localAccounts) {
     if (deletedTs(a) > accountUpdatedTs(a)) {
-      await db.prepare("DELETE FROM accounts WHERE id = ?").bind(a.id).run();
+      pendingStmts.push(db.prepare("DELETE FROM accounts WHERE id = ?").bind(a.id));
       deletedCount += 1;
     } else {
       activeLocal.push(a);
     }
   }
+  if (pendingStmts.length >= 40) await flushBatch();
 
   const findMatch = (rAcc) => {
     const rid = rAcc.id;
@@ -578,6 +589,11 @@ export async function mergeSyncSnapshot(db, remoteAccounts, remoteDeleted, { inc
     }
   }
 
-  await setSetting(db, "deleted_accounts", mergedDeleted);
+  await flushBatch();
+  const delEntries = Object.entries(mergedDeleted);
+  const trimmedDeleted = delEntries.length > 500
+    ? Object.fromEntries(delEntries.sort((a, b) => Number(a[1] || 0) - Number(b[1] || 0)).slice(-500))
+    : mergedDeleted;
+  await setSetting(db, "deleted_accounts", trimmedDeleted);
   return { added, updated, deleted: deletedCount, total: activeLocal.length };
 }

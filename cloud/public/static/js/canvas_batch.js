@@ -148,14 +148,16 @@ Object.assign(Canvas, {
       .slice(0, 40);
 
     const extractTrimSec = (line) => {
-      const mRange = String(line || '').match(/(\d+(?:\.\d+)?)\s*[-–—~～]\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)/i);
+      // 仅从行首标题/括号规格区提取时长（如「镜头 1（0.0-5.0秒）」「（3.5s）」），不误抓正文里的“停顿 2 秒”
+      const headPart = String(line || '').split(/[:：]/)[0].slice(0, 48);
+      const mRange = headPart.match(/(\d+(?:\.\d+)?)\s*[-–—~～]\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)/i);
       if (mRange) {
         const diff = Number(mRange[2]) - Number(mRange[1]);
         if (Number.isFinite(diff) && diff >= 0.5 && diff <= 15) {
           return Math.round(diff * 10) / 10;
         }
       }
-      const mTrim = String(line || '').match(/[（(]?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)\s*[）)]?/i);
+      const mTrim = headPart.match(/[（(\[]\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)\s*[）)\]]/i);
       if (mTrim) {
         const val = Number(mTrim[1]);
         if (Number.isFinite(val) && val >= 0.5 && val <= 10) {
@@ -260,10 +262,14 @@ Object.assign(Canvas, {
       });
 
       const shotBlocks = [];
+      const numberedShotRe = /^(?:[-*•]\s*)?\d+\s*(?:[.、)]|[:：](?!\d))\s*\S/;
       shotSections.forEach(sec => {
+        const hasExp = sec.lines.some(l => explicitShotRe.test(l));
+        const hasNum = !hasExp && sec.lines.some(l => numberedShotRe.test(l));
         let cur = [];
         sec.lines.forEach(l => {
-          if (explicitShotRe.test(l) && cur.length) {
+          const isStart = hasExp ? explicitShotRe.test(l) : (hasNum ? numberedShotRe.test(l) : false);
+          if (isStart && cur.length) {
             shotBlocks.push(cur.join('\n'));
             cur = [l];
           } else {
@@ -419,10 +425,11 @@ Object.assign(Canvas, {
     return { ok: false, error: '未能从输入中解析出有效镜头' };
   },
 
-  async _waitForBatchNodeDone(nodeId, boardId) {
+  async _waitForBatchNodeDone(nodeId, boardId, myRunner = null) {
     let autoReplies = 0;
     while (true) {
-      if (!this._batchRunner || this._batchRunner.stopped || this.boardId !== boardId) {
+      const runner = myRunner || this._batchRunner;
+      if (!runner || runner.stopped || (myRunner && this._batchRunner !== myRunner) || this.boardId !== boardId || State.page !== 'canvas') {
         return { ok: false, stopped: true };
       }
       const n = this.nodes.find(x => x.id === nodeId);
@@ -542,18 +549,29 @@ Object.assign(Canvas, {
     const stepY = 390;
     const shouldAutoMerge = autoMerge !== null ? Boolean(autoMerge) : Boolean(proj.autoMergeAfter);
 
-    // 尽量把新顺延的镜头紧接在上一镜的右侧排成整齐长条；如果是全新开拍则新起一行
+    // 尽量把新顺延的镜头紧接在上一镜的右侧排成整齐长条；如果是单镜重拍或全新开拍则自动避开既有节点重叠
     const firstOrder = Number(shotsToRun[0].order || 1);
     const anchorPrev = this._findPrevCompletedShotNode(proj, firstOrder);
     let startX = 80;
     let startY = 80;
-    if (anchorPrev) {
+    const isSingleReshoot = shotsToRun.length === 1 && Boolean(shotsToRun[0].nodeId);
+    const oldShotNode = isSingleReshoot ? this.nodes.find(x => x.id === shotsToRun[0].nodeId) : null;
+    if (oldShotNode) {
+      startX = Math.round(oldShotNode.x || 80);
+      startY = Math.round((oldShotNode.y || 80) + stepY);
+    } else if (anchorPrev) {
       startX = Math.round((anchorPrev.x || 80) + stepX);
       startY = Math.round(anchorPrev.y || 80);
     } else if (this.nodes.length) {
       let maxY = 60;
       this.nodes.forEach(n => { if (Number(n.y || 0) > maxY) maxY = Number(n.y); });
       startY = Math.round(maxY + stepY);
+    }
+    // 防止单镜/续拍落点与已有节点重叠
+    let guard = 0;
+    while (guard < 20 && this.nodes.some(n => Math.abs((n.x || 0) - startX) < 120 && Math.abs((n.y || 0) - startY) < 120)) {
+      startY += stepY;
+      guard += 1;
     }
 
     const tail = (proj.globalTail || '').trim();
@@ -562,7 +580,7 @@ Object.assign(Canvas, {
 
     // ===== 模式一：🧵 同对话线程全自动顺延连拍（最强前后一致） =====
     if (proj.runMode !== 'parallel') {
-      this._batchRunner = {
+      const myRunner = {
         active: true,
         stopped: false,
         boardId: originBoardId,
@@ -571,6 +589,7 @@ Object.assign(Canvas, {
         total: shotsToRun.length,
         phaseTxt: '准备中…',
       };
+      this._batchRunner = myRunner;
       this.renderBatchPill();
       const lastOrd = shotsToRun[shotsToRun.length - 1].order;
       toast(
@@ -580,13 +599,13 @@ Object.assign(Canvas, {
 
       let completedCnt = 0;
       for (let colIdx = 0; colIdx < shotsToRun.length; colIdx++) {
-        if (!this._batchRunner || this._batchRunner.stopped || this.boardId !== originBoardId) {
+        if (this._batchRunner !== myRunner || myRunner.stopped || this.boardId !== originBoardId || State.page !== 'canvas') {
           break;
         }
         const shot = shotsToRun[colIdx];
-        this._batchRunner.curIdx = colIdx + 1;
-        this._batchRunner.curOrder = shot.order;
-        this._batchRunner.phaseTxt = '提交中…';
+        myRunner.curIdx = colIdx + 1;
+        myRunner.curOrder = shot.order;
+        myRunner.phaseTxt = '提交中…';
         this.renderBatchPill();
 
         const fullPrompt = tail ? `${shot.prompt.trim()}\n${tail}` : shot.prompt.trim();
@@ -634,7 +653,7 @@ Object.assign(Canvas, {
         if (colIdx === 0) this.fitView();
 
         await this._submitNodeTask(node, parents);
-        const waitRes = await this._waitForBatchNodeDone(nId, originBoardId);
+        const waitRes = await this._waitForBatchNodeDone(nId, originBoardId, myRunner);
         if (!waitRes.ok) {
           if (!waitRes.stopped) {
             toast(`⚠️ 第 ${shot.order} 镜暂停（${waitRes.error || '失败'}），可在顶部点「▶ 续拍剩余」断点接续`, 'warn');
@@ -652,10 +671,10 @@ Object.assign(Canvas, {
         this._saveBatchProject(proj, originBoardId);
       }
 
-      const wasStopped = Boolean(this._batchRunner && this._batchRunner.stopped);
+      const wasStopped = Boolean(myRunner.stopped || this._batchRunner !== myRunner || this.boardId !== originBoardId);
       if (!wasStopped && completedCnt === shotsToRun.length && shouldAutoMerge) {
-        if (this._batchRunner) {
-          this._batchRunner.phaseTxt = '合成长片中…';
+        if (this._batchRunner === myRunner) {
+          myRunner.phaseTxt = '合成长片中…';
           this.renderBatchPill();
         }
         await this._autoConcatBatchProject(proj, originBoardId);
@@ -663,8 +682,10 @@ Object.assign(Canvas, {
         toast(`✓ 本次 ${completedCnt} 镜同对话连拍完成！随时可点「⏭ 顺延接着拍」或「🎞 合片」`, 'ok');
       }
 
-      this._batchRunner = null;
-      this.renderBatchPill();
+      if (this._batchRunner === myRunner) {
+        this._batchRunner = null;
+        this.renderBatchPill();
+      }
       return;
     }
 
@@ -748,13 +769,20 @@ Object.assign(Canvas, {
   },
 
   openBatchStudio(focusExtend = false) {
-    const proj = this._loadBatchProject();
+    const originBoardId = this.boardId;
+    const proj = this._loadBatchProject(originBoardId);
     const initSt = this._batchProgressStats(proj);
     const hasDoneAlready = initSt.done > 0;
+    let modalClosed = false;
+    let latestPersist = null;
 
     openModal({
       title: '🎬 全自动同对话制片台（交上场景 → 同对话顺延连拍一致 → 拍完自动合成）',
       wide: true,
+      onClose: () => {
+        modalClosed = true;
+        if (typeof latestPersist === 'function') latestPersist();
+      },
       body: `
         <div class="cv-batch-top">
           <div class="cv-batch-summary" id="cvBatchSummary"></div>
@@ -857,15 +885,22 @@ Object.assign(Canvas, {
           proj.globalTail = (tailIn?.value || '').trim();
           proj.rawDraft = (rawIn?.value || '').trim();
           proj.shots.forEach((s, idx) => { s.order = idx + 1; });
-          this._saveBatchProject(proj);
+          this._saveBatchProject(proj, originBoardId);
         };
+        latestPersist = persist;
 
         const renderThreadStatus = () => {
-          if (chainWrap) chainWrap.style.display = proj.runMode === 'same_thread' ? 'inline-flex' : 'none';
+          const isSame = proj.runMode === 'same_thread';
+          if (chainWrap) chainWrap.style.display = isSame ? 'inline-flex' : 'none';
+          if (autoMergeChk) {
+            autoMergeChk.disabled = !isSame;
+            const lbl = autoMergeChk.closest('label');
+            if (lbl) lbl.style.opacity = isSame ? '1' : '0.45';
+          }
           const tsEl = ov.querySelector('#cvBatchThreadStatus');
           if (!tsEl) return;
-          if (proj.runMode !== 'same_thread') {
-            tsEl.innerHTML = '<span class="cv-batch-thread-hint">多号并发模式：每镜独立分配账号同时跑</span>';
+          if (!isSame) {
+            tsEl.innerHTML = '<span class="cv-batch-thread-hint">多号并发模式：每镜独立分配账号同时跑（拍完后请点「🎞 手动时间轴合片」）</span>';
             return;
           }
           if (proj.museThreadUrl) {
@@ -1017,8 +1052,9 @@ Object.assign(Canvas, {
           let added = [];
           if (appendMode) {
             const base = proj.shots.length;
-            added = parsed.shots.map((s, i) => ({ ...s, order: base + i + 1 }));
-            proj.shots = [...proj.shots, ...added].slice(0, 50);
+            const remain = Math.max(0, 50 - base);
+            added = parsed.shots.slice(0, remain).map((s, i) => ({ ...s, order: base + i + 1 }));
+            proj.shots = [...proj.shots, ...added];
           } else {
             added = parsed.shots.slice(0, 50).map((s, i) => ({ ...s, order: i + 1 }));
             proj.shots = added;
@@ -1058,6 +1094,7 @@ Object.assign(Canvas, {
           try {
             persist();
             const parsed = await this._smartParseScene(rawText, proj, { appendMode });
+            if (modalClosed || !ov.isConnected || this.boardId !== originBoardId) return;
             if (!parsed.ok) return toast(parsed.error || '拆镜失败', 'bad');
             const added = applyParsedShots(parsed, appendMode);
             toast(
@@ -1147,8 +1184,10 @@ Object.assign(Canvas, {
           try {
             persist();
             const parsed = await this._smartParseScene(rawText, proj, { appendMode: true });
+            if (modalClosed || !ov.isConnected || this.boardId !== originBoardId) return;
             if (!parsed.ok) return toast(parsed.error || '拆镜失败', 'bad');
             const added = applyParsedShots(parsed, true);
+            if (!added.length) return toast('当前项目已达 50 镜上限，无法继续追加', 'warn');
             proj.rawDraft = '';
             if (rawIn) rawIn.value = '';
             persist();
@@ -1169,9 +1208,11 @@ Object.assign(Canvas, {
           const st = this._batchProgressStats(proj);
           const rawText = (rawIn?.value || '').trim();
 
-          // 情况 1：已经有待拍或失败的镜头 → 直接全部连拍完并合成
+          // 情况 1：已经有待拍或失败的镜头 → 按镜头序号合并 pending + failed 一起连拍并合成
           if (st.pending > 0 || st.failed > 0) {
-            const todo = (st.pending > 0 ? st.pendingShots : st.failedShots).filter(s => s.prompt && s.prompt.trim());
+            const todo = [...st.pendingShots, ...st.failedShots]
+              .sort((a, b) => Number(a.order || 0) - Number(b.order || 0))
+              .filter(s => s.prompt && s.prompt.trim());
             if (!todo.length) return toast('待拍镜头提示词不能为空', 'warn');
             closeFn();
             await this.runBatchShots(todo, proj);
@@ -1194,6 +1235,7 @@ Object.assign(Canvas, {
           btn.textContent = '🤖 正在智能拆镜并准备开拍…';
           try {
             const parsed = await this._smartParseScene(rawText, proj, { appendMode: false });
+            if (modalClosed || !ov.isConnected || this.boardId !== originBoardId) return;
             if (!parsed.ok) return toast(parsed.error || '拆镜失败', 'bad');
             const added = applyParsedShots(parsed, false);
             proj.rawDraft = '';

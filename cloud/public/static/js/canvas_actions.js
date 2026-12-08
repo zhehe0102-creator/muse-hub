@@ -262,7 +262,7 @@ Object.assign(Canvas, {
               x: live.x + (live.w || this.DEFAULT_W) + 96,
               y: live.y,
               w: this.DEFAULT_W,
-              prompt: `自动拼接完整成片${mergedDur > 0 ? ` (${Math.round(mergedDur)}s)` : ''} · ${live.prompt.slice(0, 32)}`,
+              prompt: `自动拼接完整成片${mergedDur > 0 ? ` (${Math.round(mergedDur)}s)` : ''} · ${String(live.prompt || '').slice(0, 32)}`,
               filename: mergedFn,
               url: '/v1/media/' + encodeURIComponent(mergedFn),
               threadId: live.threadId,
@@ -340,6 +340,7 @@ Object.assign(Canvas, {
   },
 
   async replyNodeTask(nid, choice = '', reply = '', autoResolve = false) {
+    const originBoardId = this.boardId;
     const node = this.nodes.find(n => n.id === nid);
     if (!node) return;
     if (!node.taskId) {
@@ -360,14 +361,20 @@ Object.assign(Canvas, {
           auto_resolve: Boolean(autoResolve),
         }),
       });
+      if (this.boardId !== originBoardId) return;
+      const live = this.nodes.find(n => n.id === nid);
+      if (!live) return;
       const tip = r.in_same_thread
         ? `✓ 已在原 Muse 线程续接：${(r.resolved_reply || choice || '').slice(0, 36)}`
         : `✓ 已合并决策重新派发：${(r.resolved_reply || choice || '').slice(0, 36)}`;
       toast(r.reason ? `${tip}（${r.reason}）` : tip, 'ok');
-      this.startPollNode(node.id, node.kind, node.taskId, this.boardId);
+      this.startPollNode(live.id, live.kind, live.taskId, originBoardId);
     } catch (e) {
-      node.status = 'failed';
-      node.error = e.message;
+      if (this.boardId !== originBoardId) return;
+      const live = this.nodes.find(n => n.id === nid);
+      if (!live) return;
+      live.status = 'failed';
+      live.error = e.message;
       this.renderAll();
       this.scheduleSave();
       toast('续接失败：' + e.message, 'bad');

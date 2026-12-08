@@ -85,10 +85,10 @@ const Platform = {
     const h = window.innerHeight || document.documentElement.clientHeight || 800;
     const shortEdge = Math.min(window.screen?.width || w, window.screen?.height || h);
 
-    // 1. 识别宿主原生壳形态
+    // 1. 识别宿主原生壳形态（优先识别 museIPad，避免 iPad 壳同时注入 museDesktop 桥时被误判为 macos-native）
     let shell = 'browser';
-    if (window.webkit?.messageHandlers?.museDesktop) shell = 'macos-native';
-    else if (window.webkit?.messageHandlers?.museIPad) shell = 'ipad-native';
+    if (window.webkit?.messageHandlers?.museIPad) shell = 'ipad-native';
+    else if (window.webkit?.messageHandlers?.museDesktop) shell = 'macos-native';
     else if (window.MuseAndroid) shell = 'android-native';
     else if (window.pywebview || window.MuseWindows) shell = 'windows-native';
 
@@ -252,9 +252,12 @@ const Platform = {
     ];
 
     const curModeMeta = this.INPUT_MODES.find(m => m.id === this.inputMode) || this.INPUT_MODES[0];
+    const androidCfgBtn = (window.MuseAndroid && typeof window.MuseAndroid.openServerSettings === 'function')
+      ? `<button type="button" class="btn-ghost btn-xs" style="margin-left:8px" onclick="window.MuseAndroid.openServerSettings()">⚙️ 修改服务器地址</button>`
+      : '';
     box.innerHTML = `
-      <div class="hint" style="margin-bottom:10px">
-        当前运行终端：<b>${esc(curLabel)}</b> · 模式：<b>${d.isStandalone ? '独立应用窗口' : '浏览器模式'}</b> · 交互模型：<b>${curModeMeta.icon} ${esc(curModeMeta.label)}</b>
+      <div class="hint" style="margin-bottom:10px;display:flex;align-items:center;flex-wrap:wrap;gap:4px">
+        <span>当前运行终端：<b>${esc(curLabel)}</b> · 模式：<b>${d.isStandalone ? '独立应用窗口' : '浏览器模式'}</b> · 交互模型：<b>${curModeMeta.icon} ${esc(curModeMeta.label)}</b></span>${androidCfgBtn}
       </div>
       <div class="mt-mode-bar">
         <span class="mt-mode-title">🎛 交互控制模型（Mac & iPad 妙控键盘推荐使用「触控板模式」）：</span>

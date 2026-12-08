@@ -32,8 +32,9 @@ from proxy import HTTPProxyRelay
 log = logging.getLogger("desktop_workspace")
 
 _RELAY_LOCK = threading.Lock()
-# account_id -> (resolved_proxy_dict, HTTPProxyRelay)
-_WEBVIEW_RELAYS: dict[str, tuple[dict, HTTPProxyRelay]] = {}
+# account_id -> (resolved_proxy_dict, HTTPProxyRelay, last_used_monotonic)
+_WEBVIEW_RELAYS: dict[str, tuple[dict, HTTPProxyRelay, float]] = {}
+_RELAY_IDLE_TTL_SEC = 1800.0
 
 _ACTIVE_LOCK = threading.Lock()
 # account_id -> last_heartbeat_monotonic（超过 90 秒无心跳自动过期，防软件异常退出导致永久互斥）
@@ -53,6 +54,27 @@ _SAFARI_VERSIONS = (
 )
 
 
+def _reap_idle_relays():
+    """回收长时间无心跳且已闲置超过 TTL 的本地中转端口，防止文件描述符与端口泄漏。"""
+    now = time.monotonic()
+    with _ACTIVE_LOCK:
+        active_ids = {aid for aid, ts in _ACTIVE_WEBVIEW_ACCOUNTS.items() if (now - ts) <= _ACTIVE_TTL_SEC}
+    stale: list[HTTPProxyRelay] = []
+    with _RELAY_LOCK:
+        for aid in list(_WEBVIEW_RELAYS.keys()):
+            if aid in active_ids:
+                continue
+            proxy_cfg, relay, last_ts = _WEBVIEW_RELAYS[aid]
+            if relay.closed or (now - last_ts) > _RELAY_IDLE_TTL_SEC:
+                _WEBVIEW_RELAYS.pop(aid, None)
+                stale.append(relay)
+    for relay in stale:
+        try:
+            relay.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def active_webview_account_ids() -> set[str]:
     """返回当前在桌面工作台处于打开/活跃状态的账号 ID（供 browser_mutex 避让 API 轮转）。"""
     now = time.monotonic()
@@ -66,12 +88,18 @@ def active_webview_account_ids() -> set[str]:
                 expired.append(aid)
         for aid in expired:
             _ACTIVE_WEBVIEW_ACCOUNTS.pop(aid, None)
+    _reap_idle_relays()
     return out
 
 
 def _mark_webview_active(aid: str):
+    now = time.monotonic()
     with _ACTIVE_LOCK:
-        _ACTIVE_WEBVIEW_ACCOUNTS[aid] = time.monotonic()
+        _ACTIVE_WEBVIEW_ACCOUNTS[aid] = now
+    with _RELAY_LOCK:
+        entry = _WEBVIEW_RELAYS.get(aid)
+        if entry:
+            _WEBVIEW_RELAYS[aid] = (entry[0], entry[1], now)
 
 
 def _unmark_webview_active(aid: str):
@@ -89,11 +117,14 @@ def _close_relay_for(aid: str):
     with _RELAY_LOCK:
         entry = _WEBVIEW_RELAYS.pop(aid, None)
     if entry:
-        _, relay = entry
+        relay = entry[1]
         try:
             relay.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+close_webview_relay = _close_relay_for
 
 
 def close_all_webview_relays():
@@ -101,7 +132,8 @@ def close_all_webview_relays():
     with _RELAY_LOCK:
         items = list(_WEBVIEW_RELAYS.values())
         _WEBVIEW_RELAYS.clear()
-    for _, relay in items:
+    for entry in items:
+        relay = entry[1]
         try:
             relay.close()
         except Exception:  # noqa: BLE001
@@ -113,6 +145,7 @@ atexit.register(close_all_webview_relays)
 
 def _ensure_relay_for(aid: str, resolved_proxy: dict | None) -> tuple[str | None, int | None]:
     """为指定账号确保一个托管的本地 HTTP CONNECT 中转端口（供 WKWebsiteDataStore.proxyConfigurations 使用）。"""
+    _reap_idle_relays()
     if not resolved_proxy or not resolved_proxy.get("server"):
         with _RELAY_LOCK:
             entry = _WEBVIEW_RELAYS.pop(aid, None)
@@ -123,10 +156,12 @@ def _ensure_relay_for(aid: str, resolved_proxy: dict | None) -> tuple[str | None
                 pass
         return None, None
 
+    now = time.monotonic()
     old_relay = None
     with _RELAY_LOCK:
         existing = _WEBVIEW_RELAYS.get(aid)
         if existing and existing[0] == resolved_proxy and not existing[1].closed:
+            _WEBVIEW_RELAYS[aid] = (existing[0], existing[1], now)
             parsed = urlsplit(existing[1].url)
             return parsed.hostname, parsed.port
         if existing:
@@ -147,10 +182,11 @@ def _ensure_relay_for(aid: str, resolved_proxy: dict | None) -> tuple[str | None
             # 并发调用方已建成同代理中转，关闭冗余实例并复用已返回端口，避免打断对方连接
             redundant_relay = relay
             relay = prev[1]
+            _WEBVIEW_RELAYS[aid] = (prev[0], prev[1], now)
         else:
             if prev:
                 redundant_relay = prev[1]
-            _WEBVIEW_RELAYS[aid] = (dict(resolved_proxy), relay)
+            _WEBVIEW_RELAYS[aid] = (dict(resolved_proxy), relay, now)
     if redundant_relay is not None:
         try:
             redundant_relay.close()

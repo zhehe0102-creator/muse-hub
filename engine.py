@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import struct
 import socket
 import subprocess
@@ -457,8 +458,14 @@ class MuseEngine:
 
     def start(self):
         with self._start_lock:
-            if self.proc and self.proc.poll() is None and self.browser:
+            if self.proc and self.proc.poll() is None and self.browser and self.browser.is_connected():
                 return
+            if self.browser is not None:
+                try:
+                    self.browser.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.browser = None
             env = dict(os.environ)
             env.setdefault("HOME", self.cfg.home_dir)
             env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
@@ -485,6 +492,11 @@ class MuseEngine:
                         v = http_json(self._debug_url(), timeout=1)
                         if v and "webSocketDebuggerUrl" in v:
                             self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                            try:
+                                meta = json.loads(open(self._owner_file(), encoding="utf-8").read())
+                                self._attached_pid = int(meta.get("pid") or 0) or None
+                            except Exception:  # noqa: BLE001
+                                self._attached_pid = None
                             return
                     except Exception:
                         pass
@@ -576,16 +588,29 @@ class MuseEngine:
                     pass
                 self.browser = None
             self._reap_proc()
+            attached_pid = getattr(self, "_attached_pid", None)
+            self._attached_pid = None
+            if attached_pid:
+                try:
+                    os.kill(attached_pid, signal.SIGTERM)
+                except Exception:  # noqa: BLE001
+                    pass
             with self._contexts_lock:
                 relays = list(self._proxy_relays)
                 self._proxy_relays.clear()
             for relay in relays:
-                relay.close()
+                try:
+                    relay.close()
+                except Exception:  # noqa: BLE001
+                    pass
             with self._contexts_lock:
                 download_dirs = list(self._download_dirs)
                 self._download_dirs.clear()
             for directory in download_dirs:
-                shutil.rmtree(directory, ignore_errors=True)
+                try:
+                    shutil.rmtree(directory, ignore_errors=True)
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ---------------- 页面 ----------------
     @property
@@ -622,14 +647,20 @@ class MuseEngine:
         local = self._ensure_local()
         relay = getattr(local, "proxy_relay", None)
         if relay:
-            relay.close()
+            try:
+                relay.close()
+            except Exception:  # noqa: BLE001
+                pass
             with self._contexts_lock:
                 self._proxy_relays.discard(relay)
             local.proxy_relay = None
         local.proxy_config = None
         directory = getattr(local, "download_dir", None)
         if directory:
-            shutil.rmtree(directory, ignore_errors=True)
+            try:
+                shutil.rmtree(directory, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
             with self._contexts_lock:
                 self._download_dirs.discard(directory)
             local.download_dir = None
@@ -2574,8 +2605,14 @@ class MuseEngine:
         self._attach_images([image_data])
     def _current_thread_url(self) -> str:
         """返回当前浏览器所在的 Muse 对话线程 URL（便于后续镜头在同一对话中无缝续拍保持前后一致）。"""
+        p = self.page
+        if not p:
+            return ""
         try:
-            href = (self._page.url or "").strip() if self._page else ""
+            href = str(p.js("location.href || ''", timeout=4.0) or "").strip()
+            low = href.split("?", 1)[0].rstrip("/").lower()
+            if low.endswith("/thread/new") or low.endswith("/chats/new"):
+                return ""
             if href.startswith(("https://muse.ai/chats/", "https://muse.ai/thread/")):
                 return href
         except Exception:  # noqa: BLE001

@@ -1222,9 +1222,16 @@ class Store:
                 self._save_accounts_locked()
             return acc
 
+    def accounts_snapshot(self) -> list[dict]:
+        """线程安全地返回当前账号列表浅拷贝，避免并发迭代期间被原地修改。"""
+        with _LOCK:
+            self._reload_if_changed()
+            return [dict(a) for a in self.accounts]
+
     def record_account_use(self, aid: str):
         """在确认拿到账号并发租约后再记账 last_used / use_count，避免未拿到租约时污染计数。"""
         with _LOCK:
+            self._reload_if_changed()
             for a in self.accounts:
                 if a["id"] == aid:
                     a["last_used"] = time.time()
@@ -1235,6 +1242,7 @@ class Store:
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
         """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
         with _LOCK:
+            self._reload_if_changed()
             now_ts = int(time.time())
             for a in self.accounts:
                 if a["id"] == aid:
@@ -1253,6 +1261,7 @@ class Store:
 
     def mark(self, aid: str, ok: bool, note: str = ""):
         with _LOCK:
+            self._reload_if_changed()
             for a in self.accounts:
                 if a["id"] == aid:
                     a["ok"] = ok
@@ -1620,6 +1629,8 @@ class Store:
                     local["updated_at"] = max(l_ts, r_ts)
                     updated_count += 1
 
+            if len(merged_deleted) > 500:
+                merged_deleted = dict(sorted(merged_deleted.items(), key=lambda kv: _safe_int(kv[1], 0))[-500:])
             if merged_deleted != local_deleted:
                 self.settings["deleted_accounts"] = merged_deleted
                 path = getattr(self.cfg, "settings_file", "")

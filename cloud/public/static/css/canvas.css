@@ -1133,10 +1133,7 @@
   text-overflow: ellipsis;
 }
 
-@media (max-width: 820px) {
-  .cv-topbar { flex-wrap: wrap; top: 8px; left: 8px; right: 8px; }
-  .cv-composer { bottom: 68px; width: calc(100vw - 16px); padding: 0 10px 9px; }
-}
+/* 移动端与平板端响应式规则统一由 responsive.css 接管，避免 820px 断点覆盖 iPad 11" 与安卓平板的 --kb-inset 避让 */
 
 /* 节点快速检索定位 */
 .cv-node-filter {

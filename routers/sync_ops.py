@@ -394,6 +394,8 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
             raise HTTPException(400, "远程同步接口返回重定向，已出于安全拦截")
         r_push.raise_for_status()
         push_data = r_push.json()
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"本地已合入远端数据，但回推远端失败: {exc}") from exc
 
@@ -408,17 +410,23 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
         f" · 远端(+{remote_summary.get('added', 0)}/更新{remote_summary.get('updated', 0)})"
         + ("" if include_proxy else " · 已保留各端本机代理")
     )
-    # 定时空同步不再每 45 秒重写 settings.json，仅在有实际变更、手动触发或间隔超 10 分钟时落盘
-    prev_sync_at = int(cfg.get("last_sync_at") or 0)
+    # 定时空同步不再每 45 秒重写 settings.json，仅在有实际变更、手动触发或间隔超 10 分钟时落盘；回写前重读最新配置防覆盖
+    latest_cfg = core.store.get_setting("remote_sync", {}) or {}
+    prev_sync_at = int(latest_cfg.get("last_sync_at") or cfg.get("last_sync_at") or 0)
     if (not periodic) or any_change or (now_ts - prev_sync_at >= 600):
-        core.store.set_setting("remote_sync", {
-            "remote_url": remote_url,
-            "remote_key": remote_key,
-            "auto_sync": bool(cfg.get("auto_sync")),
-            "include_proxy": include_proxy,
-            "last_sync_at": now_ts,
-            "last_result": msg,
-        })
+        merged_cfg = dict(latest_cfg)
+        if not periodic:
+            merged_cfg["remote_url"] = remote_url
+            merged_cfg["remote_key"] = remote_key
+            merged_cfg["include_proxy"] = include_proxy
+        else:
+            merged_cfg.setdefault("remote_url", remote_url)
+            merged_cfg.setdefault("remote_key", remote_key)
+            merged_cfg.setdefault("include_proxy", include_proxy)
+        merged_cfg["auto_sync"] = bool(latest_cfg.get("auto_sync", cfg.get("auto_sync")))
+        merged_cfg["last_sync_at"] = now_ts
+        merged_cfg["last_result"] = msg
+        core.store.set_setting("remote_sync", merged_cfg)
     return {
         "ok": True,
         "local": local_summary,
@@ -430,8 +438,17 @@ def _execute_remote_sync(payload: dict, periodic: bool = False) -> dict:
 
 @router.post("/admin/sync/remote")
 def sync_with_remote(payload: dict = Body(default={}), _=Depends(core.auth)):
-    """与远程 Muse Hub 节点执行双向增量同步（拉取合并后推送回远端）。"""
-    return _execute_remote_sync(payload, periodic=False)
+    """与远程 Muse Hub 节点执行双向增量同步（拉取合并后推送回远端，与定时同步共享互斥锁）。"""
+    global _AUTO_SYNC_RUNNING
+    with _AUTO_SYNC_LOCK:
+        if _AUTO_SYNC_RUNNING:
+            raise HTTPException(409, "当前已有远程同步正在执行，请稍后再试")
+        _AUTO_SYNC_RUNNING = True
+    try:
+        return _execute_remote_sync(payload, periodic=False)
+    finally:
+        with _AUTO_SYNC_LOCK:
+            _AUTO_SYNC_RUNNING = False
 
 
 def _admin_html() -> str:
@@ -461,8 +478,11 @@ def admin_page():
 @router.get("/classic", response_class=HTMLResponse)
 def classic_admin_page():
     p = os.path.join(core.BASE_DIR, "admin.html")
-    with open(p, encoding="utf-8") as f:
-        return HTMLResponse(f.read(), headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
+    try:
+        with open(p, encoding="utf-8") as f:
+            return HTMLResponse(f.read(), headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
+    except OSError:
+        raise HTTPException(404, "经典版管理页面文件不存在") from None
 
 
 
@@ -652,11 +672,23 @@ def _warmup_browser_sync():
         core.log.warning("【浏览器预热】预热异常: %s", exc)
     finally:
         # Warmup runs in a worker thread; do not retain its account reservation or page.
-        core.engine.close_current_page()
-        core._clear_account_proxy()
+        try:
+            core.engine.close_current_page()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            core._clear_account_proxy()
+        except Exception:  # noqa: BLE001
+            pass
         if acc:
-            core.ACCOUNT_POOL.release(acc["id"])
-        core.GEN_LOCK.release()
+            try:
+                core.ACCOUNT_POOL.release(acc["id"])
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            core.GEN_LOCK.release()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 AUTO_RELOGIN_LOCK = asyncio.Lock()
@@ -1201,21 +1233,28 @@ def _upgrade_from_github_sync() -> dict:
         response = requests.get(f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}", timeout=60)
         if response.status_code != 200:
             raise HTTPException(502, f"下载更新包失败 (HTTP {response.status_code})")
+        base_real = os.path.realpath(core.BASE_DIR)
         with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
             for member in archive.getmembers():
+                if member.issym() or member.islnk():
+                    continue
                 parts = member.name.split("/", 1)
                 if len(parts) < 2 or not parts[1]:
                     continue
                 rel = parts[1].replace("\\", "/")
                 if rel.startswith("/") or ".." in rel.split("/") or rel == ".env" or rel.startswith("data/") or rel.startswith(".git/"):
                     continue
-                path = os.path.join(core.BASE_DIR, rel)
+                path = os.path.realpath(os.path.join(base_real, rel))
+                if not (path == base_real or path.startswith(base_real + os.sep)):
+                    continue
                 if member.isdir():
                     os.makedirs(path, exist_ok=True)
                 elif member.isfile():
                     os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with archive.extractfile(member) as source, open(path, "wb") as out:
-                        out.write(source.read())
+                    src = archive.extractfile(member)
+                    if src is not None:
+                        with src as source, open(path, "wb") as out:
+                            out.write(source.read())
         upgraded_via = "tarball"
     # Record what was installed, never a newer remote HEAD observed after the download.
     with open(_installed_sha_file(), "w") as f:
@@ -1246,8 +1285,13 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(core.aut
         def _delayed_restart():
             time.sleep(0.5)
             try:
+                from desktop_workspace import close_all_webview_relays
+                close_all_webview_relays()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 core.engine.stop()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
             os._exit(0)
         threading.Thread(target=_delayed_restart, daemon=True).start()

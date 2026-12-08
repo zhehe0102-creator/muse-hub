@@ -28,7 +28,7 @@ Object.assign(Canvas, {
     const pill = $('cvSerialPill');
     if (!pill) return;
     const st = this._serialState;
-    if (!st) {
+    if (!st || (st.boardId && st.boardId !== this.boardId)) {
       pill.hidden = true;
       pill.innerHTML = '';
       return;
@@ -65,7 +65,7 @@ Object.assign(Canvas, {
 
   async _waitForNodeDone(nodeId, boardId) {
     while (true) {
-      if (!this._serialState || this._serialState.stopped || this.boardId !== boardId) {
+      if (!this._serialState || this._serialState.stopped || this.boardId !== boardId || State.page !== 'canvas') {
         return { ok: false, stopped: true };
       }
       const n = this.nodes.find(x => x.id === nodeId);
@@ -106,6 +106,9 @@ Object.assign(Canvas, {
   async resumeSerialStoryboard() {
     if (!this._serialState || this._serialState.active) return;
     const st = this._serialState;
+    if (st.boardId && st.boardId !== this.boardId) {
+      return toast('请先切换回原画布后再断点续拍', 'warn');
+    }
     if (st.failedIdx != null) {
       st.idx = st.failedIdx;
       st.shotNodeIds = st.shotNodeIds.slice(0, st.failedIdx);
@@ -255,6 +258,7 @@ Object.assign(Canvas, {
 
   /* ========== 🎞 可视化合片时间轴弹窗（支持标号自动排序/自定义命名/排序/查真时长/去接缝/配乐 BGM/淡入淡出） ========== */
   async mergeVideos() {
+    const originBoardId = this.boardId;
     const sortByOrderThenPos = (a, b) => {
       const oa = Number(a.shotOrder || 0);
       const ob = Number(b.shotOrder || 0);
@@ -290,8 +294,8 @@ Object.assign(Canvas, {
       });
       durMap = pr.durations || {};
     } catch (_) {}
+    if (this.boardId !== originBoardId) return;
 
-    const originBoardId = this.boardId;
     let bgmFilename = '';
     let bgmLabel = '';
 
@@ -758,7 +762,7 @@ Object.assign(Canvas, {
   _measureNodeWorldSize(n) {
     const w = Math.round(n.w || (n.kind === 'note' ? this.NOTE_W : this.DEFAULT_W));
     if (n.kind === 'note') {
-      const txtLen = String(n.text || '').length;
+      const txtLen = String(n.prompt || n.text || '').length;
       return { w, h: Math.max(190, Math.min(360, 145 + Math.ceil(txtLen / 22) * 20)) };
     }
     if (n.status === 'queued' || n.status === 'processing') {

@@ -4,7 +4,7 @@
    仅缓存静态壳资源，绝不缓存 /v1/*、/admin/* 动态 API 与视频流
    ============================================ */
 
-const CACHE_NAME = 'muse-hub-shell-v22';
+const CACHE_NAME = 'muse-hub-shell-v27';
 const SHELL_URLS = [
   '/manifest.json',
   '/static/icon.svg',

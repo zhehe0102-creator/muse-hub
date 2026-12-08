@@ -25,8 +25,8 @@ html[data-input-mode="touch"] .cv-tool-btn,
 html[data-touch="1"]:not([data-input-mode="trackpad"]):not([data-input-mode="mouse"]) .cv-tool-btn {
   min-height: 32px;
 }
-html[data-input-mode="touch"] .cv-node.is-selected .cv-resize-br,
-html[data-input-mode="touch"] .cv-node.is-selected .cv-node-actions {
+html[data-input-mode="touch"] .cv-node.is-selected .cv-node-resize,
+html[data-input-mode="touch"] .cv-node.is-selected .cv-node-float-bar {
   opacity: 1 !important;
   pointer-events: auto !important;
 }
@@ -64,10 +64,10 @@ html[data-touch="1"] .cv-resize-grip {
   width: 52px;
   height: 4px;
 }
-/* 触控端选中节点常显缩放角标，无需鼠标 hover */
+/* 触控端选中节点常显缩放角标与浮条，无需鼠标 hover */
 @media (hover: none) {
-  .cv-node.is-selected .cv-resize-br,
-  .cv-node.is-selected .cv-node-actions {
+  .cv-node.is-selected .cv-node-resize,
+  .cv-node.is-selected .cv-node-float-bar {
     opacity: 1 !important;
     pointer-events: auto !important;
   }
@@ -134,15 +134,15 @@ html.kb-open .cv-zoom-dock {
     width: min(860px, calc(100vw - 128px));
   }
   .ps-drawer {
-    width: clamp(350px, 34vw, 410px);
+    width: var(--ps-drawer-w, clamp(350px, 34vw, 410px));
     min-width: 330px;
   }
   #page-canvas.ps-open .cv-composer {
-    left: calc(64px + (100vw - clamp(350px, 34vw, 410px) - 82px) / 2);
-    width: calc(100vw - clamp(350px, 34vw, 410px) - 96px);
+    left: calc(64px + (100vw - var(--ps-drawer-w, clamp(350px, 34vw, 410px)) - 82px) / 2);
+    width: calc(100vw - var(--ps-drawer-w, clamp(350px, 34vw, 410px)) - 96px);
   }
   #page-canvas.ps-open .cv-minimap {
-    right: calc(clamp(350px, 34vw, 410px) + 24px);
+    right: calc(var(--ps-drawer-w, clamp(350px, 34vw, 410px)) + 24px);
   }
 }
 
@@ -279,9 +279,6 @@ html[data-device="ipad"] .cv-batch-textarea,
 html[data-device="ipad"] .cv-batch-prompt-in {
   font-size: 14px; /* 防止 iPadOS Safari 聚焦输入框时触发自动页面缩放 */
 }
-html[data-device="ipad"] .cv-node-media video {
-  -webkit-playsinline: true;
-}
 
 /* ===== 7. 安卓平板专属微调（含手势条安全距与大屏触控） ===== */
 html[data-device="android-tablet"] .cv-prompt-input,
@@ -353,6 +350,9 @@ html[data-device="android-tablet"] .ps-input {
   .modal-foot {
     padding: 12px 16px;
     flex-wrap: wrap;
+  }
+  html.kb-open .side-nav {
+    transform: translateY(96px);
   }
 }
 

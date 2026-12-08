@@ -24,6 +24,9 @@ class CDP:
         self._id = 0
         self._lock = threading.Lock()
 
+    def is_connected(self) -> bool:
+        return bool(getattr(self, "ws", None) and getattr(self.ws, "connected", False))
+
     def send(self, method: str, params: dict | None = None, timeout: float | None = None):
         with self._lock:
             self._id += 1
@@ -39,11 +42,16 @@ class CDP:
                         break
                     self.ws.settimeout(max(0.05, min(remaining, float(self.timeout))))
                     try:
-                        msg = json.loads(self.ws.recv())
+                        raw = self.ws.recv()
+                        if not raw:
+                            raise CDPError(f"CDP {method} 连接已关闭")
+                        msg = json.loads(raw)
                     except websocket.WebSocketTimeoutException:
                         continue
-                    except Exception:  # noqa: BLE001
+                    except (json.JSONDecodeError, ValueError):
                         continue
+                    except (websocket.WebSocketConnectionClosedException, OSError) as exc:
+                        raise CDPError(f"CDP {method} 连接中断: {exc}") from exc
                     if msg.get("id") == mid:
                         if "error" in msg:
                             raise CDPError(f"{method}: {msg['error']}")
@@ -70,9 +78,16 @@ class CDP:
         self.ws.settimeout(sock_timeout)
         while time.time() < end:
             try:
-                ev = json.loads(self.ws.recv())
-            except Exception:  # noqa: BLE001
+                raw = self.ws.recv()
+                if not raw:
+                    raise CDPError("CDP 事件流连接已关闭")
+                ev = json.loads(raw)
+            except websocket.WebSocketTimeoutException:
                 continue
+            except (json.JSONDecodeError, ValueError):
+                continue
+            except (websocket.WebSocketConnectionClosedException, OSError) as exc:
+                raise CDPError(f"CDP 事件流连接中断: {exc}") from exc
             if on_event and "method" in ev:
                 on_event(ev)
 

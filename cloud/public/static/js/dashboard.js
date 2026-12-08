@@ -800,12 +800,16 @@ const Dashboard = {
       clearTimeout(this.pgPollTimers[lane]);
       this.pgPollTimers[lane] = null;
     }
+    this._pgPollTokens = this._pgPollTokens || {};
+    const token = (this._pgPollTokens[lane] || 0) + 1;
+    this._pgPollTokens[lane] = token;
     const pollUrl = kind === 'video' ? `/v1/videos/${tid}` : `/v1/images/tasks/${tid}`;
     let stopped = false;
     const tick = async () => {
-      if (stopped) return;
+      if (stopped || this._pgPollTokens[lane] !== token) return;
       try {
         const st = await api(pollUrl);
+        if (stopped || this._pgPollTokens[lane] !== token) return;
         const pct = st.progress ?? 10;
         if (st.status === 'completed') {
           stopped = true;

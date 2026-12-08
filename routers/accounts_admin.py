@@ -1244,6 +1244,11 @@ def test_standalone_proxy(payload: dict = Body(...), _=Depends(core.auth)):
 @router.delete("/admin/accounts/{aid}")
 def del_account(aid: str, clean_profile: bool = True, _=Depends(core.auth)):
     core.profiles.close_account_browser(aid)
+    try:
+        from desktop_workspace import close_webview_relay
+        close_webview_relay(aid)
+    except Exception:  # noqa: BLE001
+        pass
     pdir = core.store.account_profile_dir(aid)
     ok = core.store.delete_account(aid)
     if not ok:
@@ -1267,6 +1272,11 @@ def _logout_single_account(aid: str) -> dict:
     if not acc:
         raise HTTPException(404, "账号不存在")
     prof_res = core.profiles.clear_profile_session(aid)
+    try:
+        from desktop_workspace import close_webview_relay
+        close_webview_relay(aid)
+    except Exception:  # noqa: BLE001
+        pass
     updated = core.store.logout_account(aid)
     if not updated:
         raise HTTPException(404, "账号不存在")
@@ -1887,6 +1897,21 @@ def _refresh_quota_after_login(aid: str):
         core.log.warning("自动登录后读取初始额度失败 (%s): %s", aid, exc)
 
 
+@router.post("/admin/accounts/batch/auto-login")
+def start_batch_auto_login(payload: dict = Body(default={}), _=Depends(core.auth)):
+    ids = payload.get("account_ids") if isinstance(payload, dict) else None
+    if not isinstance(ids, list) or not ids:
+        # 若未指定，则自动选择全部待登录且带凭据的账号
+        ids = [
+            a["id"] for a in core.store.accounts
+            if not a.get("cookies") and a.get("email") and (a.get("password") or a.get("verify_url"))
+        ]
+    try:
+        return core.profiles.start_batch_auto_login(ids, post_login_cb=_refresh_quota_after_login)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 @router.post("/admin/accounts/{aid}/auto-login")
 def start_account_auto_login(aid: str, payload: dict = Body(default={}), _=Depends(core.auth)):
     """使用账号已存凭据在无头隔离浏览器中自动登录（支持 mode=auto|password|otp 智能分流与人工补码协同）。"""
@@ -1909,21 +1934,6 @@ def submit_auto_login_code(job_id: str, payload: dict = Body(default={}), _=Depe
         return core.profiles.submit_auto_login_code(job_id, code)
     except KeyError:
         raise HTTPException(404, "自动登录任务不存在") from None
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-
-
-@router.post("/admin/accounts/batch/auto-login")
-def start_batch_auto_login(payload: dict = Body(default={}), _=Depends(core.auth)):
-    ids = payload.get("account_ids") if isinstance(payload, dict) else None
-    if not isinstance(ids, list) or not ids:
-        # 若未指定，则自动选择全部待登录且带凭据的账号
-        ids = [
-            a["id"] for a in core.store.accounts
-            if not a.get("cookies") and a.get("email") and (a.get("password") or a.get("verify_url"))
-        ]
-    try:
-        return core.profiles.start_batch_auto_login(ids, post_login_cb=_refresh_quota_after_login)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
 

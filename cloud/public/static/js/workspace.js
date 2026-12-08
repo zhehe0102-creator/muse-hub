@@ -602,18 +602,18 @@
     const name = acc.email || acc.label || aid;
     openModal({
       title: '确认退出登录？',
-      body: `<div style="font-size:12.5px;color:var(--text-2);line-height:1.65">
+      bodyHtml: `<div style="font-size:12.5px;color:var(--text-2);line-height:1.65">
         确定将 <b>${esc(name)}</b> 退出登录并转为待登录吗？<br>
         将清空该账号独立沙盒的 Cookie 与缓存，但<b>完整保留账号凭据、指纹与代理配置</b>，随时可一键自动重登。
       </div>`,
-      foot: `
+      footHtml: `
         <button type="button" class="ws-btn-ghost" data-cancel>取消</button>
         <button type="button" class="ws-btn-danger" data-confirm-logout>确认退出</button>
       `,
-      onBind: (body, foot) => {
-        foot.querySelector('[data-cancel]').onclick = closeModal;
-        foot.querySelector('[data-confirm-logout]').onclick = async () => {
-          closeModal();
+      onMount: (modal, close) => {
+        modal.querySelector('[data-cancel]').onclick = close;
+        modal.querySelector('[data-confirm-logout]').onclick = async () => {
+          close();
           await logoutAccount(aid);
         };
       },
@@ -626,17 +626,17 @@
     if (!targets.length) return;
     openModal({
       title: `确认退出其余 ${targets.length} 个已登录账号？`,
-      body: `<div style="font-size:12.5px;color:var(--text-2);line-height:1.65">
+      bodyHtml: `<div style="font-size:12.5px;color:var(--text-2);line-height:1.65">
         仅保留当前正在使用的账号在线，其余 <b>${targets.length}</b> 个已登录账号将安全退出为待登录（保留凭据/指纹/代理）。
       </div>`,
-      foot: `
+      footHtml: `
         <button type="button" class="ws-btn-ghost" data-cancel>取消</button>
         <button type="button" class="ws-btn-danger" data-confirm-others>确认退出其余 ${targets.length} 个</button>
       `,
-      onBind: (body, foot) => {
-        foot.querySelector('[data-cancel]').onclick = closeModal;
-        foot.querySelector('[data-confirm-others]').onclick = async () => {
-          closeModal();
+      onMount: (modal, close) => {
+        modal.querySelector('[data-cancel]').onclick = close;
+        modal.querySelector('[data-confirm-others]').onclick = async () => {
+          close();
           await logoutOtherAccounts();
         };
       },

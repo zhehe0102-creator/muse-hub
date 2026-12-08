@@ -786,7 +786,7 @@ const Accounts = {
     this.searchQuery = '';
     if ($('accSearch')) $('accSearch').value = '';
     if ($('accSearchClear')) $('accSearchClear').hidden = true;
-    $$('#accFilterBar .vault-pill[data-f]').forEach(b => b.classList.toggle('on', b.dataset.f === 'all'));
+    $$('#accFilter button[data-f], #accFilter .vault-pill[data-f]').forEach(b => b.classList.toggle('on', b.dataset.f === 'all'));
     this.render();
   },
 
@@ -1050,10 +1050,14 @@ const Accounts = {
         if (codeBtn) codeBtn.onclick = submitManual;
         if (codeInp) codeInp.onkeydown = (e) => { if (e.key === 'Enter') submitManual(); };
 
+        let pollInFlight = false;
         const poll = async () => {
           if (!document.body.contains(ov)) { stop(); return; }
+          if (pollInFlight) return;
+          pollInFlight = true;
           try {
             const j = await api(`/admin/auto-login/${jobId}`);
+            if (!document.body.contains(ov)) { stop(); return; }
             const stEl = ov.querySelector('#alStageText');
             const barEl = ov.querySelector('#alProgBar');
             const errEl = ov.querySelector('#alErrBox');
@@ -1092,10 +1096,15 @@ const Accounts = {
             }
           } catch (e) {
             stop();
+          } finally {
+            pollInFlight = false;
           }
         };
         poll();
         timer = setInterval(poll, 1800);
+      },
+      onClose() {
+        if (timer) { clearInterval(timer); timer = null; }
       },
     });
   },
