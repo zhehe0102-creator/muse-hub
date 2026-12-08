@@ -793,7 +793,8 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
           window.__musePassiveQuotaInstalled = true;
           var timer = null, lastSig = '';
           function pickUsageScope(){
-            var dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog, main');
+            // 仅扫描打开的弹窗/对话框，绝不扫描 main 聊天正文，避免滑动聊天时触发全页同步布局重排与抽搐
+            var dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog');
             for(var i = dialogs.length - 1; i >= 0; i--){
               var t = dialogs[i] && dialogs[i].innerText ? dialogs[i].innerText : '';
               if(/Usage|使用额度|用量|周限额|每[周週]上限|每星期上限/i.test(t) && /Settings|设置|設定|General|通用|一般|Language|语言|語言|Meta/i.test(t)){
@@ -857,6 +858,7 @@ final class MuseWorkspaceController: NSObject, WKNavigationDelegate, WKUIDelegat
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.allowsMagnification = false
         wv.navigationDelegate = self
         wv.uiDelegate = self
         if let ua = payload["user_agent"] as? String, !ua.isEmpty {

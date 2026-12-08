@@ -406,20 +406,8 @@ def build_stealth_script(fp: dict[str, Any], badge_info: dict[str, Any] | None =
     }}
   }} catch (e) {{}}
 
-  // 5d. ClientRects 亚像素确定性微扰（视觉无感，避免跨号字体/布局指纹碰撞）
-  try {{
-    const rectEps = (((CFG.seed % 19) - 9) || 1) * 1e-5;
-    const origRect = Element.prototype.getBoundingClientRect;
-    Element.prototype.getBoundingClientRect = function() {{
-      const r = origRect.apply(this, arguments);
-      if (!r || !r.width || !r.height) return r;
-      try {{
-        return new DOMRect(r.x + rectEps, r.y + rectEps, r.width + rectEps, r.height + rectEps);
-      }} catch (e) {{
-        return r;
-      }}
-    }};
-  }} catch (e) {{}}
+  // 5d. 注意：严禁全局覆写 Element.prototype.getBoundingClientRect，
+  // 否则会导致 muse.ai 等 React 虚拟列表 / ResizeObserver 持续计算高度误差并引发页面滑动抽搐与自动回弹！
 
   // 6. 可见独立窗口防误登身份徽章（仅主文档注入，可点击折叠，绝不遮挡操作）
   if (CFG.badge && window === window.top) {{

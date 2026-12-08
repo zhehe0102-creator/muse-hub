@@ -345,6 +345,7 @@
       return;
     }
     state.lastRenderDigest = digest;
+    const prevScrollTop = box.scrollTop;
 
     if (!list.length) {
       box.innerHTML = total
@@ -452,6 +453,7 @@
           </div>
         </div>`;
     }).join('');
+    box.scrollTop = prevScrollTop;
   }
 
   function updateRailActive() {

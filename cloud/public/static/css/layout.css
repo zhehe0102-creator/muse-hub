@@ -181,7 +181,7 @@
   overflow-x: hidden;
   height: 100vh;
   height: 100dvh;
-  scroll-behavior: smooth;
+  overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
 }
 

@@ -298,11 +298,29 @@ final class MuseIPadController: NSObject, ObservableObject {
                 let script = WKUserScript(source: stealthScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
                 cfg.userContentController.addUserScript(script)
             }
+            // iPad 专用稳态脚本：禁止点击输入框触发 iOS 16px 自动缩放、禁止整页橡皮筋回弹抽搐
+            let ipadStabilizerJS = """
+            (function(){
+              if(window.__museIPadStabilizer) return;
+              window.__museIPadStabilizer = true;
+              var st = document.createElement('style');
+              st.textContent = 'html,body{overscroll-behavior:none !important;-webkit-text-size-adjust:100% !important;scroll-behavior:auto !important;} input,textarea,[contenteditable="true"]{font-size:max(16px,1em) !important;}';
+              (document.head || document.documentElement).appendChild(st);
+            })();
+            """
+            cfg.userContentController.addUserScript(
+                WKUserScript(source: ipadStabilizerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+            )
             webView = WKWebView(frame: .zero, configuration: cfg)
             webView.navigationDelegate = self
             webView.uiDelegate = self
-            webView.allowsBackForwardNavigationGestures = true
+            webView.allowsBackForwardNavigationGestures = false
             webView.scrollView.contentInsetAdjustmentBehavior = .never
+            webView.scrollView.bounces = false
+            webView.scrollView.bouncesZoom = false
+            webView.scrollView.minimumZoomScale = 1.0
+            webView.scrollView.maximumZoomScale = 1.0
+            webView.scrollView.pinchGestureRecognizer?.isEnabled = false
             // 使用 iPad 桌面级 Safari UA 确保 muse.ai 完整渲染桌面多栏对话界面的全部功能
             webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
             accountWebViews[accountId] = webView
@@ -516,8 +534,9 @@ struct MuseIPadRootView: View {
     @Binding var showServerSheet: Bool
 
     var body: some View {
-        GeometryReader { geo in
-            let isLandscape = geo.size.width >= geo.size.height
+        // 用忽略键盘的窗口物理尺寸判定横竖屏，防止竖屏弹出软键盘时把 isLandscape 误翻转导致整页剧烈抖动重绘！
+        GeometryReader { outerGeo in
+            let isLandscape = outerGeo.size.width >= outerGeo.size.height
 
             // 采用结构化 VStack（独立 38pt 顶部原生控制条 + 下方主内容区），
             // 从布局架构上彻底杜绝任何原生按钮与 muse.ai 或画布四角按钮重叠！
@@ -543,6 +562,7 @@ struct MuseIPadRootView: View {
             }
             .background(Color(UIColor.systemBackground).ignoresSafeArea())
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .sheet(isPresented: $showServerSheet) {
             ServerConfigSheet(
                 serverURL: $serverURL,

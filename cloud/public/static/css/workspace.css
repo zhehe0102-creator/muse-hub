@@ -503,7 +503,8 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  scroll-behavior: smooth;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 .ws-cards::-webkit-scrollbar { width: 5px; }
 .ws-cards::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.34); border-radius: 99px; }
